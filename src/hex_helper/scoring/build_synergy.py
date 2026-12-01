@@ -2,11 +2,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from hex_helper.data.provider import ItemStaticInfo
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import SIX_DIGIT_ITEM_ALIASES, DataStore, _MAYHEM_ITEM_PREFIXES
+
+# Pure crit-stat overflow guard constants (shared leaf source for augment_combo & matchup_optimizer)
+PURE_STAT_CRIT_AUGMENT_ID = "1047"  # 关键暴击 (+50% pure crit chance)
+UPGRADE_IE_AUGMENT_ID = "1336"  # 升级：无尽之刃
+YUNTAL_ITEM_IDS: frozenset[str] = frozenset({"3032", "223032"})  # 育恩塔尔荒野箭 (DDragon FlatCritChanceMod=0)
+DOUBLE_CRIT_HERO_IDS: frozenset[str] = frozenset({"157", "777"})  # 亚索 / 永恩 (2x crit passive)
+SENNA_HERO_ID = "235"  # 赛娜 (overflow crit converts to lifesteal)
+TRYNDAMERE_HERO_ID = "23"  # 泰达米尔 (fountain 0-fury floor)
+
+AUGMENT_CRIT_CHANCE_MAP: dict[str, float] = {
+    "1047": 0.50,  # 关键暴击
+    "1048": 0.25,  # 珠光护手 (+0.045 * AP / 100)
+    "1092": 0.25,  # 易损
+    "1077": 0.25,  # 灵魂虹吸
+    "1080": 0.25,  # 会心防御
+    "1118": 0.25,  # 会心治疗
+    "1328": 0.25,  # 暴击律动
+    "3123": 0.25,  # 珠光手镯
+}
+EXEMPT_HYBRID_CRIT_AUGMENT_IDS: frozenset[str] = frozenset(
+    {"1048", "1092", "1077", "1080", "1118", "1328", "3123"}
+)
 
 # Normalized item upgrade aliases (ARAM/tear items -> base legendary equivalents)
 ITEM_EQUIVALENCE: dict[str, str] = {
@@ -29,6 +52,46 @@ def normalize_item_id(item_id: str | int) -> str:
 def item_is_owned(item_id: str, owned_item_ids: set[str] | tuple[str, ...] | list[str]) -> bool:
     target = normalize_item_id(item_id)
     return any(normalize_item_id(oid) == target for oid in owned_item_ids)
+
+
+def estimate_committed_item_crit_chance(
+    store: DataStore | None,
+    hero_id: str | int | None,
+    my_items: Sequence[str | int] = (),
+    selected_augments: Sequence[str | int] = (),
+) -> float:
+    """Estimate committed mature crit chance from owned items + selected augments (no time discount on 3032)."""
+    hid = str(hero_id or "").strip()
+    item_crit = 0.0
+    for raw_iid in my_items:
+        iid = str(raw_iid).strip()
+        if not iid:
+            continue
+        nid = normalize_item_id(iid)
+        if iid in YUNTAL_ITEM_IDS or nid in YUNTAL_ITEM_IDS:
+            item_crit += 0.25
+            continue
+        if store is not None:
+            info = store.get_item_info(iid)
+            c = float((info.stats or {}).get("FlatCritChanceMod", 0.0) or 0.0)
+            if c <= 0.0 and nid and nid != iid:
+                ninfo = store.get_item_info(nid)
+                c = float((ninfo.stats or {}).get("FlatCritChanceMod", 0.0) or 0.0)
+            if c > 1.5:
+                c /= 100.0
+            if c > 0.0:
+                item_crit += c
+
+    aug_crit = 0.0
+    for aid in {str(a).strip() for a in selected_augments if str(a).strip()}:
+        aug_crit += AUGMENT_CRIT_CHANCE_MAP.get(aid, 0.0)
+
+    total = item_crit + aug_crit
+    if hid in DOUBLE_CRIT_HERO_IDS:
+        total *= 2.0
+    if hid == TRYNDAMERE_HERO_ID and item_crit >= 0.50:
+        total += 0.35
+    return round(max(0.0, total), 4)
 
 
 @dataclass(frozen=True)
@@ -59,6 +122,7 @@ def resolve_special_builds(
     hero_id: str | int | None = None,
     *,
     band_mode: str | None = None,
+    profile: str = "",
 ) -> list[SpecialAugmentBuild]:
     """Return all SpecialAugmentBuild entries matched by currently selected augments."""
     db = get_special_augment_db()
@@ -66,7 +130,7 @@ def resolve_special_builds(
     seen: set[str] = set()
     for aid in selected_augment_ids:
         entry = (
-            db.resolve_for_hero(store, aid, hero_id, band_mode=band_mode)
+            db.resolve_for_hero(store, aid, hero_id, band_mode=band_mode, profile=profile)
             if hero_id is not None
             else db.resolve(store, aid)
         )

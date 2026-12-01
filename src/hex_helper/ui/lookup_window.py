@@ -82,6 +82,8 @@ from hex_helper.ui.account_dialogs import (
     ESTIMATED_CREDITS_PER_MATCH,
     estimate_remaining_matches,
     format_balance_match_friendly,
+    is_paid_community_unlocked,
+    resolve_community_qq_group,
 )
 from hex_helper.ui.hex_seal_overlay import (
     CoreEnergyState,
@@ -347,6 +349,7 @@ class LookupWindow(QWidget):
         on_dismiss_newbie_banner: Callable[[], None] | None = None,
         on_open_hotkeys: Callable[[], None] | None = None,
         on_open_feedback: Callable[[], None] | None = None,
+        on_open_community_group: Callable[[], None] | None = None,
         on_reset_overlay_sizes: Callable[[], None] | None = None,
         *,
         devlab_active: bool = False,
@@ -380,6 +383,7 @@ class LookupWindow(QWidget):
         self._on_dismiss_newbie_banner = on_dismiss_newbie_banner
         self._on_open_hotkeys = on_open_hotkeys
         self._on_open_feedback = on_open_feedback
+        self._on_open_community_group = on_open_community_group
         self._on_reset_overlay_sizes = on_reset_overlay_sizes
         self._on_devlab_badge_clicked = on_devlab_badge_clicked
         self._on_search_settled = on_search_settled
@@ -453,6 +457,8 @@ class LookupWindow(QWidget):
         self.logout_btn = None
         self.check_update_btn = None
         self.rescan_lol_btn = None
+        self.community_group_btn: HextechActionButton | None = None
+        self.account_group_btn: QPushButton | None = None
 
         self.setWindowTitle(f"HexHelper v{APP_VERSION} · 海克斯大乱斗客户端")
         self.setWindowIcon(load_app_icon())
@@ -640,6 +646,12 @@ class LookupWindow(QWidget):
         self.feedback_btn = HextechActionButton("问题反馈", variant="gold", height=34)
         self.feedback_btn.setToolTip("遇到识别异常或报错？点击一键反馈并附带最近 20 局脱敏运行日志")
         self.feedback_btn.clicked.connect(lambda: self._on_open_feedback and self._on_open_feedback())
+        if self._commercial:
+            self.community_group_btn = HextechActionButton("玩家交流群", variant="gold", height=34)
+            self.community_group_btn.setToolTip("付费用户可解锁官方玩家交流群（点击查看说明）")
+            self.community_group_btn.clicked.connect(
+                lambda: self._on_open_community_group and self._on_open_community_group()
+            )
         self.footer_coach_btn = HextechActionButton("呼叫参谋推演 F6", variant="cyan", pointed_right=True, height=34)
         self.footer_coach_btn.setMinimumWidth(172)
         self.footer_coach_btn.clicked.connect(lambda: self._on_test_coach and self._on_test_coach())
@@ -653,6 +665,8 @@ class LookupWindow(QWidget):
         fl.addWidget(self.cal_btn)
         fl.addWidget(sync_btn)
         fl.addWidget(self.feedback_btn)
+        if self.community_group_btn is not None:
+            fl.addWidget(self.community_group_btn)
         fl.addStretch(1)
         fl.addWidget(self.footer_coach_btn)
         fl.addSpacing(14)
@@ -1304,8 +1318,21 @@ class LookupWindow(QWidget):
         self.coach_page_status.setFont(display_font(12, bold=True, letter_spacing=0.8))
         self.coach_page_status.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
 
+        user_row = QHBoxLayout()
+        user_row.setContentsMargins(0, 0, 0, 0)
+        user_row.setSpacing(10)
         self.account_user_lbl = QLabel("账号：未登录（登录后可使用云端 AI 参谋）")
         self.account_user_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-size: 12px; font-weight: bold;")
+        self.account_group_btn = QPushButton("🔒 交流群（付费解锁）")
+        self.account_group_btn.setFixedHeight(22)
+        self.account_group_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.account_group_btn.clicked.connect(
+            lambda: self._on_open_community_group and self._on_open_community_group()
+        )
+        self._refresh_community_group_ui(None)
+        user_row.addWidget(self.account_user_lbl)
+        user_row.addStretch(1)
+        user_row.addWidget(self.account_group_btn)
 
         wallet_line = QHBoxLayout()
         wallet_line.setSpacing(14)
@@ -1318,7 +1345,7 @@ class LookupWindow(QWidget):
         wallet_line.addStretch(1)
 
         info_col.addWidget(self.coach_page_status)
-        info_col.addWidget(self.account_user_lbl)
+        info_col.addLayout(user_row)
         info_col.addLayout(wallet_line)
         al.addLayout(info_col)
 
@@ -1349,14 +1376,18 @@ class LookupWindow(QWidget):
         tier_row.setSpacing(6)
         tier_hdr = QLabel("AI 副驾档位：")
         tier_hdr.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-size: 11px; font-weight: bold;")
-        self.tier_auto_btn = QPushButton("Auto 智能混合 (推荐 · 约3毛/局)")
+        self.tier_auto_btn = QPushButton("Auto 智能混合 (约320-400分/局)")
         self.tier_auto_btn.setToolTip(
-            "推荐默认：开局读条简报+质变大变阵走顶配 Gemini，日常反制走极速 DeepSeek，兼顾大脑与超低成本"
+            "推荐默认：开局简报与质变大变阵走旗舰推理档，日常反制走极速经济档；常规约 320-400 积分/局，会随游戏时长与按 F6 次数增加"
         )
-        self.tier_a_btn = QPushButton("A档 · 极速省钱 (约2毛/局)")
-        self.tier_a_btn.setToolTip("全程走极速 DeepSeek 模型，单局约 2 毛钱（2 / 8 积分/1K tokens）")
-        self.tier_b_btn = QPushButton("B档 · 顶配旗舰 (约1.1元/局)")
-        self.tier_b_btn.setToolTip("全程走顶配 Gemini 旗舰推理，适合高强度复杂对局（5.4 / 27 积分/1K tokens）")
+        self.tier_a_btn = QPushButton("A档 · 节能 (约150-190分/局)")
+        self.tier_a_btn.setToolTip(
+            "全程走极速经济档，晚间及周末常规约 150-190 积分/局（工作日白天高峰 09:00-12:00 / 14:00-18:00 随算力峰谷浮动）"
+        )
+        self.tier_b_btn = QPushButton("B档 · 顶配旗舰 (土豪随意)")
+        self.tier_b_btn.setToolTip(
+            "全程拉满旗舰深度推理，常规约 900-1,300 积分/局，适合五排硬仗或不在乎消耗的玩家"
+        )
         for tb in (self.tier_auto_btn, self.tier_a_btn, self.tier_b_btn):
             tb.setFixedHeight(26)
             tb.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1381,7 +1412,7 @@ class LookupWindow(QWidget):
         til.setContentsMargins(10, 4, 10, 4)
         til.setSpacing(2)
         self.tier_info_lbl = QLabel(
-            "✓ 永久免费不锁：英雄大数据 / 3-4卡识别 / 组合路线 / 本地 5ms 出装  |  ◈ Auto 智能混合：开局定盘与质变走旗舰推理档，日常反制走极速经济档（约 3 毛/局 · 服务期内有效）"
+            "✓ 永久免费不锁：英雄大数据 / 3-4卡识别 / 组合路线 / 本地 5ms 出装  |  ◈ Auto 智能混合：开局定盘与质变走旗舰推理档，日常反制走极速经济档（约 320-400 积分/局，随时长增加 · 服务期内有效）"
         )
         self.tier_info_lbl.setWordWrap(True)
         self.tier_info_lbl.setStyleSheet(
@@ -1969,6 +2000,42 @@ class LookupWindow(QWidget):
             if self.pages.currentIndex() in (0, 1):
                 self._switch_page(2, force=True)
 
+    def _refresh_community_group_ui(self, wallet: dict[str, Any] | None) -> None:
+        if not self._commercial:
+            return
+        unlocked = is_paid_community_unlocked(wallet)
+        qq = resolve_community_qq_group(wallet) if unlocked else ""
+        if unlocked and qq:
+            if self.account_group_btn is not None:
+                self.account_group_btn.setText(f"◈ 交流群：{qq}")
+                self.account_group_btn.setToolTip(
+                    f"已解锁付费玩家交流群 QQ：{qq}（点击弹窗一键复制群号）"
+                )
+                self.account_group_btn.setStyleSheet(
+                    "QPushButton { background-color: rgba(10, 200, 185, 34); border: 1px solid #0AC8B9; "
+                    "border-radius: 2px; padding: 0px 10px; color: #5EEAD4; font-size: 11px; font-weight: bold; }"
+                    "QPushButton:hover { background-color: rgba(10, 200, 185, 58); color: #FFFFFF; }"
+                )
+            if self.community_group_btn is not None:
+                self.community_group_btn.setToolTip(
+                    f"已解锁付费玩家交流群 QQ：{qq}（点击弹窗查看与一键复制）"
+                )
+        else:
+            if self.account_group_btn is not None:
+                self.account_group_btn.setText("🔒 交流群（付费解锁）")
+                self.account_group_btn.setToolTip(
+                    "完成任意一笔算力充值即可解锁 QQ 交流群（无注册门槛防脚本刷群策略，点击查看详情）"
+                )
+                self.account_group_btn.setStyleSheet(
+                    "QPushButton { background-color: rgba(9, 20, 40, 210); border: 1px solid #785A28; "
+                    "border-radius: 2px; padding: 0px 10px; color: #C8AA6E; font-size: 11px; font-weight: bold; }"
+                    "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; background-color: rgba(18, 34, 58, 230); }"
+                )
+            if self.community_group_btn is not None:
+                self.community_group_btn.setToolTip(
+                    "付费用户可解锁官方玩家交流群（点击查看说明）"
+                )
+
     def set_account_state(
         self,
         username: str | None,
@@ -1997,6 +2064,7 @@ class LookupWindow(QWidget):
         logged_in = bool(username)
         self.login_btn.setVisible(not logged_in)
         self.logout_btn.setVisible(logged_in)
+        self._refresh_community_group_ui(wallet if (logged_in and isinstance(wallet, dict)) else None)
 
         if cutoff_code in ("SERVICE_LOCKED", "CLIENT_UPDATE_REQUIRED"):
             self._cutoff_code = cutoff_code
@@ -2236,8 +2304,8 @@ class LookupWindow(QWidget):
     def _build_settings_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(22, 10, 22, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(22, 8, 22, 8)
+        lay.setSpacing(6)
 
         form_card = HextechInteractiveCard("#C8AA6E")
         fl = QVBoxLayout(form_card)
@@ -2441,7 +2509,7 @@ class LookupWindow(QWidget):
 
         diag_card = HextechInteractiveCard("#0397AB")
         dl = QVBoxLayout(diag_card)
-        dl.setContentsMargins(16, 10, 16, 10)
+        dl.setContentsMargins(16, 8, 16, 8)
         dl.setSpacing(4)
         diag_hdr_row = QHBoxLayout()
         diag_hdr_row.setContentsMargins(0, 0, 0, 0)

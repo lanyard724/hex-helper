@@ -111,6 +111,7 @@ class VisionFrameOutput:
     fast_reroll_slot: int | None = None
     fast_vanish_only: bool = False
     plan_b_ran: bool = False
+    capture_mono: float = 0.0
 
 
 def compute_center_mean_saturation(frame_bgr: np.ndarray | None) -> float | None:
@@ -190,7 +191,15 @@ class HexVisionWorker:
     FAST_VANISH_INTERVAL_S = 0.06
     PLAN_B_INTERVAL_S = 2.5
     IDLE_WAIT_INTERVAL_S = 0.25
+    DEFECT_WARN_THROTTLE_S = 5.0
 
+    _CODE_DEFECT_EXCEPTIONS: tuple[type[Exception], ...] = (
+        NameError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        IndexError,
+    )
     _COALESCE_CMDS: frozenset[str] = frozenset(
         {"force_rescan", "plan_b_rescan", "update_rois", "update_catalog", "set_locale", "reload_icons", "reset_match", "capture_picker_refs", "stop"}
     )
@@ -271,6 +280,7 @@ class HexVisionWorker:
         self._last_fast_reroll_slot: int | None = None
         self._last_fast_reroll_mono: float = 0.0
         self._ocr_init_attempted: bool = ocr_engine is not None
+        self._last_defect_warn_mono: dict[str, float] = {}
 
     def set_on_output(self, callback: Callable[[VisionFrameOutput], None] | None) -> None:
         self._on_output = callback
@@ -614,6 +624,7 @@ class HexVisionWorker:
         capturer = self._ensure_capturer()
 
         t_cap0 = time.perf_counter()
+        capture_mono = float(self._clock_fn())
         cap = capturer.grab(region=game_rect.as_bbox())
         capture_ms = (time.perf_counter() - t_cap0) * 1000.0
         backend = str(getattr(capturer, "backend", getattr(cap, "backend", "")) or "")
@@ -638,6 +649,7 @@ class HexVisionWorker:
                 error="black_frame" if plan_b_force else "",
                 is_black=True,
                 consecutive_black_frames=consec_black,
+                capture_mono=capture_mono,
             )
 
         frame_bgr = cap.frame_bgr
@@ -812,6 +824,7 @@ class HexVisionWorker:
             is_black=False,
             consecutive_black_frames=consec_black,
             plan_b_ran=plan_b_ran,
+            capture_mono=capture_mono,
         )
 
     def run_once(self, *, force: bool = False, plan_b_force: bool = False) -> VisionFrameOutput | None:
@@ -969,6 +982,29 @@ class HexVisionWorker:
                 except Exception:
                     pass
 
+    def _log_loop_exception(self, context_label: str, exc: Exception) -> None:
+        """Log code-defect exceptions at throttled WARNING with traceback; keep transient noise at DEBUG."""
+        if isinstance(exc, self._CODE_DEFECT_EXCEPTIONS):
+            now_mono = self._clock_fn()
+            key = f"{context_label}:{type(exc).__name__}"
+            last_warn = self._last_defect_warn_mono.get(key)
+            if last_warn is None or (now_mono - last_warn) >= self.DEFECT_WARN_THROTTLE_S:
+                self._last_defect_warn_mono[key] = now_mono
+                logger.warning(
+                    "HexVisionWorker %s failed with code defect: %s",
+                    context_label,
+                    exc,
+                    exc_info=True,
+                )
+            else:
+                logger.debug(
+                    "HexVisionWorker %s failed with code defect (throttled): %s",
+                    context_label,
+                    exc,
+                )
+            return
+        logger.debug("HexVisionWorker %s failed: %s", context_label, exc)
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             should_stop = False
@@ -978,7 +1014,7 @@ class HexVisionWorker:
                         should_stop = True
                         break
                 except Exception as exc:
-                    logger.debug("HexVisionWorker command %s failed: %s", cmd, exc)
+                    self._log_loop_exception(f"command {cmd}", exc)
                     ctx = self.get_context()
                     self._emit_output(
                         VisionFrameOutput(
@@ -1008,7 +1044,7 @@ class HexVisionWorker:
                         if vanish_out is not None:
                             self._emit_output(vanish_out)
                     except Exception as exc:
-                        logger.debug("HexVisionWorker fast vanish check error: %s", exc)
+                        self._log_loop_exception("fast vanish check", exc)
 
                 # Full 350ms vision tick
                 if (now_mono - self._last_full_tick_mono) >= self._tick_interval_s:
@@ -1018,7 +1054,7 @@ class HexVisionWorker:
                         if out is not None:
                             self._emit_output(out)
                     except Exception as exc:
-                        logger.debug("HexVisionWorker tick failed: %s", exc)
+                        self._log_loop_exception("tick", exc)
                         self._emit_output(
                             VisionFrameOutput(
                                 vision_gen=ctx.vision_gen,

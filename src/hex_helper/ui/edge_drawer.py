@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from hex_helper.bridge.protocol import CoachAdvicePayload, normalize_opening_brief
 from hex_helper.config import HotkeyConfig, format_display_patch
+from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exclusion_item_id
 from hex_helper.data.provider import AugmentInfo, DatasetDescriptor
 from hex_helper.data.special_builds import get_special_augment_db
 from hex_helper.data.store import DataStore
@@ -136,6 +137,113 @@ def _clip_text(text: str, max_len: int) -> str:
     if len(s) <= max_len:
         return s
     return s[: max_len - 1] + "…"
+
+
+_SWAP_BUY_ID_KEYS: tuple[str, ...] = (
+    "buy_item_id",
+    "target_item_id",
+    "new_item_id",
+    "item_id",
+    "to_item_id",
+    "buy_id",
+    "to_id",
+    "target_id",
+)
+_SWAP_BUY_NAME_KEYS: tuple[str, ...] = (
+    "buy_item_name",
+    "buy_name",
+    "target_name",
+    "new_name",
+    "item_name",
+    "name",
+)
+_SWAP_SELL_ID_KEYS: tuple[str, ...] = (
+    "sell_item_id",
+    "from_item_id",
+    "replace_item_id",
+    "old_item_id",
+    "sell_id",
+    "from_id",
+)
+_SWAP_SELL_NAME_KEYS: tuple[str, ...] = (
+    "sell_item_name",
+    "sell_name",
+    "from_name",
+    "old_name",
+    "replace_item_name",
+)
+_SWAP_REASON_KEYS: tuple[str, ...] = (
+    "reason",
+    "swap_reason",
+    "summary",
+    "text",
+    "description",
+)
+
+
+def _extract_recommended_swap(plan: Any) -> Any:
+    """Safely extract swap_analysis.recommended_swap from NextBuyPlan (dataclass or dict)."""
+    sa = getattr(plan, "swap_analysis", None) if plan is not None else None
+    if sa is None:
+        return None
+    rec = sa.get("recommended_swap") if isinstance(sa, dict) else getattr(sa, "recommended_swap", None)
+    if isinstance(rec, (list, tuple)):
+        return rec[0] if rec else None
+    return rec
+
+
+def _swap_field(swap_obj: Any, keys: tuple[str, ...]) -> str:
+    """Read the first non-empty string field from a swap recommendation object or dict."""
+    if swap_obj is None:
+        return ""
+    for key in keys:
+        val = swap_obj.get(key) if isinstance(swap_obj, dict) else getattr(swap_obj, key, None)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                return s
+    return ""
+
+
+def _format_matching_swap_text(
+    store: Any,
+    find_id_fn: Callable[[str], str],
+    swap_rec: Any,
+    target_norm: str,
+    target_name: str,
+) -> str:
+    """Return full '卖【原装备】→换【新装备】' wording when swap_rec targets target_norm."""
+    if swap_rec is None:
+        return ""
+    raw_buy_id = _swap_field(swap_rec, _SWAP_BUY_ID_KEYS)
+    raw_buy_name = _swap_field(swap_rec, _SWAP_BUY_NAME_KEYS)
+    if not raw_buy_id and raw_buy_name:
+        raw_buy_id = find_id_fn(raw_buy_name)
+    swap_buy_norm = normalize_item_id(raw_buy_id) if raw_buy_id else ""
+    matches = bool(target_norm and swap_buy_norm and swap_buy_norm == target_norm) or bool(
+        not swap_buy_norm and raw_buy_name and target_name and raw_buy_name == target_name
+    )
+    if not matches:
+        return ""
+
+    sell_id = _swap_field(swap_rec, _SWAP_SELL_ID_KEYS)
+    sell_name = _swap_field(swap_rec, _SWAP_SELL_NAME_KEYS)
+    if not sell_id and sell_name:
+        sell_id = find_id_fn(sell_name)
+    if sell_id and store is not None:
+        sinfo = store.get_item_info(sell_id)
+        base_sell = sell_name or (sinfo.name if sinfo.name and not sinfo.name.startswith("装备#") else "")
+        sell_disp = store.display_item_name(sell_id, base_sell) if base_sell else ""
+    else:
+        sell_disp = sell_name
+
+    swap_reason = _swap_field(swap_rec, _SWAP_REASON_KEYS)
+    if swap_reason and "卖" in swap_reason and ("→换" in swap_reason or "换" in swap_reason):
+        return swap_reason
+    if sell_disp:
+        pair_txt = f"卖【{sell_disp}】→换【{target_name}】"
+        return f"{pair_txt}：{swap_reason}" if swap_reason else pair_txt
+    return swap_reason
 
 
 class EdgeBuildDrawer(QWidget):
@@ -836,9 +944,13 @@ class EdgeBuildDrawer(QWidget):
         self._rm_lay = rm_lay
 
         rm_top = QHBoxLayout()
+        rm_top.setSpacing(6)
         self.rm_hdr_lbl = QLabel("◈ 出装路线")
         self.rm_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold; font-size: 10px;")
         self.backup_item_lbl = QLabel("")
+        self.backup_item_lbl.setWordWrap(True)
+        self.backup_item_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.backup_item_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.backup_item_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 10px;")
         rm_top.addWidget(self.rm_hdr_lbl)
         rm_top.addStretch(1)
@@ -4495,15 +4607,42 @@ class EdgeBuildDrawer(QWidget):
 
         coach_primary = None
         coach_backup = None
+        ex_db = get_item_exclusion_db()
+        my_augs = getattr(self, "_selected_augments", ()) or ()
         if adv and adv.next_items:
-            unowned = [it for it in adv.next_items if not (it.item_id and item_is_owned(it.item_id, self._my_items))]
+            unowned = []
+            for it in adv.next_items:
+                cand_id = it.item_id or self._find_item_id_by_name(it.name)
+                if cand_id and item_is_owned(cand_id, self._my_items):
+                    continue
+                if (
+                    cand_id
+                    and not _is_justified_swap_or_elixir(it)
+                    and ex_db.is_mutually_exclusive_with_owned(
+                        cand_id,
+                        self._my_items,
+                        selected_augments=my_augs,
+                        store=store,
+                    )
+                ):
+                    continue
+                unowned.append(it)
             if is_full_build:
                 # At 6-slot full build, reject casual/stale 7th major items without explicit swap justification
                 unowned = [it for it in unowned if _is_justified_swap_or_elixir(it)]
             if unowned:
                 # Honor committed locked_next_item if present in coach list (prevents routine death flip-flopping!)
                 locked_norm = normalize_item_id(self._locked_next_item) if (self._locked_next_item and not is_full_build) else ""
-                if locked_norm and not item_is_owned(locked_norm, self._my_items):
+                if (
+                    locked_norm
+                    and not item_is_owned(locked_norm, self._my_items)
+                    and not ex_db.is_mutually_exclusive_with_owned(
+                        locked_norm,
+                        self._my_items,
+                        selected_augments=my_augs,
+                        store=store,
+                    )
+                ):
                     match_idx = next(
                         (
                             i
@@ -4536,6 +4675,7 @@ class EdgeBuildDrawer(QWidget):
 
         target_id = ""
         target_name = ""
+        target_norm = ""
         pill_eff_cost = 0
         pill_aff = False
         pill_gap = 0
@@ -4544,11 +4684,22 @@ class EdgeBuildDrawer(QWidget):
         norm_w = max(288.0, float(eff_w) / max(0.85, self._ui_scale))
         reason_chars = max(16, int((norm_w - 104.0) / 9.5))
         buy_chars = max(26, int((norm_w - 36.0) / 8.0))
+        eff_reason_chars = max(60, reason_chars * 2 + 16)
+        eff_buy_chars = max(72, buy_chars * 2 + 12)
         boots_chars = max(12, int((norm_w - 130.0) / 11.5))
         threat_chars = max(13, int((norm_w - 120.0) / 11.0))
         coach_tip_chars = max(22, int((norm_w - 48.0) / 10.5))
         coach_sum_chars = max(36, int((norm_w - 30.0) / 7.0))
         self.next_source_lbl.setVisible(eff_w >= 312)
+
+        swap_rec = _extract_recommended_swap(plan)
+
+        def _backup_prefix(fb_mode_val: str) -> str:
+            if is_full_build and fb_mode_val == "five_plus_boots":
+                return "卖鞋可换："
+            if is_full_build and fb_mode_val == "six_complete":
+                return "局势可换："
+            return "备选："
 
         if coach_primary is not None:
             target_id = coach_primary.item_id or self._find_item_id_by_name(coach_primary.name)
@@ -4558,6 +4709,10 @@ class EdgeBuildDrawer(QWidget):
                 else coach_primary.name
             )
             target_norm = normalize_item_id(target_id)
+            is_full_build_swap = bool(
+                (is_full_build and target_norm not in ELIXIR_IDS)
+                or (swap_rec is not None)
+            )
             eff_cost, eff_aff, eff_gap, live_hint = (
                 compute_item_buy_now(store, target_id, self._my_items, self._my_gold)
                 if (store and target_id)
@@ -4572,21 +4727,51 @@ class EdgeBuildDrawer(QWidget):
                 self.next_item_title_lbl.setText(f"▶ {target_name}")
             self._set_cost_badge(eff_cost, eff_aff, eff_gap)
             self.next_source_lbl.setText("参谋")
-            self.next_reason_lbl.setText(_clip_text(coach_primary.reason, reason_chars))
+            reason_limit = eff_reason_chars if is_full_build_swap else reason_chars
+            self.next_reason_lbl.setText(_clip_text(coach_primary.reason, reason_limit))
             self.next_reason_lbl.setToolTip(coach_primary.reason)
 
             # Use Coach buy_now ONLY if freshly matched to current gold/items & primary is still #1;
             # otherwise recompute at 0ms from live gold so shop advice NEVER lags behind!
-            use_coach_buy_now = bool(
-                adv.buy_now
-                and not advice_stale
+            # Preserve explicit swap wording ("卖"/"换") across gold drift when items are unchanged.
+            coach_buy_has_swap = bool(adv.buy_now and ("卖" in adv.buy_now or "换" in adv.buy_now))
+            preserve_swap_buy_now = bool(
+                is_full_build_swap
+                and not items_changed
+                and coach_buy_has_swap
                 and adv.next_items
                 and coach_primary is adv.next_items[0]
+            )
+            use_coach_buy_now = bool(
+                adv.buy_now
+                and adv.next_items
+                and coach_primary is adv.next_items[0]
+                and (not advice_stale or preserve_swap_buy_now)
             )
             buy_txt = adv.buy_now if use_coach_buy_now else (live_hint or f"目标：{target_name}")
             if store and store.client_locale != "zh_cn" and coach_primary.name and target_name != coach_primary.name:
                 buy_txt = buy_txt.replace(coach_primary.name, target_name)
-            self.buy_now_lbl.setText(f"💰 {_clip_text(buy_txt, buy_chars)}")
+
+            if (
+                is_full_build_swap
+                and swap_rec is not None
+                and "卖" not in (coach_primary.reason or "")
+            ):
+                matched_swap_txt = _format_matching_swap_text(
+                    store,
+                    self._find_item_id_by_name,
+                    swap_rec,
+                    target_norm,
+                    target_name,
+                )
+                if matched_swap_txt and "卖" not in buy_txt:
+                    if not buy_txt or buy_txt == f"目标：{target_name}":
+                        buy_txt = matched_swap_txt
+                    else:
+                        buy_txt = f"{matched_swap_txt} · {buy_txt}"
+
+            buy_limit = eff_buy_chars if is_full_build_swap else buy_chars
+            self.buy_now_lbl.setText(f"💰 {_clip_text(buy_txt, buy_limit)}")
             self.buy_now_lbl.setToolTip(buy_txt)
 
             if coach_backup is not None:
@@ -4596,39 +4781,115 @@ class EdgeBuildDrawer(QWidget):
                     if (store and bak_id)
                     else coach_backup.name
                 )
-                self.backup_item_lbl.setText(f"备选：{_short_item_name(bak_disp)}")
-                self.backup_item_lbl.setToolTip(f"{bak_disp}：{coach_backup.reason}")
+                bak_reason_str = str(coach_backup.reason or "").strip()
+                if is_full_build and ("卖" in bak_reason_str or "→换" in bak_reason_str):
+                    fb_mode = getattr(plan, "full_build_mode", "") if plan is not None else ""
+                    if not fb_mode and inv is not None:
+                        fb_mode = (
+                            "five_plus_boots"
+                            if inv.is_full_build_with_boots
+                            else ("six_complete" if inv.is_six_complete else "")
+                        )
+                    bak_prefix = _backup_prefix(fb_mode)
+                    bak_swap_disp = bak_reason_str
+                    if store and store.client_locale != "zh_cn" and coach_backup.name and bak_disp != coach_backup.name:
+                        bak_swap_disp = bak_swap_disp.replace(coach_backup.name, bak_disp)
+                    self.backup_item_lbl.setText(f"{bak_prefix}{_clip_text(bak_swap_disp, 64)}")
+                    self.backup_item_lbl.setToolTip(f"{bak_disp}：{bak_swap_disp}")
+                else:
+                    self.backup_item_lbl.setText(f"备选：{_short_item_name(bak_disp)}")
+                    self.backup_item_lbl.setToolTip(f"{bak_disp}：{coach_backup.reason}")
             else:
                 self.backup_item_lbl.setText("")
         elif plan is not None:
             target_id = plan.target.item_id
             target_name = store.display_item_name(target_id, plan.target.name) if store else plan.target.name
+            target_norm = normalize_item_id(target_id)
+            is_full_build_swap = bool(
+                (is_full_build and target_norm not in ELIXIR_IDS)
+                or (swap_rec is not None)
+            )
             pill_eff_cost, pill_aff, pill_gap = plan.effective_cost, plan.affordable_now, plan.gold_gap
-            if is_full_build and normalize_item_id(target_id) in ELIXIR_IDS:
+            if is_full_build and target_norm in ELIXIR_IDS:
                 self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_name}")
+            elif is_full_build:
+                self.next_item_title_lbl.setText(f"⇄ 建议换装 · {target_name}")
             else:
                 self.next_item_title_lbl.setText(f"▶ {target_name}")
             self._set_cost_badge(plan.effective_cost, plan.affordable_now, plan.gold_gap)
             self.next_source_lbl.setText("本地")
             reason_raw = "；".join(plan.target.reasons)
-            self.next_reason_lbl.setText(_clip_text(reason_raw, reason_chars))
+            reason_limit = (
+                eff_reason_chars
+                if (is_full_build_swap or "卖" in reason_raw or "→换" in reason_raw)
+                else reason_chars
+            )
+            self.next_reason_lbl.setText(_clip_text(reason_raw, reason_limit))
             self.next_reason_lbl.setToolTip(reason_raw)
-            buy_hint_disp = plan.buy_now_hint
-            if store and store.client_locale != "zh_cn" and plan.target.name and target_name != plan.target.name:
-                buy_hint_disp = buy_hint_disp.replace(plan.target.name, target_name)
-            self.buy_now_lbl.setText(f"💰 {_clip_text(buy_hint_disp, buy_chars)}")
-            self.buy_now_lbl.setToolTip(buy_hint_disp)
+
+            fb_mode = getattr(plan, "full_build_mode", "") or ""
+            bak_swap_text = ""
             if plan.backup is not None:
-                lbl_prefix = "卖鞋可换：" if is_full_build else "备选："
+                lbl_prefix = _backup_prefix(fb_mode)
                 bak_disp = (
                     store.display_item_name(plan.backup.item_id, plan.backup.name)
                     if store
                     else plan.backup.name
                 )
-                self.backup_item_lbl.setText(f"{lbl_prefix}{_short_item_name(bak_disp)}")
-                self.backup_item_lbl.setToolTip(f"{bak_disp}（{plan.backup.price}G）")
+                bak_reasons = [
+                    str(r).strip()
+                    for r in (getattr(plan.backup, "reasons", None) or ())
+                    if str(r).strip()
+                ]
+                bak_has_swap = any(("卖" in r or "→换" in r) for r in bak_reasons)
+                if is_full_build and bak_has_swap:
+                    swap_parts = [r for r in bak_reasons if ("卖" in r or "→换" in r)]
+                    other_parts = [r for r in bak_reasons if r not in swap_parts]
+                    bak_swap_text = "；".join(swap_parts + other_parts)
+                elif (
+                    is_full_build
+                    and swap_rec is not None
+                    and fb_mode in ("six_complete", "five_plus_boots")
+                ):
+                    bak_swap_text = _format_matching_swap_text(
+                        store,
+                        self._find_item_id_by_name,
+                        swap_rec,
+                        normalize_item_id(plan.backup.item_id),
+                        bak_disp,
+                    )
+
+                if bak_swap_text:
+                    if store and store.client_locale != "zh_cn" and plan.backup.name and bak_disp != plan.backup.name:
+                        bak_swap_text = bak_swap_text.replace(plan.backup.name, bak_disp)
+                    self.backup_item_lbl.setText(f"{lbl_prefix}{_clip_text(bak_swap_text, 64)}")
+                    self.backup_item_lbl.setToolTip(f"{bak_swap_text}（{plan.backup.price}G）")
+                else:
+                    self.backup_item_lbl.setText(f"{lbl_prefix}{_short_item_name(bak_disp)}")
+                    self.backup_item_lbl.setToolTip(f"{bak_disp}（{plan.backup.price}G）")
             else:
                 self.backup_item_lbl.setText("")
+
+            buy_hint_disp = plan.buy_now_hint
+            if store and store.client_locale != "zh_cn" and plan.target.name and target_name != plan.target.name:
+                buy_hint_disp = buy_hint_disp.replace(plan.target.name, target_name)
+            if is_full_build_swap and swap_rec is not None and "卖" not in buy_hint_disp:
+                matched_plan_swap = _format_matching_swap_text(
+                    store,
+                    self._find_item_id_by_name,
+                    swap_rec,
+                    target_norm,
+                    target_name,
+                )
+                if matched_plan_swap:
+                    if not buy_hint_disp or buy_hint_disp == f"目标：{target_name}":
+                        buy_hint_disp = matched_plan_swap
+                    else:
+                        buy_hint_disp = f"{matched_plan_swap} · {buy_hint_disp}"
+            buy_has_swap = bool(bak_swap_text or "卖" in buy_hint_disp or "→换" in buy_hint_disp)
+            buy_limit = eff_buy_chars if (is_full_build_swap or buy_has_swap) else buy_chars
+            self.buy_now_lbl.setText(f"💰 {_clip_text(buy_hint_disp, buy_limit)}")
+            self.buy_now_lbl.setToolTip(buy_hint_disp)
         else:
             self.next_item_title_lbl.setText("▶ 等待锁定英雄")
             self.next_cost_badge.hide()
@@ -4652,7 +4913,7 @@ class EdgeBuildDrawer(QWidget):
             prog = 1.0 if pill_aff else max(0.0, min(0.98, (pill_eff_cost - pill_gap) / float(pill_eff_cost)))
             self.pill_item_ring.set_state(pill_pm, progress=prog, ready=pill_aff, fallback_text=_short_item_name(target_name))
             if pill_aff:
-                p_txt = "可买" if not is_full_build else "合剂"
+                p_txt = "可买" if not is_full_build else ("合剂" if target_norm in ELIXIR_IDS else "可换")
                 p_qss = "border: none; background: transparent; color: #6EE7B7; font-size: 9px; font-weight: bold;"
             else:
                 p_txt = f"-{pill_gap}"
@@ -4686,11 +4947,16 @@ class EdgeBuildDrawer(QWidget):
                     seen_names.add(disp_boot)
                     steps_visual.append((inv.tier2_boots_id, disp_boot, "owned"))
 
+        rem_pairs: list[tuple[str, str]] = []
+        rem_excl_ids: list[str] = []
+
         def _append_rem(iid_raw: str, nm_raw: str) -> None:
             nm_clean = (nm_raw or "").strip()
             if not nm_clean or nm_clean.startswith("装备#"):
                 return
-            nid = normalize_item_id(iid_raw) if iid_raw else self._find_item_id_by_name(nm_clean)
+            raw_resolved = str(iid_raw or "").strip() or self._find_item_id_by_name(nm_clean)
+            nid = normalize_item_id(raw_resolved) if raw_resolved else ""
+            excl_id = normalize_exclusion_item_id(raw_resolved or nid)
             if store is not None and nid:
                 if store.static.items and nid not in store.static.items:
                     return
@@ -4700,11 +4966,30 @@ class EdgeBuildDrawer(QWidget):
                 if info.category in ("consumable", "boots") or (info.category != "complete_equipment" and info.gold < 2200):
                     return
                 nm_clean = store.display_item_name(nid, info.name)
+            if excl_id and ex_db.is_mutually_exclusive_with_owned(
+                excl_id,
+                self._my_items,
+                selected_augments=my_augs,
+                store=store,
+            ):
+                return
+            if excl_id and any(
+                ex_db.are_mutually_exclusive_in_plan(
+                    excl_id,
+                    prev_excl_id,
+                    selected_augments=my_augs,
+                    owned_items=self._my_items,
+                    store=store,
+                )
+                for prev_excl_id in rem_excl_ids
+            ):
+                return
             if nm_clean in seen_names or any(n == nm_clean for _, n in rem_pairs):
                 return
             rem_pairs.append((nid, nm_clean))
+            if excl_id:
+                rem_excl_ids.append(excl_id)
 
-        rem_pairs: list[tuple[str, str]] = []
         if not is_full_build:
             if self._committed_plan and store is not None:
                 for iid in self._committed_plan:

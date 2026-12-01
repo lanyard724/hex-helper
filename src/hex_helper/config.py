@@ -233,6 +233,7 @@ class AppConfig:
     lobby_scout_enabled: bool = True
     recap_template: str = DEFAULT_RECAP_TEMPLATE
     unsealed_user_ids: list[str] = field(default_factory=list)
+    acknowledged_notices: list[str] = field(default_factory=list)
     seal_snooze_until: int = 0
     newbie_banner_dismissed: bool = False
     opening_brief_seal_dismissed_count: int = 0
@@ -309,6 +310,7 @@ class AppConfig:
             "lobby_scout_enabled",
             "recap_template",
             "unsealed_user_ids",
+            "acknowledged_notices",
             "seal_snooze_until",
             "newbie_banner_dismissed",
             "opening_brief_seal_dismissed_count",
@@ -337,15 +339,19 @@ class AppConfig:
             cfg.devlab_max_matches = 120
         cfg.auto_first_prismatic_mode = bool(cfg.auto_first_prismatic_mode)
         cfg.smart_picker_ai_gate = bool(cfg.smart_picker_ai_gate)
-        if isinstance(cfg.unsealed_user_ids, list):
-            cleaned_uids: list[str] = []
-            for item in cfg.unsealed_user_ids:
+
+        def _clean_unique_strs(val: object, limit: int = 64) -> list[str]:
+            if not isinstance(val, list):
+                return []
+            out: list[str] = []
+            for item in val:
                 s = str(item or "").strip()
-                if s and s not in cleaned_uids:
-                    cleaned_uids.append(s)
-            cfg.unsealed_user_ids = cleaned_uids[:64]
-        else:
-            cfg.unsealed_user_ids = []
+                if s and s not in out:
+                    out.append(s)
+            return out[:limit]
+
+        cfg.unsealed_user_ids = _clean_unique_strs(cfg.unsealed_user_ids)
+        cfg.acknowledged_notices = _clean_unique_strs(cfg.acknowledged_notices)
         try:
             cfg.seal_snooze_until = max(0, int(cfg.seal_snooze_until or 0))
         except (TypeError, ValueError):

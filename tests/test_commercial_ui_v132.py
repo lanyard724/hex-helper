@@ -29,7 +29,7 @@ def qapp() -> QApplication:
 
 
 def test_estimate_remaining_matches_tiers_and_edge_cases() -> None:
-    assert ESTIMATED_CREDITS_PER_MATCH == {"a": 220.0, "auto": 320.0, "b": 1100.0}
+    assert ESTIMATED_CREDITS_PER_MATCH == {"a": 170.0, "auto": 360.0, "b": 1100.0}
 
     assert estimate_remaining_matches(0.0, "auto") == 0
     assert estimate_remaining_matches(-50.0, "a") == 0
@@ -38,43 +38,43 @@ def test_estimate_remaining_matches_tiers_and_edge_cases() -> None:
     # Small positive balances >= 50 credits must not display misleading 0 局
     assert estimate_remaining_matches(50.0, "auto") == 1
     assert estimate_remaining_matches(120.0, "b") == 1
-    assert estimate_remaining_matches(219.0, "a") == 1
+    assert estimate_remaining_matches(169.0, "a") == 1
 
     # Standard match-count division per tier
-    assert estimate_remaining_matches(4850.0, "auto") == 15
-    assert estimate_remaining_matches(4850.0, "a") == 22
+    assert estimate_remaining_matches(4850.0, "auto") == 13
+    assert estimate_remaining_matches(4850.0, "a") == 28
     assert estimate_remaining_matches(4850.0, "b") == 4
-    assert estimate_remaining_matches(10000.0, "auto") == 31
-    assert estimate_remaining_matches(10000.0, "a") == 45
+    assert estimate_remaining_matches(10000.0, "auto") == 27
+    assert estimate_remaining_matches(10000.0, "a") == 58
     assert estimate_remaining_matches(10000.0, "b") == 9
 
     # Case-insensitive & unknown tier falls back to auto
-    assert estimate_remaining_matches(4850.0, "AUTO") == 15
-    assert estimate_remaining_matches(4850.0, "unknown") == 15
+    assert estimate_remaining_matches(4850.0, "AUTO") == 13
+    assert estimate_remaining_matches(4850.0, "unknown") == 13
 
 
 def test_format_balance_match_friendly_display() -> None:
-    assert format_balance_match_friendly(4850.0, "auto") == "约剩 15 局 (4,850 积分)"
-    assert format_balance_match_friendly(10000.0, "a") == "约剩 45 局 (10,000 积分)"
+    assert format_balance_match_friendly(4850.0, "auto") == "约剩 13 局 (4,850 积分)"
+    assert format_balance_match_friendly(10000.0, "a") == "约剩 58 局 (10,000 积分)"
     assert format_balance_match_friendly(10000.0, "b") == "约剩 9 局 (10,000 积分)"
     assert format_balance_match_friendly(80.0, "b") == "约剩 1 局 (80 积分)"
     assert format_balance_match_friendly(0.0, "auto") == "约剩 0 局 (0 积分)"
 
 
 def test_format_package_unit_hint_jiao_yuan_and_reassurance() -> None:
-    assert format_package_unit_hint(500, 5000, "auto") == "约 16 局 · 约 3 毛/局 · 服务期内有效"
-    assert format_package_unit_hint(1000, 10000, "auto") == "约 31 局 · 约 3 毛/局 · 服务期内有效"
-    assert format_package_unit_hint(3000, 30000, "auto") == "约 94 局 · 约 3 毛/局 · 服务期内有效"
-    assert format_package_unit_hint(5000, 50000, "auto") == "约 156 局 · 约 3 毛/局 · 服务期内有效"
+    assert format_package_unit_hint(500, 5000, "auto") == "约 14 局 · 约 4 毛/局 · 服务期内有效"
+    assert format_package_unit_hint(1000, 10000, "auto") == "约 28 局 · 约 4 毛/局 · 服务期内有效"
+    assert format_package_unit_hint(3000, 30000, "auto") == "约 83 局 · 约 4 毛/局 · 服务期内有效"
+    assert format_package_unit_hint(5000, 50000, "auto") == "约 139 局 · 约 4 毛/局 · 服务期内有效"
 
     # Tier A cheaper (~2 jiao/match), Tier B in yuan (~1.1 yuan/match)
-    assert format_package_unit_hint(1000, 10000, "a") == "约 45 局 · 约 2 毛/局 · 服务期内有效"
+    assert format_package_unit_hint(1000, 10000, "a") == "约 59 局 · 约 2 毛/局 · 服务期内有效"
     assert format_package_unit_hint(1000, 10000, "b") == "约 9 局 · 约 1.1 元/局 · 服务期内有效"
 
     # Edge cases: ultra-cheap promo, ~0.98 yuan avoids "10 毛/局", zero credits safe
     assert "不足 1 毛/局" in format_package_unit_hint(100, 5000, "auto")
-    assert "10 毛/局" not in format_package_unit_hint(970, 3200, "auto")
-    assert "约 1 元/局" in format_package_unit_hint(970, 3200, "auto")
+    assert "10 毛/局" not in format_package_unit_hint(970, 3600, "auto")
+    assert "约 1 元/局" in format_package_unit_hint(970, 3600, "auto")
     assert format_package_unit_hint(500, 0, "auto") == "服务期内有效"
 
 
@@ -82,7 +82,7 @@ def test_recharge_dialog_match_friendly_pills_balance_and_compact_height(qapp: Q
     cloud = CloudGatewayClient("https://api.priswebtool.site")
     dlg = RechargeDialog(cloud, auto_load=False, tier="auto", current_balance=4850.0)
     try:
-        assert "约剩 15 局 (4,850 积分)" in dlg.balance_lbl.text()
+        assert "约剩 13 局 (4,850 积分)" in dlg.balance_lbl.text()
 
         dlg._populate_packages(
             {
@@ -107,8 +107,8 @@ def test_recharge_dialog_match_friendly_pills_balance_and_compact_height(qapp: Q
 
         # Every package card has a Hextech gold/cyan pill with matches, per-match price & 服务期内有效
         assert len(dlg._pkg_cards) == 4
-        assert dlg._pkg_cards["pkg_5"].hint_pill.text() == "约 16 局 · 约 3 毛/局 · 服务期内有效"
-        assert dlg._pkg_cards["pkg_10"].hint_pill.text() == "约 31 局 · 约 3 毛/局 · 服务期内有效"
+        assert dlg._pkg_cards["pkg_5"].hint_pill.text() == "约 14 局 · 约 4 毛/局 · 服务期内有效"
+        assert dlg._pkg_cards["pkg_10"].hint_pill.text() == "约 28 局 · 约 4 毛/局 · 服务期内有效"
         assert "服务期内有效" in dlg._pkg_cards["pkg_50"].hint_pill.text()
         assert "7-10 局" not in dlg._pkg_cards["pkg_5"].radio.text()
 
@@ -147,7 +147,7 @@ def test_recharge_dialog_match_friendly_pills_balance_and_compact_height(qapp: Q
                 "wallet": {"balance_credits": 34850.0},
             }
         )
-        assert "约剩 108 局 (34,850 积分)" in dlg.balance_lbl.text()
+        assert "约剩 96 局 (34,850 积分)" in dlg.balance_lbl.text()
 
         # Strict LOL Hextech palette check: zero Web orange #FF5A1F, zero CDN URLs
         all_qss = dlg.styleSheet() + " ".join(w.styleSheet() for w in dlg.findChildren(QWidget))
@@ -189,18 +189,18 @@ def test_lookup_window_940x610_match_friendly_balance_recap_button_and_tier_card
         qapp.processEvents()
 
         # 1. Match-friendly balance leads with "约剩 X 局" and updates dynamically on tier switch
-        assert lw.account_balance_lbl.text().startswith("约剩 15 局 (4,850 积分)")
+        assert lw.account_balance_lbl.text().startswith("约剩 13 局 (4,850 积分)")
         assert "4.85" in lw.account_balance_lbl.text()
-        assert "约剩15局" in lw.coach_badge_lbl.text()
+        assert "约剩13局" in lw.coach_badge_lbl.text()
         assert "服务期内有效" in lw.account_est_lbl.text()
 
         lw.tier_a_btn.click()
         assert switched_tiers == ["a"]
-        assert lw.account_balance_lbl.text().startswith("约剩 22 局 (4,850 积分)")
+        assert lw.account_balance_lbl.text().startswith("约剩 28 局 (4,850 积分)")
         lw.tier_b_btn.click()
         assert lw.account_balance_lbl.text().startswith("约剩 4 局 (4,850 积分)")
         lw.tier_auto_btn.click()
-        assert lw.account_balance_lbl.text().startswith("约剩 15 局 (4,850 积分)")
+        assert lw.account_balance_lbl.text().startswith("约剩 13 局 (4,850 积分)")
 
         # 2. Free vs Paid + Auto hybrid tier explanation card
         assert lw.tier_info_card is not None

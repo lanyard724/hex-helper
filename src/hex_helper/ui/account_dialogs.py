@@ -33,8 +33,8 @@ from hex_helper.ui.theme import BASE_OVERLAY_QSS, body_font, display_font, load_
 from hex_helper.ui.win32_window import UiBridgeInvoker
 
 ESTIMATED_CREDITS_PER_MATCH: dict[str, float] = {
-    "a": 220.0,
-    "auto": 320.0,
+    "a": 170.0,
+    "auto": 360.0,
     "b": 1100.0,
 }
 
@@ -504,7 +504,7 @@ class SignupBonusDialog(QDialog):
         self.body_lbl = QLabel(
             f"{greet}\n\n"
             f"系统已自动向你的账户发放 {bonus_str} 积分新用户体验额度（{format_balance_match_friendly(self.bonus_credits, 'auto')}）：\n"
-            "• 推荐 Auto「智能混合」模式，开局简报与质变大变阵走顶配旗舰、日常反制走极速模型，约 3 毛/局\n"
+            "• 推荐 Auto「智能混合」模式，开局简报与质变大变阵走顶配旗舰、日常反制走极速模型，常规约 320-400 积分/局（随时长增加）\n"
             "• 局内抽屉与主界面可随时在 Auto / A 档 / B 档间自由切换，额度服务期内有效\n"
             "• 基础大数据梯度 / 3-4符文识别 / 海克斯组合路线 永久免费保留"
         )
@@ -520,6 +520,413 @@ class SignupBonusDialog(QDialog):
         self.ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(self.ok_btn)
         lay.addLayout(btn_row)
+
+
+MILESTONE_100_GIFT_NOTICE_ID = "milestone_100_gift_20261129"
+MILESTONE_100_GIFT_CREDITS = 1000
+MILESTONE_100_GIFT_ELIGIBLE_USER_IDS: frozenset[int] = frozenset(
+    {
+        3,
+        5,
+        6,
+        7,
+        8,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+    }
+)
+
+
+def build_milestone_gift_notice_key(user_id: int) -> str:
+    """Return per-account one-time notice persistence key for the 100-user gift."""
+    return f"{MILESTONE_100_GIFT_NOTICE_ID}:u{int(user_id)}"
+
+
+def should_show_milestone_gift_notice(
+    wallet: dict[str, Any] | None,
+    acknowledged_notices: list[str] | set[str] | tuple[str, ...] | None,
+) -> tuple[bool, str]:
+    """Return (eligible, notice_key) for the one-time 1,000-credit milestone gift modal."""
+    if not isinstance(wallet, dict):
+        return False, ""
+    role = str(wallet.get("role") or "").strip().lower()
+    if role == "admin":
+        return False, ""
+    user_status = str(wallet.get("status") or "active").strip().lower()
+    if user_status == "banned":
+        return False, ""
+    try:
+        user_id = int(wallet.get("id"))
+    except (TypeError, ValueError):
+        return False, ""
+    if user_id not in MILESTONE_100_GIFT_ELIGIBLE_USER_IDS:
+        return False, ""
+
+    key = build_milestone_gift_notice_key(user_id)
+    ack_set = {str(item or "").strip() for item in (acknowledged_notices or []) if str(item or "").strip()}
+    if key in ack_set or MILESTONE_100_GIFT_NOTICE_ID in ack_set:
+        return False, key
+    return True, key
+
+
+class MilestoneGiftDialog(QDialog):
+    """One-time Hextech gratitude modal notifying rewarded early users of their 1,000-credit gift."""
+
+    def __init__(
+        self,
+        username: str,
+        gift_credits: float = MILESTONE_100_GIFT_CREDITS,
+        *,
+        current_balance: float | None = None,
+        tier: str = "auto",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.username = (username or "").strip()
+        self.gift_credits = max(0.0, float(gift_credits))
+        gift_str = (
+            f"{int(round(self.gift_credits)):,}"
+            if abs(self.gift_credits - round(self.gift_credits)) < 1e-6
+            else f"{self.gift_credits:,.1f}"
+        )
+
+        self.setWindowTitle("HexHelper · 百人里程碑回馈")
+        self.setWindowIcon(load_app_icon())
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self.setStyleSheet(
+            BASE_OVERLAY_QSS
+            + """
+            QDialog {
+                background-color: #040E1A;
+                border: 1px solid #C8AA6E;
+            }
+            """
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+
+        self.badge_lbl = QLabel(f"◈ 破百用户感谢礼 · 已发放 {gift_str} 积分")
+        self.badge_lbl.setFont(display_font(14, bold=True, letter_spacing=1.2))
+        self.badge_lbl.setStyleSheet("color: #0AC8B9; background: transparent; border: none;")
+        lay.addWidget(self.badge_lbl)
+
+        card = QFrame(self)
+        card.setStyleSheet(
+            "QFrame { background-color: #091428; border: 1px solid #C8AA6E; border-radius: 2px; }"
+        )
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(6)
+
+        greet = f"感谢一直以来的支持，{self.username}！" if self.username else "感谢一直以来的支持！"
+        bal_suffix = (
+            f"（当前余额：{format_balance_match_friendly(float(current_balance), tier)}）"
+            if current_balance is not None
+            else ""
+        )
+        self.body_lbl = QLabel(
+            f"{greet}\n\n"
+            "• 小助手上线一周已连续迭代 16 个版本，注册用户正式突破 100 位。\n"
+            f"• 为感谢各位老用户这段时间的包容、捉虫与支持，已在后台直接向你的账户发放 {gift_str} 积分云端参谋额度{bal_suffix}。\n"
+            "• 虽然不能说特别多，但算是一点小谢意；后续遇到识卡、出装或功能建议欢迎随时反馈，祝每把海斗都胡牌。"
+        )
+        self.body_lbl.setWordWrap(True)
+        self.body_lbl.setFont(body_font(10))
+        self.body_lbl.setStyleSheet("color: #F0E6D2; background: transparent; border: none;")
+        cl.addWidget(self.body_lbl)
+        lay.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.ok_btn = HextechActionButton("收下心意 · 继续海斗", variant="cyan", pointed_right=True, height=34)
+        self.ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.ok_btn)
+        lay.addLayout(btn_row)
+
+
+_COMMUNITY_QQ_GROUP_XOR_KEY = 0x5A
+_COMMUNITY_QQ_GROUP_CODES: tuple[int, ...] = (
+    0x6B,
+    0x6B,
+    0x69,
+    0x6C,
+    0x6A,
+    0x6D,
+    0x69,
+    0x62,
+    0x6F,
+    0x68,
+)
+COMMUNITY_GROUP_LOCK_REASON = (
+    "因为小助手没有注册门槛，直接公开群号容易遭遇脚本批量注册并刷群攻击；"
+    "为保障群聊环境与正常玩家的交流体验，仅对完成任意一笔算力充值的付费用户解锁群号。"
+)
+
+
+def is_paid_community_unlocked(wallet: dict[str, Any] | None) -> bool:
+    """Return True when the authenticated account has paid/unlocked the QQ community group."""
+    if not isinstance(wallet, dict) or not wallet:
+        return False
+    user_status = str(wallet.get("status") or "active").strip().lower()
+    if user_status == "banned":
+        return False
+    if wallet.get("community_group_unlocked") is True:
+        return True
+    if str(wallet.get("role") or "").strip().lower() == "admin":
+        return True
+    try:
+        recharged_fen = int(wallet.get("total_recharged_fen") or 0)
+    except (TypeError, ValueError):
+        recharged_fen = 0
+    try:
+        paid_orders = int(wallet.get("paid_order_count") or 0)
+    except (TypeError, ValueError):
+        paid_orders = 0
+    return recharged_fen > 0 or paid_orders > 0
+
+
+def resolve_community_qq_group(wallet: dict[str, Any] | None) -> str:
+    """Return the QQ group number only when paid unlock criteria pass; otherwise ''."""
+    if not is_paid_community_unlocked(wallet):
+        return ""
+    server_override = str((wallet or {}).get("community_qq_group") or "").strip()
+    if server_override:
+        return server_override
+    return bytes(c ^ _COMMUNITY_QQ_GROUP_XOR_KEY for c in _COMMUNITY_QQ_GROUP_CODES).decode("ascii")
+
+
+class CommunityGroupDialog(QDialog):
+    """Hextech modal displaying the paid-only QQ group number and anti-spam gate rationale."""
+
+    def __init__(
+        self,
+        wallet: dict[str, Any] | None,
+        *,
+        username: str = "",
+        logged_in: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.unlocked = is_paid_community_unlocked(wallet)
+        self.qq_group = resolve_community_qq_group(wallet)
+        self.requested_action: str = ""
+
+        clean_user = (username or (wallet or {}).get("username") or "").strip()
+        role = str((wallet or {}).get("role") or "").strip().lower()
+        user_status = str((wallet or {}).get("status") or "active").strip().lower()
+        is_banned = bool(logged_in and user_status == "banned")
+
+        self.setWindowTitle("HexHelper · 玩家交流群")
+        self.setWindowIcon(load_app_icon())
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setStyleSheet(
+            BASE_OVERLAY_QSS
+            + """
+            QDialog {
+                background-color: #040E1A;
+                border: 1px solid #C8AA6E;
+            }
+            """
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(11)
+
+        if self.unlocked:
+            self.badge_lbl = QLabel("◈ HEXHELPER 付费玩家交流群（已解锁）")
+            self.badge_lbl.setStyleSheet("color: #0AC8B9; background: transparent; border: none;")
+        else:
+            self.badge_lbl = QLabel("🔒 HEXHELPER 玩家交流群（付费解锁）")
+            self.badge_lbl.setStyleSheet("color: #C8AA6E; background: transparent; border: none;")
+        self.badge_lbl.setFont(display_font(14, bold=True, letter_spacing=1.1))
+        lay.addWidget(self.badge_lbl)
+
+        if self.unlocked:
+            if role == "admin":
+                acct_txt = f"当前账号：{clean_user or '管理员'} · 已验证管理员身份"
+            else:
+                acct_txt = f"当前账号：{clean_user or '已登录用户'} · 已验证付费用户身份"
+            acct_color = "#5EEAD4"
+        elif is_banned:
+            acct_txt = f"当前账号：{clean_user or '已登录用户'} · 账号受限，无法解锁交流群"
+            acct_color = "#F87171"
+        elif logged_in:
+            acct_txt = f"当前账号：{clean_user or '已登录用户'} · 尚未解锁（暂未检测到充值记录）"
+            acct_color = "#FDE68A"
+        else:
+            acct_txt = "当前状态：未登录（请先登录已充值账号，或登录后充值解锁）"
+            acct_color = "#A09B8C"
+
+        self.account_status_lbl = QLabel(acct_txt)
+        self.account_status_lbl.setWordWrap(True)
+        self.account_status_lbl.setStyleSheet(
+            f"color: {acct_color}; font-size: 11px; font-weight: bold; background: transparent; border: none;"
+        )
+        lay.addWidget(self.account_status_lbl)
+
+        # Group card
+        group_card = QFrame(self)
+        if self.unlocked:
+            group_card.setStyleSheet(
+                "QFrame { background-color: #091428; border: 1px solid #0AC8B9; "
+                "border-top: 2px solid #C8AA6E; border-radius: 2px; }"
+            )
+        else:
+            group_card.setStyleSheet(
+                "QFrame { background-color: #091428; border: 1px solid #785A28; "
+                "border-top: 2px solid #C8AA6E; border-radius: 2px; }"
+            )
+        gl = QVBoxLayout(group_card)
+        gl.setContentsMargins(14, 12, 14, 12)
+        gl.setSpacing(8)
+
+        if self.unlocked:
+            self.group_number_lbl = QLabel(f"QQ 群号：{self.qq_group}")
+            self.group_number_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.group_number_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.group_number_lbl.setFont(display_font(16, bold=True, letter_spacing=1.8))
+            self.group_number_lbl.setStyleSheet(
+                "background-color: #040E1A; border: 1px solid #0AC8B9; border-radius: 2px; "
+                "padding: 10px 14px; color: #F0E6D2;"
+            )
+            self.hint_lbl = QLabel(
+                "点击下方按钮一键复制群号，在 QQ 搜索加群；入群验证可备注客户端账号名，方便排查与反馈问题。"
+            )
+            hint_color = "#CBD5E1"
+        else:
+            self.group_number_lbl = QLabel("QQ 群号：**********（付费后自动显示）")
+            self.group_number_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.group_number_lbl.setFont(display_font(13, bold=True, letter_spacing=1.0))
+            self.group_number_lbl.setStyleSheet(
+                "background-color: #040E1A; border: 1px solid #463714; border-radius: 2px; "
+                "padding: 10px 14px; color: #A09B8C;"
+            )
+            self.hint_lbl = QLabel(
+                "完成任意一笔算力充值（最低 ¥5 尝鲜包）到账后即刻自动解锁，无需重启。注册赠分与活动赠分不计入付费解锁条件。"
+            )
+            hint_color = "#E2D9C5"
+
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setFont(body_font(10))
+        self.hint_lbl.setStyleSheet(f"color: {hint_color}; background: transparent; border: none;")
+        gl.addWidget(self.group_number_lbl)
+        gl.addWidget(self.hint_lbl)
+        lay.addWidget(group_card)
+
+        # Anti-spam rationale card (visible in both locked and unlocked states)
+        reason_card = QFrame(self)
+        reason_card.setStyleSheet(
+            "QFrame { background-color: rgba(6, 20, 34, 225); border: 1px solid #463714; "
+            "border-left: 3px solid #C8AA6E; border-radius: 2px; }"
+        )
+        rl = QVBoxLayout(reason_card)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(4)
+        self.reason_title_lbl = QLabel("◈ 为什么需要付费才能解锁交流群？")
+        self.reason_title_lbl.setStyleSheet(
+            "color: #C8AA6E; font-size: 11px; font-weight: bold; background: transparent; border: none;"
+        )
+        self.reason_body_lbl = QLabel(COMMUNITY_GROUP_LOCK_REASON)
+        self.reason_body_lbl.setWordWrap(True)
+        self.reason_body_lbl.setFont(body_font(10))
+        self.reason_body_lbl.setStyleSheet("color: #CBD5E1; background: transparent; border: none;")
+        rl.addWidget(self.reason_title_lbl)
+        rl.addWidget(self.reason_body_lbl)
+        lay.addWidget(reason_card)
+
+        self.copy_status_lbl = QLabel("")
+        self.copy_status_lbl.setWordWrap(True)
+        self.copy_status_lbl.setStyleSheet(
+            "color: #09C269; font-size: 11px; font-weight: bold; background: transparent; border: none;"
+        )
+        self.copy_status_lbl.hide()
+        lay.addWidget(self.copy_status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.copy_btn: HextechActionButton | None = None
+        self.unlock_action_btn: HextechActionButton | None = None
+
+        if self.unlocked:
+            self.close_btn = HextechActionButton("关闭", variant="gold", height=34)
+            self.close_btn.clicked.connect(self.reject)
+            self.copy_btn = HextechActionButton("一键复制群号", variant="cyan", pointed_right=True, height=34)
+            self.copy_btn.clicked.connect(self._copy_group_number)
+            btn_row.addWidget(self.close_btn)
+            btn_row.addStretch(1)
+            btn_row.addWidget(self.copy_btn)
+        else:
+            self.close_btn = HextechActionButton("我知道了" if is_banned else "稍后再说", variant="gold", height=34)
+            self.close_btn.clicked.connect(self.reject)
+            btn_row.addWidget(self.close_btn)
+            btn_row.addStretch(1)
+            if not is_banned:
+                cta_label = "立即登录 / 注册" if not logged_in else "立即补充算力解锁"
+                target_action = "login" if not logged_in else "recharge"
+                self.unlock_action_btn = HextechActionButton(
+                    cta_label,
+                    variant="cyan",
+                    pointed_right=True,
+                    height=34,
+                )
+                self.unlock_action_btn.clicked.connect(
+                    lambda _=False, act=target_action: self._request_action(act)
+                )
+                btn_row.addWidget(self.unlock_action_btn)
+
+        lay.addLayout(btn_row)
+
+    def _copy_group_number(self) -> None:
+        if not self.qq_group:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.qq_group)
+        self.copy_status_lbl.setText(f"✓ 已复制 QQ 群号：{self.qq_group}")
+        self.copy_status_lbl.show()
+        if self.copy_btn is not None:
+            self.copy_btn.setText("已复制群号 ✓")
+
+    def _request_action(self, action: str) -> None:
+        self.requested_action = action
+        self.accept()
 
 
 class RechargeDialog(QDialog):
@@ -632,7 +1039,7 @@ class RechargeDialog(QDialog):
         self._refresh_balance_header()
 
         self.pricing_lbl = QLabel(
-            "智能混合约 3 毛/局  |  仅分摊第三方云端算力  |  1,000 积分 = ¥1.00  |  未消耗实付可退"
+            "智能档约 320-400 积分/局  |  仅分摊第三方云端算力  |  1,000 积分 = ¥1.00  |  未消耗实付可退"
         )
         self.pricing_lbl.setWordWrap(True)
         self.pricing_lbl.setStyleSheet(
@@ -863,7 +1270,7 @@ class RechargeDialog(QDialog):
                 b_out = ps.get("output_credits_per_1k")
                 if a_in is not None and a_out is not None and b_in is not None and b_out is not None:
                     self.pricing_lbl.setText(
-                        f"智能混合约 3 毛/局 · A档 {a_in:g} / {a_out:g} · "
+                        f"智能档约 320-400 积分/局 · A档 {a_in:g} / {a_out:g} · "
                         f"B档 {b_in:g} / {b_out:g} 积分/1K tokens  |  1,000 积分 = ¥1.00  |  服务期内有效"
                     )
             except Exception:
@@ -1189,6 +1596,7 @@ class RechargeDialog(QDialog):
                         if self._is_first_recharge
                         else "AI 参谋核心已满载就绪，随时开启下一局 10 人实时推演。"
                     )
+                    + "\n✓ 已同步解锁付费玩家交流群，可在主界面底部「玩家交流群」查看与复制群号。"
                 )
                 self.paid_ceremony_btn.setText(
                     "⚡ 前往点击击碎封印" if self._is_first_recharge else "✓ 立即启用 AI 参谋"
@@ -1279,6 +1687,7 @@ class UpdatePromptDialog(QDialog):
         self._invoker = UiBridgeInvoker()
         self._busy = False
         self._closed = False
+        self._auto_started = False
         self.downloaded_artifact_path: Path | None = None
         self.force_exit_requested: bool = False
 
@@ -1396,6 +1805,18 @@ class UpdatePromptDialog(QDialog):
         self.status_lbl.setText(text)
         self.status_lbl.setStyleSheet(f"color: {color}; font-size: 11px; background: transparent; border: none;")
 
+    def schedule_auto_download(self) -> None:
+        """Automatically start downloading and applying the latest update without requiring a manual click."""
+        if self._busy or self._closed or self._auto_started:
+            return
+        self._auto_started = True
+        self.download_btn.setText("正在自动更新...")
+        self._set_status(
+            f"检测到新版本 v{self._info.latest_version}（海克斯数据与规则实时同步），正在自动下载并校验...",
+            color="#0AC8B9",
+        )
+        QTimer.singleShot(0, self._start_download)
+
     def _start_download(self) -> None:
         if self._busy or self._closed:
             return
@@ -1460,6 +1881,8 @@ class UpdatePromptDialog(QDialog):
             return
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        if self._auto_started:
+            self.download_btn.setText("重试下载并更新")
         self.download_btn.setEnabled(True)
         if not self._info.force_update:
             self.later_btn.setEnabled(True)

@@ -536,6 +536,17 @@ class ClickTracker:
                                 conf = round(max(conf, min(0.76, v_ratio)), 4)
                             else:
                                 conf = round(max(conf, min(0.78, v_ratio)), 4)
+                    elif ace_blocked_suspected:
+                        vb = self._resolve_fast_vanish_tiebreak(eff_vanish_diffs, valid_slots=valid_slots)
+                        if vb is not None:
+                            v_slot, v_top1, v_top2 = vb
+                            if v_slot != best_slot and v_top1 >= 80.0 and v_top1 >= 1.75 * max(1.0, v_top2):
+                                vanish_tiebreak_used = True
+                                v_ratio = v_top1 / max(1e-6, v_top1 + v_top2)
+                                chosen_slot = v_slot
+                                chosen_source = "fast_vanish_strong_override"
+                                chosen_tier = f"{tier_key}+fast_vanish_strong_override"
+                                conf = round(max(conf, min(0.84, v_ratio)), 4)
                     self.last_resolve_confidence = conf
                     self._last_resolve_diagnostics = {
                         "chosen_slot": chosen_slot,

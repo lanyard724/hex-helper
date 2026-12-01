@@ -332,7 +332,8 @@ def test_correcting_misrecognized_transformative_augment_rolls_back_build_plan_i
         assert ctrl._latest_advice is None
         assert ctrl.edge_drawer.advice is None
         assert ctrl.sm.plan_overhaul_reason == ""
-        assert ctrl._latest_request_id.startswith("rollback-")
+        assert ctrl._latest_request_id == ""
+        assert ctrl._is_stale_coach_reply("hex-old-mana") is True
 
         # Late reply from old 没法力 request MUST be dropped (must NOT re-lock 3003!)
         stale_reply = CoachAdvicePayload(

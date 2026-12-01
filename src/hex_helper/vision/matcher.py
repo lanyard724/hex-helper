@@ -13,6 +13,35 @@ from hex_helper.data.provider import AugmentInfo
 _STRIP_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 NEAR_MISS_MIN_SCORE = 0.42
 
+_OCR_CONFUSABLE_GROUPS: tuple[str, ...] = (
+    "点占",
+    "己已巳",
+    "辨辩",
+    "未末",
+    "刀力",
+    "土士",
+)
+_OCR_CONFUSABLE_PEERS: dict[str, frozenset[str]] = {
+    ch: frozenset(group)
+    for group in _OCR_CONFUSABLE_GROUPS
+    for ch in group
+}
+
+
+def _single_sub_confusable_kind(norm: str, cand_norm: str) -> str:
+    """Return 'confusable', 'single_sub', or '' for equal-length >=4 char 1-substitution pairs."""
+    if len(norm) < 4 or len(norm) != len(cand_norm):
+        return ""
+    diffs = [(a, b) for a, b in zip(norm, cand_norm) if a != b]
+    if len(diffs) != 1:
+        return ""
+    if (len(norm) - 1) / len(norm) < 0.75:
+        return ""
+    obs_ch, cand_ch = diffs[0]
+    if cand_ch in _OCR_CONFUSABLE_PEERS.get(obs_ch, frozenset()):
+        return "confusable"
+    return "single_sub"
+
 
 def normalize_ocr_text(text: str, *, use_t2s: bool = False) -> str:
     raw = str(text or "")
@@ -187,6 +216,16 @@ class AugmentMatcher:
             best_sub_hit,
             best_rarity_boost,
         ) = self._scan_candidates(norm, rarity_hint=rarity_hint, raw_text=raw_text)
+
+        if best_aug is not None:
+            raw_margin = max(0.0, best_score - second_score)
+            if raw_margin >= 0.25:
+                cand_norm = normalize_ocr_text(best_aug.name, use_t2s=self._use_t2s)
+                sub_kind = _single_sub_confusable_kind(norm, cand_norm)
+                if sub_kind == "confusable":
+                    best_score = min(0.96, max(best_score + 0.18, 0.88))
+                elif sub_kind == "single_sub":
+                    best_score = max(best_score, min(0.84, best_score + 0.08))
 
         clamped_best = min(1.0, best_score) if best_aug is not None else 0.0
         clamped_top2 = min(1.0, second_score) if second_aug is not None else 0.0

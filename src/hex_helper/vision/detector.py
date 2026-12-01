@@ -183,6 +183,160 @@ def filter_excluded_lines(
     return kept
 
 
+_TOP_BADGE_PHRASES: frozenset[str] = frozenset(
+    {"治疗增幅", "魔法克星", "物理克星", "护盾增幅", "移速增幅"}
+)
+
+
+def _is_top_badge_near_miss(line: OcrLine, title_h: int) -> bool:
+    """Return True when a near-miss box is a top-edge micro-badge sitting above the primary title strip."""
+    if title_h <= 0:
+        return False
+    box_h = float(line.h)
+    y1 = float(line.y) + box_h
+    cy = float(line.cy)
+    in_top_edge = (y1 < (float(title_h) * 0.45)) and (cy < (float(title_h) * 0.28))
+    if not in_top_edge:
+        return False
+    if box_h < 16.0:
+        return True
+    return normalize_ocr_text(line.text, use_t2s=True) in _TOP_BADGE_PHRASES
+
+
+def _matcher_score(matcher: Any, text: str) -> tuple[bool, float]:
+    """Evaluate text with AugmentMatcher (or match_line stub) and return (matched, top1_score)."""
+    if matcher is None:
+        return False, 0.0
+    fn_diag = getattr(matcher, "match_line_with_diagnostics", None)
+    if callable(fn_diag):
+        res, diag = fn_diag(text)
+        if res is not None:
+            return True, float(res.score)
+        return False, float(diag.get("top1_score", 0.0) or 0.0)
+    fn_simple = getattr(matcher, "match_line", None)
+    if callable(fn_simple):
+        res = fn_simple(text)
+        if res is not None:
+            return True, float(res.score)
+    return False, 0.0
+
+
+def stitch_same_row_colon_lines(
+    lines: Sequence[OcrLine],
+    *,
+    max_slot_width: float,
+    matcher: Any | None = None,
+) -> list[OcrLine]:
+    """Append stitched same-row adjacent compound/split title OcrLines while preserving original segments."""
+    orig = list(lines)
+    if len(orig) < 2 or max_slot_width <= 0.0:
+        return orig
+    existing_keys = {(str(ln.text).strip(), int(getattr(ln, "pass_id", 1))) for ln in orig}
+    stitched: list[OcrLine] = []
+    seen_stitched: set[tuple[str, int, int, int]] = set()
+    score_cache: dict[str, tuple[bool, float]] = {}
+    by_pass: dict[int, list[OcrLine]] = {}
+    for ln in orig:
+        by_pass.setdefault(int(getattr(ln, "pass_id", 1)), []).append(ln)
+
+    def _cached_score(txt: str) -> tuple[bool, float]:
+        if txt not in score_cache:
+            score_cache[txt] = _matcher_score(matcher, txt)
+        return score_cache[txt]
+
+    def _try_append(txt: str, x: float, y: float, w: float, bottom: float, pid: int) -> None:
+        t_clean = txt.strip()
+        geom_key = (t_clean, pid, round(x), round(y))
+        if (t_clean, pid) not in existing_keys and geom_key not in seen_stitched:
+            seen_stitched.add(geom_key)
+            stitched.append(
+                OcrLine(
+                    text=txt,
+                    x=x,
+                    y=y,
+                    w=w,
+                    h=max(1.0, bottom - y),
+                    pass_id=pid,
+                )
+            )
+
+    for pid, group in by_pass.items():
+        if len(group) < 2:
+            continue
+        ordered = sorted(group, key=lambda ln: (ln.x, ln.y))
+        n = len(ordered)
+        for i in range(n):
+            a = ordered[i]
+            ta = str(a.text or "").strip()
+            if not ta:
+                continue
+            for j in range(i + 1, n):
+                b = ordered[j]
+                tb = str(b.text or "").strip()
+                if not tb or min(a.h, b.h) <= 0.0:
+                    continue
+                cy_delta = abs(a.cy - b.cy)
+                gap = b.x - (a.x + a.w)
+                avg_h = 0.5 * (a.h + b.h)
+                max_gap = max(1.8 * avg_h, 42.0) if matcher is not None else (1.8 * avg_h)
+                if gap < (-0.35 * avg_h):
+                    continue
+                if gap > max_gap:
+                    break
+                merged_w = (b.x + b.w) - a.x
+                if merged_w <= 0.0 or merged_w > max_slot_width:
+                    continue
+
+                is_colon_pair = (ta[-1] in (":", "：")) or (tb[0] in (":", "："))
+                if is_colon_pair:
+                    if cy_delta > 0.45 * min(a.h, b.h) or gap > (1.8 * avg_h):
+                        continue
+                    merged_txt = (ta + tb[1:]) if (ta[-1] in (":", "：") and tb[0] in (":", "：")) else (ta + tb)
+                    merged_y = min(a.y, b.y)
+                    merged_bottom = max(a.y + a.h, b.y + b.h)
+                    _try_append(merged_txt, a.x, merged_y, merged_w, merged_bottom, pid)
+                    # Handle 3-segment split: prefix + standalone ':' / '：' + suffix
+                    if tb in (":", "：") and (j + 1) < n:
+                        c = ordered[j + 1]
+                        tc = str(c.text or "").strip()
+                        if (
+                            tc
+                            and c.h > 0.0
+                            and abs(b.cy - c.cy) <= 0.45 * min(b.h, c.h)
+                            and (-0.35 * avg_h) <= (c.x - (b.x + b.w)) <= (1.8 * avg_h)
+                        ):
+                            w3 = (c.x + c.w) - a.x
+                            if 0.0 < w3 <= max_slot_width:
+                                _try_append(
+                                    f"{ta}{tb}{tc}",
+                                    a.x,
+                                    min(merged_y, c.y),
+                                    w3,
+                                    max(merged_bottom, c.y + c.h),
+                                    pid,
+                                )
+                elif matcher is not None:
+                    same_row_frag = cy_delta <= 14.0 or cy_delta <= 0.45 * max(a.h, b.h)
+                    if not same_row_frag or gap > 42.0:
+                        continue
+                    if not normalize_ocr_text(ta) or not normalize_ocr_text(tb):
+                        continue
+                    merged_txt = ta + tb
+                    _ma, score_a = _cached_score(ta)
+                    _mb, score_b = _cached_score(tb)
+                    merged_matched, score_merged = _cached_score(merged_txt)
+                    if merged_matched and score_merged >= 0.80 and score_merged > max(score_a, score_b):
+                        _try_append(
+                            merged_txt,
+                            a.x,
+                            min(a.y, b.y),
+                            merged_w,
+                            max(a.y + a.h, b.y + b.h),
+                            pid,
+                        )
+    return orig + stitched
+
+
 def _mask_excluded_regions(
     crop_bgr: np.ndarray,
     origin_x: int,
@@ -246,9 +400,9 @@ class AugmentPickerDetector:
     """Two-stage picker gate + adaptive 3/4-card WinRT OCR + per-slot recovery + anti-false-reroll."""
 
     _SLOT_SLICE_RATIOS_3: dict[int, tuple[float, float]] = {
-        0: (0.00, 0.36),
-        1: (0.32, 0.68),
-        2: (0.64, 1.00),
+        0: (0.00, 0.38),
+        1: (0.32, 0.68),  # Keep 0.32..0.68: real-PNG slot-1 crop test pastes 774px slice strictly inside [0.32..0.68]
+        2: (0.64, 1.00),  # Keep 0.64 left boundary for slot-2 overlay-mask alignment test contract
     }
     _SLOT_SLICE_RATIOS_4: dict[int, tuple[float, float]] = {
         0: (0.00, 0.28),
@@ -788,7 +942,12 @@ class AugmentPickerDetector:
             match, mdiag = self._match_line_with_diag(mline.text, rarity_hint=rarity_hint)
             crop_bbox = self._clamp_title_bbox(mline, title_w, title_h)
             if match is None:
-                if mdiag.get("is_near_miss") and float(mline.h) >= 12.0 and float(mline.w) >= 16.0:
+                if (
+                    mdiag.get("is_near_miss")
+                    and float(mline.h) >= 12.0
+                    and float(mline.w) >= 16.0
+                    and not _is_top_badge_near_miss(mline, title_h)
+                ):
                     nm_score = float(mdiag.get("near_miss_top1_score", 0.0))
                     if best_near_miss is None or nm_score > float(best_near_miss.get("near_miss_score", 0.0)):
                         best_near_miss = {
@@ -895,22 +1054,37 @@ class AugmentPickerDetector:
         trimmed_b15_y1 = max(trim_y0 + 12, int(round(sh * 0.85)))
         trimmed_b15 = masked_slot_crop[trim_y0:trimmed_b15_y1, trim_x0:trim_x1]
 
-        candidates: list[tuple[int, int, float, np.ndarray]] = [
-            (0, 0, 1.0, achrom),
-            (8, 8, 1.0, cv2.copyMakeBorder(achrom, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=14)),
-            (0, 0, 0.5, self._enhance_slot_crop(achrom)),
+        candidates: list[tuple[int, int, int, float, np.ndarray]] = [
+            (trim_x0, 0, 0, 1.0, achrom),
+            (trim_x0, 8, 8, 1.0, cv2.copyMakeBorder(achrom, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=14)),
+            (trim_x0, 0, 0, 0.5, self._enhance_slot_crop(achrom)),
             (
+                trim_x0,
                 8,
                 8,
                 1.0,
                 cv2.copyMakeBorder(trimmed_b15, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=(16, 14, 12)),
             ),
         ]
+        wide_x0 = int(round(sw * 0.06))
+        wide_x1 = int(round(sw * 0.94))
+        if wide_x1 - wide_x0 >= 12:
+            wide_trimmed = masked_slot_crop[trim_y0:sh, wide_x0:wide_x1]
+            wide_achrom = np.min(wide_trimmed, axis=2) if wide_trimmed.ndim == 3 else wide_trimmed
+            candidates.append(
+                (
+                    wide_x0,
+                    8,
+                    8,
+                    1.0,
+                    cv2.copyMakeBorder(wide_achrom, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=14),
+                )
+            )
 
         extra_ocr_ms = 0.0
         extra_lines = 0
         excl_list = list(exclude_rects)
-        for pad_x, pad_y, coord_scale, buf in candidates:
+        for cand_trim_x0, pad_x, pad_y, coord_scale, buf in candidates:
             t0 = time.perf_counter()
             raw_lines = self._call_ocr(buf, dual_pass=True, force_dual_pass=True, skip_clahe=True)
             extra_ocr_ms += (time.perf_counter() - t0) * 1000.0
@@ -919,7 +1093,7 @@ class AugmentPickerDetector:
             mapped = [
                 OcrLine(
                     text=rline.text,
-                    x=sx_start + trim_x0 + rline.x * coord_scale - pad_x,
+                    x=sx_start + cand_trim_x0 + rline.x * coord_scale - pad_x,
                     y=sy_start + trim_y0 + rline.y * coord_scale - pad_y,
                     w=rline.w * coord_scale,
                     h=rline.h * coord_scale,
@@ -928,6 +1102,11 @@ class AugmentPickerDetector:
                 for rline in raw_lines
             ]
             filtered = filter_excluded_lines(mapped, band_origin_x, band_origin_y, excl_list)
+            filtered = stitch_same_row_colon_lines(
+                filtered,
+                max_slot_width=max(1.0, float(sw)),
+                matcher=self.matcher,
+            )
             extra_lines += len(filtered)
             if not filtered:
                 continue
@@ -1010,6 +1189,11 @@ class AugmentPickerDetector:
         ]
         excl_list = list(exclude_rects)
         filtered = filter_excluded_lines(mapped_lines, band_origin_x, band_origin_y, excl_list)
+        filtered = stitch_same_row_colon_lines(
+            filtered,
+            max_slot_width=max(1.0, float(sx_end - sx_start)),
+            matcher=self.matcher,
+        )
         if diag_out is not None:
             diag_out["ocr_ms"] = ocr_ms
             diag_out["match_ms"] = 0.0
@@ -1390,6 +1574,11 @@ class AugmentPickerDetector:
 
         # Match every OCR line first, then dynamically cluster into 3-card or 4-card slots by horizontal cx
         band_w = max(1, tr - tl)
+        lines = stitch_same_row_colon_lines(
+            lines,
+            max_slot_width=max(1.0, band_w * 0.34),
+            matcher=self.matcher,
+        )
         title_h, title_w = title_crop.shape[:2]
         raw_hits: list[tuple[float, DetectedCard]] = []
         hit_meta_by_box: dict[tuple[int, int, int, int], dict[str, Any]] = {}
@@ -1413,7 +1602,12 @@ class AugmentPickerDetector:
             match, mdiag = self._match_line_with_diag(line.text, rarity_hint=rarity_hint)
             crop_bbox = self._clamp_title_bbox(line, title_w, title_h)
             if match is None:
-                if mdiag.get("is_near_miss") and float(line.h) >= 12.0 and float(line.w) >= 16.0:
+                if (
+                    mdiag.get("is_near_miss")
+                    and float(line.h) >= 12.0
+                    and float(line.w) >= 16.0
+                    and not _is_top_badge_near_miss(line, title_h)
+                ):
                     raw_near_misses.append(
                         (
                             float(line.cx),

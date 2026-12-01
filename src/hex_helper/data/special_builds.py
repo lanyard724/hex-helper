@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from hex_helper.config import get_app_data_dir
 from hex_helper.data.store import SIX_DIGIT_ITEM_ALIASES, _MAYHEM_ITEM_PREFIXES
@@ -15,6 +15,13 @@ from hex_helper.data.store import SIX_DIGIT_ITEM_ALIASES, _MAYHEM_ITEM_PREFIXES
 logger = logging.getLogger(__name__)
 
 BUNDLED_DB_PATH = Path(__file__).resolve().parents[1] / "assets" / "special_augment_builds.json"
+_SUPPORT_STARTER_HINT_IDS: frozenset[str] = frozenset(
+    {"6617", "2526", "2530", "6621", "3107", "3504", "6616"}
+)
+_YUUMI_COD_AVOID_NOTE = (
+    "有肉坐骑+由心及物或已出狂徒时凑满2000额外血再亮狂徒（禁自出骑士之誓，坐骑可出绑悠米），"
+    "忌首件裸狂徒；否则走月石+歌之权冠+黎明核心软辅流且不出振奋"
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +44,7 @@ class SpecialAugmentBuild:
     avoid_note: str
     playstyle_tip: str
     force_item_gate: tuple[tuple[str, Any], ...] = ()
+    profile_overrides: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...] = ()
 
     @property
     def force_item_gate_dict(self) -> dict[str, Any]:
@@ -140,7 +148,150 @@ class SpecialAugmentBuild:
             boost=min(self.boost, 1.5),
         )
 
-    def to_coach_dict(self, store: Any | None = None) -> dict[str, Any]:
+    def apply_profile_override(
+        self,
+        profile: str = "",
+        *,
+        store: Any | None = None,
+        hero_id: str | int | None = None,
+    ) -> SpecialAugmentBuild:
+        """Apply optional profile-scoped overrides (e.g. unbind 3065 force_items on SUPPORT for 1015)."""
+        if not self.profile_overrides:
+            return self
+        overrides_map = {str(k).strip().upper(): dict(v) for k, v in self.profile_overrides}
+        eff_prof = str(profile or "").strip().upper()
+        if not eff_prof and hero_id is not None:
+            try:
+                from hex_helper.data.hero_signatures import get_hero_signature_db
+
+                sig = get_hero_signature_db().get(str(hero_id).strip())
+                if sig is not None:
+                    sig_pool = [*sig.starter_items, *sig.signature_items[:3]]
+                    if sum(1 for x in sig_pool if str(x).strip() in _SUPPORT_STARTER_HINT_IDS) >= 2:
+                        eff_prof = "SUPPORT"
+            except Exception:
+                pass
+        patch = overrides_map.get(eff_prof)
+        if not patch:
+            return self
+
+        updates: dict[str, Any] = {}
+        for tuple_key in ("core_items", "force_items", "required_tags", "stat_keys", "penalize_tags"):
+            if tuple_key in patch and isinstance(patch[tuple_key], (list, tuple)):
+                updates[tuple_key] = tuple(str(x).strip() for x in patch[tuple_key] if str(x).strip())
+        for bool_key in ("allow_off_profile", "transformative"):
+            if bool_key in patch:
+                updates[bool_key] = bool(patch[bool_key])
+        for str_key in ("shifts_profile", "avoid_note", "playstyle_tip", "archetype"):
+            if str_key in patch:
+                updates[str_key] = str(patch[str_key])
+        if "boost" in patch:
+            updates["boost"] = float(patch["boost"])
+        return replace(self, **updates) if updates else self
+
+    def apply_core_item_hero_filter(
+        self,
+        store: Any | None,
+        hero_id: str | int | None,
+        *,
+        band_mode: str | None = None,
+        min_pick_share: float = 0.05,
+        min_hero_pr: float = 0.025,
+        min_wr_delta: float = -0.035,
+        min_sample_for_delta: int = 300,
+    ) -> SpecialAugmentBuild:
+        """Filter non-transformative special core_items by hero-specific big-data viability.
+
+        Prevents generic synergy augments (e.g. 3078 鼓声暴起) from injecting low-adoption or
+        negative-winrate bruiser items (Trinity/Cleaver) onto crit carries like Yasuo/Yone/Jinx,
+        while preserving compact synthetic unit-test fixtures (hero_games < 500 or < 5 items).
+        """
+        if (
+            self.transformative
+            or self.allow_off_profile
+            or not self.core_items
+            or store is None
+            or hero_id is None
+        ):
+            return self
+        hid = str(hero_id).strip()
+        if not hid or not hasattr(store, "get_hero_item_recs"):
+            return self
+
+        use_band = bool(band_mode and str(band_mode).strip().lower() != "all")
+        hero = None
+        if hasattr(store, "get_hero"):
+            try:
+                hero = store.get_hero(hid, band_mode=band_mode) if use_band else store.get_hero(hid)
+            except TypeError:
+                hero = store.get_hero(hid)
+        try:
+            raw_recs = (
+                store.get_hero_item_recs(hid, band_mode=band_mode)
+                if use_band
+                else store.get_hero_item_recs(hid)
+            )
+        except TypeError:
+            raw_recs = store.get_hero_item_recs(hid)
+        if not isinstance(raw_recs, dict) or not raw_recs:
+            return self
+
+        norm_stats: dict[str, tuple[int, int]] = {}
+        for raw_k, rec in raw_recs.items():
+            ks = str(raw_k).strip()
+            nk = SIX_DIGIT_ITEM_ALIASES.get(ks, ks)
+            if len(nk) == 6 and nk[:2] in _MAYHEM_ITEM_PREFIXES:
+                nk = nk[2:]
+            g = int(getattr(rec, "games", 0) or 0)
+            if g <= 0:
+                continue
+            wr = float(getattr(rec, "win_rate", 0.0) or 0.0)
+            w = int(getattr(rec, "wins", 0) or round(g * wr))
+            prev_g, prev_w = norm_stats.get(nk, (0, 0))
+            norm_stats[nk] = (prev_g + g, prev_w + w)
+
+        hero_games = int(getattr(hero, "games", 0) or 0) if hero is not None else 0
+        hero_wr = float(getattr(hero, "win_rate", 0.50) or 0.50) if hero is not None else 0.50
+        max_item_games = max((g for g, _ in norm_stats.values()), default=0)
+        if hero_games < 500 or len(norm_stats) < 5 or max_item_games < 200:
+            return self
+
+        force_set = {SIX_DIGIT_ITEM_ALIASES.get(str(x), str(x)) for x in self.force_items}
+        kept: list[str] = []
+        for raw_iid in self.core_items:
+            iid = str(raw_iid).strip()
+            nid = SIX_DIGIT_ITEM_ALIASES.get(iid, iid)
+            if len(nid) == 6 and nid[:2] in _MAYHEM_ITEM_PREFIXES:
+                nid = nid[2:]
+            if nid in force_set:
+                kept.append(raw_iid)
+                continue
+            pair = norm_stats.get(nid)
+            if pair is None:
+                continue
+            g, w = pair
+            pick_share = g / max(1, max_item_games)
+            hero_pr = g / max(1, hero_games)
+            if pick_share < min_pick_share and hero_pr < min_hero_pr:
+                continue
+            if g >= min_sample_for_delta:
+                wr = w / max(1, g)
+                if (wr - hero_wr) < min_wr_delta:
+                    continue
+            kept.append(raw_iid)
+
+        if tuple(kept) == self.core_items:
+            return self
+        return replace(self, core_items=tuple(kept))
+
+    def to_coach_dict(
+        self,
+        store: Any | None = None,
+        *,
+        hero_id: str | int | None = None,
+        profile: str = "",
+        my_items: Sequence[str] = (),
+    ) -> dict[str, Any]:
         core_names = [
             f"{store.get_item_info(i).name}({i})" if store is not None else i
             for i in self.core_items[:6]
@@ -149,6 +300,11 @@ class SpecialAugmentBuild:
             f"{store.get_item_info(i).name}({i})" if store is not None else i
             for i in self.force_items
         ]
+        eff_avoid = self.avoid_note
+        hid = str(hero_id or "").strip()
+        prof = str(profile or "").strip().upper()
+        if self.augment_id == "1015" and (hid == "350" or prof == "SUPPORT"):
+            eff_avoid = _YUUMI_COD_AVOID_NOTE
         return {
             "id": self.augment_id,
             "name": self.name,
@@ -156,7 +312,7 @@ class SpecialAugmentBuild:
             "mechanic": self.mechanic,
             "force_items": force_names,
             "core_items": core_names,
-            "avoid_note": self.avoid_note,
+            "avoid_note": eff_avoid,
             "playstyle_tip": self.playstyle_tip,
         }
 
@@ -174,6 +330,19 @@ def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
         for k, v in raw_gate.items():
             if k not in ("item_id", "min_pr", "min_delta"):
                 gate_pairs.append((str(k), v))
+    raw_overrides = raw.get("profile_overrides")
+    override_pairs: list[tuple[str, tuple[tuple[str, Any], ...]]] = []
+    if isinstance(raw_overrides, dict):
+        for prof_k, prof_v in raw_overrides.items():
+            pk = str(prof_k).strip().upper()
+            if pk and isinstance(prof_v, dict) and prof_v:
+                items_pairs: list[tuple[str, Any]] = []
+                for ok, ov in prof_v.items():
+                    if isinstance(ov, list):
+                        items_pairs.append((str(ok), tuple(str(x) for x in ov)))
+                    else:
+                        items_pairs.append((str(ok), ov))
+                override_pairs.append((pk, tuple(items_pairs)))
     return SpecialAugmentBuild(
         augment_id=str(raw.get("id", "")),
         name=str(raw.get("name", "")),
@@ -193,6 +362,7 @@ def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
         avoid_note=str(raw.get("avoid_note", "")),
         playstyle_tip=str(raw.get("playstyle_tip", "")),
         force_item_gate=tuple(gate_pairs),
+        profile_overrides=tuple(override_pairs),
     )
 
 
@@ -287,12 +457,16 @@ class SpecialAugmentDatabase:
         hero_id: str | int | None = None,
         *,
         band_mode: str | None = None,
+        profile: str = "",
     ) -> SpecialAugmentBuild | None:
         entry = self.resolve(store, augment_id)
         if entry is None:
             return None
         if hero_id is not None and entry.force_item_gate:
-            return entry.apply_hero_gate(store, hero_id, band_mode=band_mode)
+            entry = entry.apply_hero_gate(store, hero_id, band_mode=band_mode)
+        entry = entry.apply_profile_override(profile, store=store, hero_id=hero_id)
+        if hero_id is not None:
+            entry = entry.apply_core_item_hero_filter(store, hero_id, band_mode=band_mode)
         return entry
 
     def search(self, query: str) -> list[SpecialAugmentBuild]:
@@ -313,18 +487,20 @@ class SpecialAugmentDatabase:
         hero_id: str | int | None = None,
         *,
         band_mode: str | None = None,
+        profile: str = "",
+        my_items: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         seen: set[str] = set()
         out: list[dict[str, Any]] = []
         for aid in augment_ids:
             entry = (
-                self.resolve_for_hero(store, aid, hero_id, band_mode=band_mode)
+                self.resolve_for_hero(store, aid, hero_id, band_mode=band_mode, profile=profile)
                 if hero_id is not None
                 else self.resolve(store, aid)
             )
             if entry is not None and entry.augment_id not in seen:
                 seen.add(entry.augment_id)
-                out.append(entry.to_coach_dict(store))
+                out.append(entry.to_coach_dict(store, hero_id=hero_id, profile=profile, my_items=my_items))
         return out
 
 

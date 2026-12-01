@@ -1,0 +1,371 @@
+{
+  "schema_version": 1,
+  "patch": "16.23.1",
+  "source": "Riot CommunityDragon items.cdtb.bin.json + DDragon item.json",
+  "groups": [
+    {
+      "group_id": "last_whisper",
+      "label_cn": "穿甲系",
+      "riot_group": "LastWhisper",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3033",
+        "3035",
+        "3036",
+        "3071",
+        "3302",
+        "6694"
+      ]
+    },
+    {
+      "group_id": "void_pen",
+      "label_cn": "法穿系",
+      "riot_group": "VoidPen",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3135",
+        "3137",
+        "3302",
+        "4630",
+        "8010"
+      ]
+    },
+    {
+      "group_id": "cleave",
+      "label_cn": "九头蛇系",
+      "riot_group": "{c6428663}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3074",
+        "3077",
+        "3748",
+        "6631",
+        "6698",
+        "226668"
+      ]
+    },
+    {
+      "group_id": "lifeline",
+      "label_cn": "救主灵刃系",
+      "riot_group": "LifelineItems",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "2525",
+        "3003",
+        "3040",
+        "3053",
+        "3155",
+        "3156",
+        "6673"
+      ]
+    },
+    {
+      "group_id": "immolate",
+      "label_cn": "献祭系",
+      "riot_group": "ImmolateItems",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3068",
+        "6660",
+        "6664",
+        "223069"
+      ]
+    },
+    {
+      "group_id": "spellblade",
+      "label_cn": "耀光咒刃系",
+      "riot_group": "{57352a0f}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "2510",
+        "3057",
+        "3078",
+        "3100",
+        "3508",
+        "6662"
+      ]
+    },
+    {
+      "group_id": "annul",
+      "label_cn": "法术护盾系",
+      "riot_group": "{548f93b0}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3102",
+        "3814",
+        "4632"
+      ]
+    },
+    {
+      "group_id": "tear_unstacked",
+      "label_cn": "未叠满女神泪",
+      "riot_group": "TearItems",
+      "max_ownable": 1,
+      "enforce_in_plan": false,
+      "items": [
+        "2526",
+        "3003",
+        "3004",
+        "3070",
+        "3119"
+      ]
+    },
+    {
+      "group_id": "tear_pair_archangel",
+      "label_cn": "大天使/炽天使",
+      "riot_group": "{a6ceaee2}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3003",
+        "3040"
+      ]
+    },
+    {
+      "group_id": "tear_pair_manamune",
+      "label_cn": "魔宗/魔切",
+      "riot_group": "{a4ceabbc}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3004",
+        "3042"
+      ]
+    },
+    {
+      "group_id": "tear_pair_fimbul",
+      "label_cn": "凛冬/末日寒冬",
+      "riot_group": "3121",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3119",
+        "3121"
+      ]
+    },
+    {
+      "group_id": "tear_pair_diadem",
+      "label_cn": "耳语头环/歌之权冠",
+      "riot_group": "{aa03aa1b}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "2526",
+        "2530"
+      ]
+    },
+    {
+      "group_id": "quicksilver",
+      "label_cn": "水银系",
+      "riot_group": "Quicksilver",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3139",
+        "3140"
+      ]
+    },
+    {
+      "group_id": "eternity",
+      "label_cn": "永恒系",
+      "riot_group": "EternityItems",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3803",
+        "6657"
+      ]
+    },
+    {
+      "group_id": "thornmail",
+      "label_cn": "反甲系",
+      "riot_group": "{d52cd27b}",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3075",
+        "3076"
+      ]
+    },
+    {
+      "group_id": "spectral_cutlass",
+      "label_cn": "幽魂弯刀系",
+      "riot_group": "4004",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "4003",
+        "4004"
+      ]
+    },
+    {
+      "group_id": "wooglet_deathcap",
+      "label_cn": "沃格勒特-大帽",
+      "riot_group": "3089",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "3089",
+        "228002"
+      ]
+    },
+    {
+      "group_id": "wooglet_zhonya",
+      "label_cn": "沃格勒特-中娅",
+      "riot_group": "Items/ItemGroups/StopwatchGroup",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "2420",
+        "2421",
+        "3157",
+        "228002"
+      ]
+    },
+    {
+      "group_id": "guardian",
+      "label_cn": "守护者出门装",
+      "riot_group": "GuardianItems",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "2051",
+        "3112",
+        "3177",
+        "3184"
+      ]
+    },
+    {
+      "group_id": "boots",
+      "label_cn": "鞋子",
+      "riot_group": "Boots",
+      "max_ownable": 1,
+      "enforce_in_plan": true,
+      "items": [
+        "1001",
+        "1111",
+        "2422",
+        "3005",
+        "3006",
+        "3008",
+        "3009",
+        "3010",
+        "3013",
+        "3020",
+        "3047",
+        "3111",
+        "3117",
+        "3158",
+        "3168",
+        "3170",
+        "3171",
+        "3172",
+        "3173",
+        "3174",
+        "3175",
+        "3176"
+      ]
+    }
+  ],
+  "component_upgrades": {
+    "1001": [
+      "3006",
+      "3008",
+      "3009",
+      "3010",
+      "3013",
+      "3020",
+      "3047",
+      "3111",
+      "3158"
+    ],
+    "2420": [
+      "3157"
+    ],
+    "2421": [
+      "3157"
+    ],
+    "3035": [
+      "3033",
+      "3036",
+      "6694"
+    ],
+    "3057": [
+      "2510",
+      "3078",
+      "3100",
+      "3508",
+      "6662"
+    ],
+    "3070": [
+      "2526",
+      "3003",
+      "3004",
+      "3119"
+    ],
+    "3076": [
+      "3075"
+    ],
+    "3077": [
+      "3074",
+      "3748",
+      "6631",
+      "6698"
+    ],
+    "3140": [
+      "3139"
+    ],
+    "3155": [
+      "3156"
+    ],
+    "3803": [
+      "6657"
+    ],
+    "4003": [
+      "4004"
+    ],
+    "4630": [
+      "3135",
+      "3137"
+    ],
+    "4632": [
+      "3102"
+    ],
+    "6660": [
+      "3068",
+      "6664"
+    ]
+  },
+  "quest_exceptions": [
+    {
+      "augment_id": "2141",
+      "name": "终极九头蛇",
+      "group_id": "cleave",
+      "allowed_items": [
+        "3074",
+        "3077",
+        "3748",
+        "6698"
+      ],
+      "merged_item_id": "226668"
+    },
+    {
+      "augment_id": "1361",
+      "name": "艾卡西亚的陷落",
+      "group_id": "immolate",
+      "allowed_items": [
+        "3068",
+        "6660",
+        "6664"
+      ],
+      "merged_item_id": "223069"
+    }
+  ]
+}

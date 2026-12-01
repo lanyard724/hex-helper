@@ -64,7 +64,7 @@ class AgentBridgeServer:
             return int(self._server.server_address[1])
         return self.port
 
-    def is_coach_online(self, ttl_seconds: float = 15.0) -> bool:
+    def is_coach_online(self, ttl_seconds: float = 90.0) -> bool:
         with self._cond:
             if self._last_heartbeat_mono <= 0.0:
                 return False
@@ -83,7 +83,7 @@ class AgentBridgeServer:
             except Exception:
                 pass
 
-    def check_online_timeout(self, ttl_seconds: float = 15.0) -> bool:
+    def check_online_timeout(self, ttl_seconds: float = 90.0) -> bool:
         """Called periodically by UI timer to transition online badge to offline when relay stops."""
         online = self.is_coach_online(ttl_seconds)
         changed = False
@@ -127,6 +127,8 @@ class AgentBridgeServer:
                 self._on_advice(advice)
             except Exception as exc:
                 logger.exception("on_advice callback failed: %s", exc)
+        with self._cond:
+            self._last_heartbeat_mono = time.monotonic()
 
     def latest_request(self) -> CoachRequestPayload | None:
         with self._cond:
@@ -187,6 +189,7 @@ class AgentBridgeServer:
         with self._cond:
             while not self._stopped:
                 if self._latest_request is not None and self._latest_request.request_id != after_id:
+                    self._last_heartbeat_mono = time.monotonic()
                     return self._latest_request
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -301,6 +304,7 @@ class AgentBridgeServer:
                         data = json.loads(raw.decode("utf-8"))
                         advice = CoachAdvicePayload.from_dict(data)
                         bridge.submit_advice(advice)
+                        bridge.touch_heartbeat()
                         self._send_json(
                             HTTPStatus.OK,
                             {"ok": True, "request_id": advice.request_id, "items": len(advice.next_items)},

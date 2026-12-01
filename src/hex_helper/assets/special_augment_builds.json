@@ -176,8 +176,24 @@
         "PercentLifeStealMod"
       ],
       "penalize_tags": [],
-      "avoid_note": "振奋盔甲+狂徒/月石/无终恨意/科技枪可让回血直接变炮台轰炸",
-      "playstyle_tip": "堆满回血与振奋加成，拉近距离靠持续回血与治疗直接把对面电死"
+      "avoid_note": "狂徒吃振奋+25%与法穿/影焰/深渊但不吃治疗强度；振奋不放大友军治疗，软辅走盾奶流不强绑振奋",
+      "playstyle_tip": "狂徒流需凑满2000额外血再亮狂徒（吃振奋+25%与法穿/影焰/深渊），常规软辅优先月石+耳语/歌之权冠+黎明核心",
+      "profile_overrides": {
+        "SUPPORT": {
+          "force_items": [],
+          "core_items": [
+            "6617",
+            "2526",
+            "3107",
+            "6621",
+            "3083",
+            "3065",
+            "8010",
+            "8020",
+            "4633"
+          ]
+        }
+      }
     },
     {
       "id": "3049",
@@ -249,7 +265,48 @@
       ],
       "penalize_tags": [],
       "avoid_note": "高蓝量装备(大天使/卢登/时光/残疫/黯炎)直接双吃蓝转AP+15%总AP乘区",
-      "playstyle_tip": "尽早挂女神之泪合炽天使，配合大帽让总AP呈指数暴涨"
+      "playstyle_tip": "尽早挂女神之泪合炽天使，配合大帽让总AP呈指数暴涨",
+      "profile_overrides": {
+        "TANK": {
+          "shifts_profile": "TANK",
+          "force_items": [
+            "3119"
+          ],
+          "core_items": [
+            "3119",
+            "3110",
+            "3068",
+            "2502",
+            "3065"
+          ]
+        },
+        "SUPPORT": {
+          "shifts_profile": "SUPPORT",
+          "force_items": [
+            "2526"
+          ],
+          "core_items": [
+            "2526",
+            "6617",
+            "3107",
+            "6621",
+            "3504"
+          ]
+        },
+        "AD": {
+          "shifts_profile": "AD",
+          "force_items": [
+            "3004"
+          ],
+          "core_items": [
+            "3004",
+            "3153",
+            "3078",
+            "6333",
+            "3036"
+          ]
+        }
+      }
     },
     {
       "id": "1056",
@@ -1243,9 +1300,7 @@
         "3508"
       ],
       "force_items": [],
-      "required_tags": [
-        "OnHit"
-      ],
+      "required_tags": [],
       "stat_keys": [],
       "penalize_tags": [],
       "avoid_note": "必出至少一件耀光成装(三相/巫妖/冰脉/黄昏与黎明/吸蓝刀)",
@@ -1798,10 +1853,10 @@
         "3115",
         "2510",
         "3124",
-        "3146",
         "3153",
         "3089",
-        "3087"
+        "3087",
+        "3146"
       ],
       "force_items": [],
       "required_tags": [
@@ -2257,7 +2312,7 @@
       "transformative": false,
       "allow_off_profile": false,
       "shifts_profile": "",
-      "boost": 3.0,
+      "boost": 2.2,
       "core_items": [
         "3078",
         "6333",
@@ -2272,7 +2327,7 @@
       ],
       "stat_keys": [],
       "penalize_tags": [],
-      "avoid_note": "高技能急速与半肉容错装可维持不断档节拍触发，提升团战持续范围伤害",
+      "avoid_note": "通用节奏增益，不强改英雄前两件暴击或主核路线；仅对英雄自身适配的高急速半肉装择优加权",
       "playstyle_tip": "保持技能与普攻高频衔接，进场贴身持续打出范围低音爆发"
     },
     {

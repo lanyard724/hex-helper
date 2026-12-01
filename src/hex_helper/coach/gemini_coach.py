@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from hex_helper.bridge.protocol import (
     CoachAdviceItem,
@@ -18,9 +18,14 @@ from hex_helper.bridge.protocol import (
     utc_now_iso,
 )
 from hex_helper.config import resolve_thinking_level
+from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exclusion_item_id
 from hex_helper.data.store import DataStore
 from hex_helper.scoring.augment_combo import estimate_effective_crit_chance
-from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
+from hex_helper.scoring.build_synergy import (
+    estimate_committed_item_crit_chance,
+    item_is_owned,
+    normalize_item_id,
+)
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
     GRIEVOUS_WOUNDS_ITEMS,
@@ -220,25 +225,23 @@ COACH_RESPONSE_SCHEMA: dict[str, Any] = {
     ],
 }
 
-COACH_SYSTEM_INSTRUCTION = """LOL海克斯大乱斗(26.23)狭长窗参谋。思考直切核心，禁复述或冗长自检。
-
-【铁律】
-1.零脑补：仅据selected_augments联动，禁假设已选上轮推荐。
-2a.选卡：仅offered_augments非空填augment_pick_advice(<=20字,据win_rate/delta/流派)，否则""。
-2b.下轮追卡：非选卡且selected_augments<4且next_aug_pool非空填next_augment_goal(<=18字,严禁脱离next_aug_pool编造)；满4槽/选卡填""。
-3.路线：守committed_build_plan及selected_archetype，禁推owned_complete；allow_overhaul=false禁改locked_next_item，true按新海克斯或流派重构。
-4.特殊流派：special_augment_builds非空扣force/core避avoid。
-5.大数据：主依hero_big_data_top_builds/local_engine_top_items/comp_summary；敌高回复/厚盾/极肥补重伤/破盾/抗性/保命。
-6.控字ID：item_id/name守输入或item_glossary("名|金",4位)；next_items[0]("下件必出",reason<=14字),[1]("次选")；buy_now<=24字结合gold散件；build_path仅未出大件名(2-5件,禁鞋散件)；tactical_summary<=28字纯团战(禁装备金币)。
-7.满格：inventory_status为full_6_complete/full_5_plus_boots禁推第7件，默认合剂(2139巫术/2140愤怒/2138钢铁,priority="满格合剂")、build_path=[]；刚需换装(priority="必须换装",reason="卖X换Y+理由")。
-8.开局：仅trigger_reason=="game_start"填opening_brief(enemy_threat<=22字结合lobby_scout/comp_summary,augment_goal<=22字,opening_buy<=24字1400G出门)；否则{}。"""
+COACH_SYSTEM_INSTRUCTION = """LOL海克斯大乱斗(26.23)参谋。思考直切核心,禁复述/冗长自检。
+1.零脑补：仅据selected_augments,禁假定已选上轮。
+2a.选卡：offered_augments非空填augment_pick_advice(<=20,win_rate/delta/流派),否""。
+2b.追卡：非选卡<4槽且next_aug_pool非空填next_augment_goal(<=18,禁离池);余""。
+3.路线：守committed_build_plan/selected_archetype(allow_overhaul=false锁locked_next_item),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选。
+4.特流：special_augment_builds守force/core避avoid。
+5.数据：依大数据/本地Top/comp_summary补重伤/破盾/抗保。
+6.控字：守item_glossary(4位);next_items[0]下件必出(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path未出大件(2-5,禁鞋散);tactical_summary<=28纯团战。
+7.满格：full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌5人;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(或5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{针对理由}"。
+8.开局：仅game_start填opening_brief(含lobby_scout/comp_summary与1400G出装,三项各<=22-24字),余{}。"""
 
 PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.23)极速选卡参谋。思考直切核心，禁冗长自检，仅据输入快速给出海克斯三/四选一结论，禁复述输入。
 要求：
-1.augment_pick_advice<=20字：结合offered_augments的win_rate/delta/combo_label、selected_augments、crit_chance_pct及comp_summary/threat_summary直给最优卡与简短对比理由。
+1.augment_pick_advice<=20字：结合offered_augments的win_rate/delta/combo_label、selected_augments、crit_chance_pct及comp_summary/threat_summary直给最优卡与简短对比理由；注意1004回归基本功禁用R技能，与所有依赖大招的ULT_CYCLE强化(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向严格互斥，绝不并选或推荐。
 2.next_augment_goal填""。
-3.buy_now<=18字：仅结合金币与committed_build_plan一句话提示下步。
-4.build_path：仅填未出成装大件名(严禁鞋子与散件)，无变动填[]。
+3.buy_now<=18字(满格换装<=38字)：仅结合金币与committed_build_plan一句话提示下步；满格守full_build_swap_analysis禁第7件。
+4.build_path：仅填未出成装大件名(严禁鞋子与散件)，无变动/满格填[]。
 5.next_items：无需变阵可填[]。
 6.tactical_summary<=22字：1句当前流派团战要点，禁提装备金币。"""
 
@@ -286,6 +289,86 @@ def _extract_usage_tokens(interaction: Any) -> tuple[int, int, int]:
     return total, thought, output
 
 
+_EXACT_PRESERVED_EXCLUSION_IDS: frozenset[str] = frozenset(
+    {"3040", "3042", "3121", "2530", "226668", "223069", "228002"}
+)
+
+_SPECIAL_EXCLUSION_NAME_TO_ID: dict[str, str] = {
+    # Evolved Tears & merged Mayhem quest items (must preserve exact exclusion IDs)
+    "炽天使之拥": "3040",
+    "魔切": "3042",
+    "末日寒冬": "3121",
+    "芬布尔之冬": "3121",
+    "歌之权冠": "2530",
+    "终极九头蛇": "226668",
+    "虚空献祭": "223069",
+    "沃格勒特的巫师帽": "228002",
+    # Core exclusion-group items & components for partial-store / no-store grounding fallback
+    "凡性的提醒": "3033",
+    "最后的轻语": "3035",
+    "多米尼克领主的致意": "3036",
+    "黑色切割者": "3071",
+    "界弓": "3302",
+    "赛瑞尔达的怨恨": "6694",
+    "虚空之杖": "3135",
+    "蜕生": "3137",
+    "枯萎珠宝": "4630",
+    "放血者的诅咒": "8010",
+    "贪欲九头蛇": "3074",
+    "提亚马特": "3077",
+    "巨型九头蛇": "3748",
+    "挺进破坏者": "6631",
+    "亵渎九头蛇": "6698",
+    "渎神九头蛇": "6698",
+    "原生质护带": "2525",
+    "大天使之杖": "3003",
+    "斯特拉克的挑战护手": "3053",
+    "海克斯饮魔刀": "3155",
+    "玛莫提乌斯之噬": "3156",
+    "不朽盾弓": "6673",
+    "日炎圣盾": "3068",
+    "斑比的熔渣": "6660",
+    "璀璨回响": "6664",
+    "黄昏与黎明": "2510",
+    "耀光": "3057",
+    "三相之力": "3078",
+    "巫妖之祸": "3100",
+    "夺萃之镰": "3508",
+    "冰脉护手": "6662",
+    "女妖面纱": "3102",
+    "夜之锋刃": "3814",
+    "翠绿屏障": "4632",
+    "耳语头环": "2526",
+    "魔宗": "3004",
+    "女神之泪": "3070",
+    "凛冬之临": "3119",
+    "水银弯刀": "3139",
+    "水银饰带": "3140",
+    "万世催化石": "3803",
+    "时光之杖": "6657",
+    "荆棘之甲": "3075",
+    "棘刺背心": "3076",
+    "救生索": "4003",
+    "幽魂弯刀": "4004",
+    "灭世者的死亡之帽": "3089",
+    "探索者的护臂": "2420",
+    "碎裂的护臂": "2421",
+    "中娅沙漏": "3157",
+    "守护者号角": "2051",
+    "守护者法球": "3112",
+    "守护者之刃": "3177",
+    "守护者战锤": "3184",
+    "鞋子": "1001",
+    "狂战士胫甲": "3006",
+    "轻灵之靴": "3009",
+    "法师之靴": "3020",
+    "铁板靴": "3047",
+    "水银之靴": "3111",
+    "明朗之靴": "3158",
+    "炼金朋克链锯剑": "6609",
+}
+
+
 def _canonical_item_lookup(store: DataStore | None) -> tuple[dict[str, str], dict[str, str]]:
     """Return (id->name, normalized_name->canonical_id) prioritizing ARAM shop items over Arena/dead aliases."""
     id_to_name: dict[str, str] = {}
@@ -297,6 +380,10 @@ def _canonical_item_lookup(store: DataStore | None) -> tuple[dict[str, str], dic
         if not info.name:
             continue
         raw_s = str(raw_id).strip()
+        if raw_s in _EXACT_PRESERVED_EXCLUSION_IDS:
+            id_to_name[raw_s] = info.name
+            name_to_id[info.name] = raw_s
+            continue
         is_non_aram = len(raw_s) == 6 and raw_s[:2] in ("44", "77")
         if not is_non_aram or raw_s not in id_to_name:
             id_to_name[raw_s] = info.name
@@ -676,7 +763,7 @@ def _is_item_profile_compatible(
         if ap_v >= 45.0 and arm_v <= 0.0 and mr_v <= 0.0 and hp_v < 350.0:
             return False
     elif prof == "AD":
-        if ap_v >= 45.0 and ad_v <= 0.0:
+        if ap_v >= 45.0 and ad_v <= 0.0 and crit_v <= 0.0:
             return False
     elif prof in ("AP", "SUPPORT"):
         if crit_v > 0.0 and ap_v <= 0.0:
@@ -686,18 +773,37 @@ def _is_item_profile_compatible(
     return True
 
 
+def _resolve_single_owned_item_id(nm: str, name_to_id: dict[str, str]) -> str:
+    raw_nm = str(nm or "").strip()
+    if not raw_nm:
+        return ""
+    base_nm = _PAREN_ITEM_ID_RE.sub("", raw_nm).strip()
+    clean_nm = _ITEM_NICKNAME_ALIASES.get(base_nm, base_nm)
+    for cand_nm in (raw_nm, base_nm, clean_nm):
+        sid = _SPECIAL_EXCLUSION_NAME_TO_ID.get(cand_nm, "")
+        if sid in _EXACT_PRESERVED_EXCLUSION_IDS:
+            return sid
+    for cand_nm in (raw_nm, base_nm, clean_nm):
+        if cand_nm in name_to_id:
+            return normalize_exclusion_item_id(name_to_id[cand_nm])
+    for cand_nm in (raw_nm, base_nm, clean_nm):
+        if cand_nm in _SPECIAL_EXCLUSION_NAME_TO_ID:
+            return _SPECIAL_EXCLUSION_NAME_TO_ID[cand_nm]
+    tok = _extract_item_id_token(raw_nm)
+    if tok.isdigit():
+        return normalize_exclusion_item_id(tok)
+    return ""
+
+
 def _resolve_owned_item_ids(
     item_names: list[str],
     name_to_id: dict[str, str],
 ) -> list[str]:
     ids: list[str] = []
     for nm in item_names:
-        if nm in name_to_id:
-            ids.append(name_to_id[nm])
-        else:
-            tok = _extract_item_id_token(nm)
-            if tok.isdigit():
-                ids.append(normalize_item_id(tok))
+        resolved = _resolve_single_owned_item_id(nm, name_to_id)
+        if resolved:
+            ids.append(resolved)
     return ids
 
 
@@ -708,8 +814,11 @@ def _compute_crit_chance_pct(
     store: DataStore | None,
     hid: str,
     name_to_id: dict[str, str],
+    *,
+    use_committed_item_crit: bool = False,
 ) -> int:
     """Resolve effective crit chance as integer percentage (0 when <=0)."""
+    explicit_pct = 0
     explicit = raw_my.get("crit_chance_pct")
     if explicit is not None and not isinstance(explicit, bool):
         try:
@@ -717,9 +826,11 @@ def _compute_crit_chance_pct(
             if 0.0 < val <= 1.5:
                 val *= 100.0
             if val > 0.5:
-                return int(round(val))
+                explicit_pct = int(round(val))
         except (TypeError, ValueError):
             pass
+    if explicit_pct > 0 and not use_committed_item_crit:
+        return explicit_pct
 
     stats_src: dict[str, Any] | None = None
     if isinstance(raw_my.get("my_stats"), dict):
@@ -735,20 +846,32 @@ def _compute_crit_chance_pct(
         for a in (selected_augments or [])
         if isinstance(a, dict) and str(a.get("id", "")).strip()
     ]
-    if not stats_src and not owned_ids and not sel_augs:
-        return 0
-    try:
-        eff = estimate_effective_crit_chance(
-            store,
-            hid or None,
-            my_items=owned_ids,
-            selected_augments=sel_augs,
-            my_stats=stats_src,
-            game_time_s=float(raw_my.get("game_time_s") or 0.0),
-        )
-    except Exception:
-        return 0
-    return int(round(eff * 100)) if eff > 0.005 else 0
+    eff = 0.0
+    if stats_src or owned_ids or sel_augs:
+        try:
+            eff = estimate_effective_crit_chance(
+                store,
+                hid or None,
+                my_items=owned_ids,
+                selected_augments=sel_augs,
+                my_stats=stats_src,
+                game_time_s=float(raw_my.get("game_time_s") or 0.0),
+            )
+        except Exception:
+            eff = 0.0
+    if use_committed_item_crit and (owned_ids or sel_augs):
+        try:
+            committed = estimate_committed_item_crit_chance(
+                store,
+                hid or None,
+                my_items=owned_ids,
+                selected_augments=sel_augs,
+            )
+            eff = max(eff, committed)
+        except Exception:
+            pass
+    est_pct = int(round(eff * 100)) if eff > 0.005 else 0
+    return max(explicit_pct, est_pct)
 
 
 def _parse_kda_triple(kda_str: str) -> tuple[int, int, int]:
@@ -1199,6 +1322,118 @@ def _slim_lobby_scout(raw: dict[str, Any] | None) -> dict[str, Any]:
     return slim or cleaned
 
 
+_SWAP_ANALYSIS_LIST_LIMITS: tuple[tuple[str, int], ...] = (
+    ("protected_items", 6),
+    ("replaceable_items", 6),
+    ("urgent_counter_gaps", 4),
+)
+_SWAP_BUY_ID_KEYS: tuple[str, ...] = (
+    "buy_item_id", "to_item_id", "target_item_id", "new_item_id", "item_id", "buy_id", "to_id", "target_id"
+)
+_SWAP_BUY_NAME_KEYS: tuple[str, ...] = (
+    "buy_name", "buy_item_name", "to_name", "target_name", "new_name", "item_name", "name"
+)
+_SWAP_SELL_ID_KEYS: tuple[str, ...] = (
+    "sell_item_id", "from_item_id", "replace_item_id", "old_item_id", "sell_id", "from_id"
+)
+_SWAP_SELL_NAME_KEYS: tuple[str, ...] = (
+    "sell_name", "sell_item_name", "from_name", "old_name"
+)
+
+
+def _compact_full_build_swap_analysis(raw_swap: Any) -> dict[str, Any]:
+    """Compactly preserve full_build_swap_analysis fields for prompt high-SNR payloads."""
+    if not isinstance(raw_swap, dict) or not raw_swap:
+        return {}
+    out: dict[str, Any] = {}
+    for key, limit in _SWAP_ANALYSIS_LIST_LIMITS:
+        raw_list = raw_swap.get(key)
+        if not isinstance(raw_list, (list, tuple)):
+            continue
+        compacted: list[Any] = []
+        for entry in raw_list:
+            if len(compacted) >= limit:
+                break
+            cleaned = _prune_empty(entry)
+            if cleaned not in (None, "", [], {}):
+                compacted.append(cleaned)
+        if compacted:
+            out[key] = compacted
+    if "prefer_elixir" in raw_swap and raw_swap.get("prefer_elixir") is not None:
+        out["prefer_elixir"] = bool(raw_swap["prefer_elixir"])
+    rec = raw_swap.get("recommended_swap")
+    if isinstance(rec, dict):
+        cleaned_rec = _prune_empty(rec)
+        if cleaned_rec:
+            out["recommended_swap"] = cleaned_rec
+    elif isinstance(rec, (list, tuple)):
+        cleaned_recs = [c for c in (_prune_empty(x) for x in rec[:2]) if c not in (None, "", [], {})]
+        if cleaned_recs:
+            out["recommended_swap"] = cleaned_recs
+    elif isinstance(rec, str) and rec.strip():
+        out["recommended_swap"] = rec.strip()
+    summary = str(raw_swap.get("summary") or "").strip()
+    if summary:
+        out["summary"] = summary
+    return out
+
+
+def _extract_swap_item_ids(
+    raw_swap: Any,
+    name_to_id: dict[str, str],
+) -> tuple[list[str], set[str]]:
+    """Extract (buy_item_ids, sell_exclusion_ids) from full_build_swap_analysis.recommended_swap."""
+    if not isinstance(raw_swap, dict) or not raw_swap:
+        return [], set()
+    rec = raw_swap.get("recommended_swap")
+    if isinstance(rec, dict):
+        entries = [rec]
+    elif isinstance(rec, (list, tuple)):
+        entries = [x for x in rec if isinstance(x, dict)]
+    else:
+        return [], set()
+
+    buy_ids: list[str] = []
+    seen_buy: set[str] = set()
+    sell_excl_ids: set[str] = set()
+    for entry in entries:
+        bid = ""
+        for k in _SWAP_BUY_ID_KEYS:
+            tok = _extract_item_id_token(entry.get(k))
+            if tok and tok.isdigit():
+                bid = normalize_item_id(canonicalize_item_id(tok))
+                break
+        if not bid:
+            for k in _SWAP_BUY_NAME_KEYS:
+                nm = str(entry.get(k) or "").strip()
+                if nm:
+                    resolved = _resolve_single_owned_item_id(nm, name_to_id)
+                    if resolved:
+                        bid = normalize_item_id(canonicalize_item_id(resolved))
+                        break
+        if bid and bid not in seen_buy:
+            seen_buy.add(bid)
+            buy_ids.append(bid)
+
+        sid = ""
+        for k in _SWAP_SELL_ID_KEYS:
+            tok = _extract_item_id_token(entry.get(k))
+            if tok and tok.isdigit():
+                sid = normalize_exclusion_item_id(tok)
+                break
+        if not sid:
+            for k in _SWAP_SELL_NAME_KEYS:
+                nm = str(entry.get(k) or "").strip()
+                if nm:
+                    resolved = _resolve_single_owned_item_id(nm, name_to_id)
+                    if resolved:
+                        sid = resolved
+                        break
+        if sid:
+            sell_excl_ids.add(sid)
+    return buy_ids, sell_excl_ids
+
+
 def _build_profile_scoped_glossary(
     *,
     req: CoachRequestPayload,
@@ -1210,6 +1445,8 @@ def _build_profile_scoped_glossary(
     local_top_ids: set[str],
     include_sig_hint: bool,
     is_game_start: bool = False,
+    owned_raw_ids: Sequence[str] = (),
+    selected_augments: Sequence[str] = (),
 ) -> dict[str, str]:
     """Build profile-scoped, 4-fold deduplicated item_glossary (~150-220 chars)."""
     if store is None or not store.static.items:
@@ -1221,10 +1458,23 @@ def _build_profile_scoped_glossary(
     is_building = inv_status.get("status", "building") == "building"
     has_t2_boots = bool(inv_status.get("has_tier2_boots", False))
     rec_elixir_id = normalize_item_id(str((inv_status.get("recommended_elixir") or {}).get("item_id") or ""))
+    ex_db = get_item_exclusion_db()
+
+    raw_swap = (req.committed_build_plan or {}).get("full_build_swap_analysis")
+    swap_buy_ids: list[str] = []
+    swap_sell_ids: set[str] = set()
+    if isinstance(raw_swap, dict) and raw_swap:
+        _, swap_name_to_id = _canonical_item_lookup(store)
+        swap_buy_ids, swap_sell_ids = _extract_swap_item_ids(raw_swap, swap_name_to_id)
 
     glossary: dict[str, str] = {}
 
-    def _add(raw_id: Any, *, allow_off_profile: bool = False) -> None:
+    def _add(
+        raw_id: Any,
+        *,
+        allow_off_profile: bool = False,
+        ignore_sell_exclusions: bool = False,
+    ) -> None:
         extracted = _extract_item_id_token(raw_id)
         if not extracted:
             return
@@ -1233,6 +1483,19 @@ def _build_profile_scoped_glossary(
             return
         # 1) Exclude already owned complete items
         if nid in owned_complete_ids:
+            return
+        # 1b) Exclude items locked out by shop mutual-exclusion groups vs currently owned items/components
+        excl_owned = (
+            [oid for oid in owned_raw_ids if normalize_exclusion_item_id(oid) not in swap_sell_ids]
+            if (ignore_sell_exclusions and swap_sell_ids)
+            else owned_raw_ids
+        )
+        if excl_owned and ex_db.is_mutually_exclusive_with_owned(
+            nid,
+            excl_owned,
+            selected_augments=selected_augments,
+            store=store,
+        ):
             return
         # 2) Exclude item IDs already present in local_engine_top_items
         if nid in local_top_ids:
@@ -1283,13 +1546,24 @@ def _build_profile_scoped_glossary(
                 _add(iid)
     for iid in PROFILE_COUNTER_ITEMS.get(prof, PROFILE_COUNTER_ITEMS["AP"]):
         _add(iid)
+    if (
+        prof == "AD"
+        and owned_raw_ids
+        and ex_db.is_mutually_exclusive_with_owned(
+            "3033",
+            owned_raw_ids,
+            selected_augments=selected_augments,
+            store=store,
+        )
+    ):
+        _add("6609")
     if not has_t2_boots and is_building and not is_game_start:
         for iid in _PROFILE_BOOTS_IDS.get(prof, ("3111", "3047", "3158")):
             _add(iid)
     if not is_building and not is_game_start and rec_elixir_id:
         _add(rec_elixir_id, allow_off_profile=True)
 
-    # Dynamic turn special builds at tail
+    # Dynamic turn special builds & full-build swap targets at tail
     for sp in req.special_augment_builds or []:
         if not isinstance(sp, dict):
             continue
@@ -1297,6 +1571,8 @@ def _build_profile_scoped_glossary(
             _add(iid, allow_off_profile=True)
         for iid in (sp.get("core_items") or sp.get("core") or [])[:3]:
             _add(iid, allow_off_profile=False)
+    for sid in swap_buy_ids:
+        _add(sid, allow_off_profile=True, ignore_sell_exclusions=True)
 
     return glossary
 
@@ -1371,6 +1647,11 @@ def _resolve_hero_and_inventory(
         "boots_sell_gold": 0,
         "recommended_elixir": {"item_id": "2139", "name": "巫术合剂", "gold": 500},
     }
+    if (store is None or not store.static.items) and raw_plan_cfg.get("is_full_build"):
+        fb_mode_cfg = str(raw_plan_cfg.get("full_build_mode") or "").strip()
+        inv_status["status"] = "full_5_plus_boots" if fb_mode_cfg == "five_plus_boots" else "full_6_complete"
+        if fb_mode_cfg == "five_plus_boots":
+            inv_status["has_tier2_boots"] = True
     if store is not None and store.static.items:
         inv = analyze_inventory_slots(store, owned_ids, profile=prof)
         for cid in inv.complete_items:
@@ -1424,6 +1705,11 @@ def _build_game_start_high_snr_payload(
         if line:
             pipe_local_items.append(line)
 
+    sel_augs_gs = [
+        str(a.get("id", "")).strip()
+        for a in (req.selected_augments or [])
+        if isinstance(a, dict) and str(a.get("id", "")).strip()
+    ]
     glossary = _build_profile_scoped_glossary(
         req=req,
         store=store,
@@ -1434,6 +1720,7 @@ def _build_game_start_high_snr_payload(
         local_top_ids=local_top_ids,
         include_sig_hint=bool(compact_sig_hint),
         is_game_start=True,
+        selected_augments=sel_augs_gs,
     )
 
     deduped_allies_raw, _self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -1555,6 +1842,17 @@ def _build_midgame_high_snr_payload(
         if line:
             pipe_local_items.append(line)
 
+    owned_raw_ids = _resolve_owned_item_ids(my_items_clean, name_to_id)
+    for comp_nm in _clean_item_names(raw_plan.get("owned_complete")):
+        rid = _resolve_single_owned_item_id(comp_nm, name_to_id)
+        if rid and rid not in owned_raw_ids:
+            owned_raw_ids.append(rid)
+    sel_augs_ids = [
+        str(a.get("id", "")).strip()
+        for a in (req.selected_augments or [])
+        if isinstance(a, dict) and str(a.get("id", "")).strip()
+    ]
+
     big_data_builds = _build_compact_core_builds(store, hid)
     glossary = _build_profile_scoped_glossary(
         req=req,
@@ -1566,6 +1864,8 @@ def _build_midgame_high_snr_payload(
         local_top_ids=local_top_ids,
         include_sig_hint=bool(compact_sig_hint),
         is_game_start=False,
+        owned_raw_ids=owned_raw_ids,
+        selected_augments=sel_augs_ids,
     )
 
     deduped_allies_raw, self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -1608,6 +1908,7 @@ def _build_midgame_high_snr_payload(
         store,
         hid,
         name_to_id,
+        use_committed_item_crit=(str(req.trigger_reason or "") != "augment_picking"),
     )
     if crit_pct > 0:
         my_hero_out["crit_chance_pct"] = crit_pct
@@ -1663,6 +1964,14 @@ def _build_midgame_high_snr_payload(
             compact_avails = [str(a).strip() for a in raw_avails if str(a).strip()][:3]
             if len(compact_avails) >= 2:
                 compact_committed_plan["available_archetypes"] = compact_avails
+        if "is_full_build" in raw_plan and raw_plan.get("is_full_build") is not None:
+            compact_committed_plan["is_full_build"] = bool(raw_plan["is_full_build"])
+        fb_mode = str(raw_plan.get("full_build_mode") or "").strip()
+        if fb_mode:
+            compact_committed_plan["full_build_mode"] = fb_mode
+        swap_compact = _compact_full_build_swap_analysis(raw_plan.get("full_build_swap_analysis"))
+        if swap_compact:
+            compact_committed_plan["full_build_swap_analysis"] = swap_compact
 
     # P0-7 + P0-8: Omit augment_combo_context completely when 4/4 augments;
     # otherwise emit compact direction + next_aug_pool (Top 3-4 verified pool+comp candidates)
@@ -1906,6 +2215,12 @@ def build_coach_prompt_payload(
         "boots_sell_gold": 0,
         "recommended_elixir": {"item_id": "2139", "name": "巫术合剂", "gold": 500},
     }
+    raw_plan_legacy = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
+    if (store is None or not store.static.items) and raw_plan_legacy.get("is_full_build"):
+        fb_mode_cfg = str(raw_plan_legacy.get("full_build_mode") or "").strip()
+        inv_status["status"] = "full_5_plus_boots" if fb_mode_cfg == "five_plus_boots" else "full_6_complete"
+        if fb_mode_cfg == "five_plus_boots":
+            inv_status["has_tier2_boots"] = True
     if store is not None and store.static.items:
         owned_ids = [name_to_id[nm] for nm in my_items_clean if nm in name_to_id]
         sel_augs = [str(a.get("id", "")) for a in (req.selected_augments or []) if a.get("id")]
@@ -2127,6 +2442,7 @@ def build_picker_fast_prompt_payload(
         store,
         hid,
         name_to_id,
+        use_committed_item_crit=(str(req.trigger_reason or "") != "augment_picking"),
     )
     if crit_pct > 0:
         my_compact["crit_chance_pct"] = crit_pct
@@ -2332,20 +2648,36 @@ def ground_coach_advice(
     for lnm, lid in local_name_to_id.items():
         name_to_id.setdefault(lnm, lid)
 
+    ex_db = get_item_exclusion_db()
     unknown_item_blocked = 0
     already_owned_blocked = 0
     full_build_7th_item_blocked = 0
     invalid_route_blocked = 0
+    mutually_exclusive_blocked = 0
+
+    sel_augs = [
+        str(a.get("id", "")).strip()
+        for a in (req.selected_augments or [])
+        if isinstance(a, dict) and str(a.get("id", "")).strip()
+    ]
 
     # Resolve owned complete items so Gemini can never recommend finishing an already-owned completed item
     owned_complete_norm: set[str] = set()
     owned_complete_names: set[str] = set()
     raw_owned_list = [str(x) for x in ((req.my_hero or {}).get("items") or [])]
-    raw_owned_names = set(raw_owned_list)
+    resolved_owned_raw_ids: list[str] = []
+    for raw_owned_entry in raw_owned_list:
+        rid = _resolve_single_owned_item_id(raw_owned_entry, name_to_id)
+        if rid and rid not in resolved_owned_raw_ids:
+            resolved_owned_raw_ids.append(rid)
     for nm in (req.committed_build_plan or {}).get("owned_complete") or []:
-        owned_complete_names.add(str(nm))
-        if nm in name_to_id:
-            owned_complete_norm.add(normalize_item_id(name_to_id[nm]))
+        nm_s = str(nm)
+        owned_complete_names.add(nm_s)
+        rid = _resolve_single_owned_item_id(nm_s, name_to_id)
+        if rid:
+            owned_complete_norm.add(normalize_item_id(rid))
+            if rid not in resolved_owned_raw_ids:
+                resolved_owned_raw_ids.append(rid)
 
     inv_full_build = False
     default_elixir_id = "2139"
@@ -2353,7 +2685,7 @@ def ground_coach_advice(
     if store is not None and store.static.items:
         resolved_owned_ids: list[str] = []
         for nm in raw_owned_list:
-            cand_id = name_to_id.get(nm)
+            cand_id = _resolve_single_owned_item_id(nm, name_to_id)
             if cand_id:
                 resolved_owned_ids.append(cand_id)
                 info = store.get_item_info(cand_id)
@@ -2361,13 +2693,12 @@ def ground_coach_advice(
                     owned_complete_names.add(info.name)
                     owned_complete_norm.add(normalize_item_id(cand_id))
         hid = str((req.my_hero or {}).get("hero_id") or "")
-        sel_augs = [str(a.get("id", "")) for a in (req.selected_augments or []) if isinstance(a, dict) and a.get("id")]
         prof = _infer_hero_profile(store, hid, resolved_owned_ids, sel_augs) if hid else "AP"
         inv = analyze_inventory_slots(store, resolved_owned_ids, profile=prof)
         inv_full_build = inv.is_full_build or len(owned_complete_names) >= 6
         default_elixir_id = inv.recommended_elixir_id
         default_elixir_name = inv.recommended_elixir_name
-    elif len(owned_complete_names) >= 6:
+    elif len(owned_complete_names) >= 6 or bool((req.committed_build_plan or {}).get("is_full_build")):
         inv_full_build = True
 
     grounded_items: list[CoachAdviceItem] = []
@@ -2380,13 +2711,17 @@ def ground_coach_advice(
         raw_id_str = str(it.get("item_id", "")).strip()
         if "|" in raw_id_str:
             raw_id_str = raw_id_str.split("|", 1)[0].strip()
-        raw_id = canonicalize_item_id(_extract_item_id_token(raw_id_str))
+        raw_id_tok = _extract_item_id_token(raw_id_str)
+        raw_excl_id = normalize_exclusion_item_id(raw_id_tok)
+        raw_id = canonicalize_item_id(raw_id_tok)
         raw_name_orig = str(it.get("name", "")).strip()
         if "|" in raw_name_orig:
             parts_nm = [p.strip() for p in raw_name_orig.split("|") if p.strip()]
             if parts_nm and parts_nm[0].isdigit() and len(parts_nm) >= 2:
                 if not raw_id:
                     raw_id = canonicalize_item_id(parts_nm[0])
+                if not raw_excl_id:
+                    raw_excl_id = normalize_exclusion_item_id(parts_nm[0])
                 raw_name_orig = parts_nm[1]
             elif parts_nm:
                 raw_name_orig = parts_nm[0]
@@ -2395,6 +2730,8 @@ def ground_coach_advice(
             m_id = _PAREN_ITEM_ID_RE.search(raw_name_orig)
             if m_id:
                 raw_id = canonicalize_item_id(m_id.group(1))
+                if not raw_excl_id:
+                    raw_excl_id = normalize_exclusion_item_id(m_id.group(1))
         raw_name = _ITEM_NICKNAME_ALIASES.get(raw_name_clean, raw_name_clean)
         if (
             raw_id
@@ -2427,6 +2764,30 @@ def ground_coach_advice(
             full_build_7th_item_blocked += 1
             logger.debug("Dropping unjustified 7th item at full build: %s (%s)", canon_name, reason_str)
             continue
+        excl_cid = (
+            raw_excl_id
+            if raw_excl_id in _EXACT_PRESERVED_EXCLUSION_IDS
+            else (normalize_exclusion_item_id(canon_id) or _resolve_single_owned_item_id(canon_name, name_to_id))
+        )
+        if (
+            excl_cid
+            and resolved_owned_raw_ids
+            and not _is_explicit_swap_item(priority_str, reason_str)
+            and ex_db.is_mutually_exclusive_with_owned(
+                excl_cid,
+                resolved_owned_raw_ids,
+                selected_augments=sel_augs,
+                store=store,
+            )
+        ):
+            mutually_exclusive_blocked += 1
+            logger.debug(
+                "Dropping mutually exclusive Gemini item: %s (%s) vs owned %s",
+                canon_name,
+                excl_cid,
+                resolved_owned_raw_ids,
+            )
+            continue
         if canon_id and canon_id in seen_item_ids:
             continue
         if canon_id:
@@ -2441,7 +2802,12 @@ def ground_coach_advice(
         )
 
     buy_now_out = str(raw_json.get("buy_now", "")).strip()
-    if inv_full_build and not grounded_items:
+    if inv_full_build and grounded_items and _is_explicit_swap_item(grounded_items[0].priority, grounded_items[0].reason):
+        # Preserve explicit swap copy ("卖【X】→换【Y】：理由") & buy_now_out verbatim without clipping/overwriting.
+        if not buy_now_out:
+            r0 = grounded_items[0].reason
+            buy_now_out = r0 if ("卖" in r0 or "换" in r0) else f"卖旧换【{grounded_items[0].name}】"
+    elif inv_full_build and not grounded_items:
         grounded_items.append(
             CoachAdviceItem(
                 item_id=default_elixir_id,
@@ -2458,6 +2824,7 @@ def ground_coach_advice(
         )
 
     build_path: list[str] = []
+    accepted_path_ids: list[str] = []
     raw_build_path = raw_json.get("build_path") or []
     if not inv_full_build:
         for step in raw_build_path:
@@ -2467,6 +2834,7 @@ def ground_coach_advice(
                 if str(step).strip():
                     invalid_route_blocked += 1
                 continue
+            cid = ""
             if has_store_catalog and store is not None and store.static.items:
                 cid = name_to_id.get(s) or ""
                 if (
@@ -2505,10 +2873,33 @@ def ground_coach_advice(
             if s in owned_complete_names:
                 already_owned_blocked += 1
                 continue
+            excl_path_id = normalize_exclusion_item_id(cid) or _resolve_single_owned_item_id(s, name_to_id)
+            if excl_path_id and resolved_owned_raw_ids and ex_db.is_mutually_exclusive_with_owned(
+                excl_path_id,
+                resolved_owned_raw_ids,
+                selected_augments=sel_augs,
+                store=store,
+            ):
+                mutually_exclusive_blocked += 1
+                continue
+            if excl_path_id and any(
+                ex_db.are_mutually_exclusive_in_plan(
+                    excl_path_id,
+                    prev_pid,
+                    selected_augments=sel_augs,
+                    owned_items=resolved_owned_raw_ids,
+                    store=store,
+                )
+                for prev_pid in accepted_path_ids
+            ):
+                mutually_exclusive_blocked += 1
+                continue
             if s in build_path:
                 invalid_route_blocked += 1
                 continue
             build_path.append(s)
+            if excl_path_id:
+                accepted_path_ids.append(excl_path_id)
     else:
         for step in raw_build_path:
             if str(step).strip():
@@ -2520,6 +2911,7 @@ def ground_coach_advice(
             + already_owned_blocked
             + full_build_7th_item_blocked
             + invalid_route_blocked
+            + mutually_exclusive_blocked
         )
         stats_out.update(
             {
@@ -2527,6 +2919,7 @@ def ground_coach_advice(
                 "already_owned_blocked": already_owned_blocked,
                 "full_build_7th_item_blocked": full_build_7th_item_blocked,
                 "invalid_route_blocked": invalid_route_blocked,
+                "mutually_exclusive_blocked": mutually_exclusive_blocked,
                 "total_blocked": total_blocked,
             }
         )

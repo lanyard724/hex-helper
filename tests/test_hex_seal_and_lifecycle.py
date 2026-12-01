@@ -86,13 +86,13 @@ def test_resolve_core_energy_state_all_six_stages_and_veteran_exemption() -> Non
         wallet={"id": "u10", "balance_credits": 450.0, "total_recharged_fen": 0, "ai_enabled": True, "ai_cutoff": False},
         tier="auto",
     )
-    assert s1a.state == CoreEnergyState.TRIAL_LOW  # 450 // 320 == 1 match left
+    assert s1a.state == CoreEnergyState.TRIAL_LOW  # 450 // 360 == 1 match left
     assert s1a.is_low_energy is True
 
     s1_rich = resolve_core_energy_state(
         is_logged_in=True,
         username="Newbie",
-        wallet={"id": "u10", "balance_credits": 700.0, "total_recharged_fen": 0, "ai_enabled": True, "ai_cutoff": False},
+        wallet={"id": "u10", "balance_credits": 800.0, "total_recharged_fen": 0, "ai_enabled": True, "ai_cutoff": False},
         tier="auto",
     )
     assert s1_rich.state == CoreEnergyState.TRIAL_ACTIVE

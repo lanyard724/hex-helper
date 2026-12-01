@@ -342,14 +342,14 @@ def test_opening_brief_card_render_auto_expand_dismiss_and_balance_pill(
             qapp.processEvents()
 
             # Commercial balance pill leads with "约剩 X 局" and updates on tier switch
-            assert drawer.coach_balance_lbl.text() == "约剩 15 局"
+            assert drawer.coach_balance_lbl.text() == "约剩 13 局"
             assert "4,850 积分" in drawer.coach_balance_lbl.toolTip()
             drawer.set_coach_tier("a")
-            assert drawer.coach_balance_lbl.text() == "约剩 22 局"
+            assert drawer.coach_balance_lbl.text() == "约剩 28 局"
             drawer.set_coach_tier("b")
             assert drawer.coach_balance_lbl.text() == "约剩 4 局"
             drawer.set_coach_tier("auto")
-            assert drawer.coach_balance_lbl.text() == "约剩 15 局"
+            assert drawer.coach_balance_lbl.text() == "约剩 13 局"
 
             # Enter game & receive game_start CoachAdvicePayload with 3-row opening_brief
             me = PlayerLiveInfo("me", "阿狸", "Ahri", "ORDER", False, 3, 0, 0, 0, ("3802",))

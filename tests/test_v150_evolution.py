@@ -1047,8 +1047,8 @@ def test_ws9_match_recap_card_v2_and_commercial_zero_devlab_isolation(
     assert "#FF5A1F" not in recap_src.upper()
     assert "#101113" not in recap_src.upper()
 
-    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.5.2 version
-    assert edition_mod.APP_VERSION == "1.5.2"
+    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.5.5 version
+    assert edition_mod.APP_VERSION == "1.5.5"
     src_root = REPO_ROOT / "src" / "hex_helper"
     for py_file in src_root.rglob("*.py"):
         if "devlab" in py_file.relative_to(src_root).parts:

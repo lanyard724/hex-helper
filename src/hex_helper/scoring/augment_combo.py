@@ -10,13 +10,24 @@ from typing import Any, Mapping, Sequence
 
 from hex_helper.data.augment_combos import (
     VALID_MECHANIC_AXES,
+    AugmentComboDatabase,
     AugmentComboRule,
     get_augment_combo_db,
 )
 from hex_helper.data.provider import AugmentInfo
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import DataStore
-from hex_helper.scoring.build_synergy import normalize_item_id
+from hex_helper.scoring.build_synergy import (
+    AUGMENT_CRIT_CHANCE_MAP,
+    DOUBLE_CRIT_HERO_IDS,
+    EXEMPT_HYBRID_CRIT_AUGMENT_IDS,
+    PURE_STAT_CRIT_AUGMENT_ID,
+    SENNA_HERO_ID,
+    TRYNDAMERE_HERO_ID,
+    UPGRADE_IE_AUGMENT_ID,
+    YUNTAL_ITEM_IDS,
+    normalize_item_id,
+)
 from hex_helper.scoring.matchup_optimizer import (
     ENCHANTER_SUPPORT_ITEM_IDS,
     UPGRADE_AUGMENT_TARGET_ITEMS,
@@ -46,6 +57,18 @@ AXIS_LABELS: dict[str, str] = {
 _HYBRID_BRIDGE_AUGMENT_IDS: frozenset[str] = frozenset({"1054", "1029", "1129", "1205", "1206"})
 _META_NON_COMBAT_AXES: frozenset[str] = frozenset({"GAMBLE_HIGHROLL", "MOBILITY_DASH", "UTILITY_SUSTAIN"})
 INSTANT_PRISMATIC_TRANSMUTE_IDS: frozenset[str] = frozenset({"1238"})
+NO_ULTIMATE_AUGMENT_ID = "1004"
+ULT_CYCLE_AUGMENT_IDS: frozenset[str] = frozenset(
+    {"1011", "1088", "1112", "1194", "1211", "1344", "1349", "2131", "3018", "3055", "3118", "3173"}
+)
+
+
+def _is_ult_cycle_augment(db: AugmentComboDatabase, augment_id: str) -> bool:
+    """Return True if augment_id is a known ULT_CYCLE augment or mapped to ULT_CYCLE in combo DB."""
+    aid = str(augment_id or "").strip()
+    if not aid:
+        return False
+    return aid in ULT_CYCLE_AUGMENT_IDS or ("ULT_CYCLE" in db.get_axes(aid))
 LATE_STACKER_AUGMENT_DISCOUNTS: dict[str, float] = {
     "1353": -8.5,  # 坦克引擎：第4轮/11.5分钟后叠层收益大幅折价
     "1373": -7.5,  # 缩小引擎：第4轮/11.5分钟后叠加层数窗口不足
@@ -432,27 +455,7 @@ def evaluate_augment_round_decay(
 
     return None
 
-# P0-5: Pure crit-stat overflow guard constants (strictly targets 1047; exempts hybrid/mechanic crit cards)
-PURE_STAT_CRIT_AUGMENT_ID = "1047"  # 关键暴击 (+50% pure crit chance)
-UPGRADE_IE_AUGMENT_ID = "1336"  # 升级：无尽之刃
-YUNTAL_ITEM_IDS: frozenset[str] = frozenset({"3032", "223032"})  # 育恩塔尔荒野箭 (FlatCritChanceMod=0 in DDragon)
-DOUBLE_CRIT_HERO_IDS: frozenset[str] = frozenset({"157", "777"})  # 亚索 / 永恩 (2x crit passive)
-SENNA_HERO_ID = "235"  # 赛娜 (overflow crit converts to lifesteal)
-TRYNDAMERE_HERO_ID = "23"  # 泰达米尔 (fountain 0-fury floor)
-
-AUGMENT_CRIT_CHANCE_MAP: dict[str, float] = {
-    "1047": 0.50,  # 关键暴击
-    "1048": 0.25,  # 珠光护手 (+0.045 * AP / 100)
-    "1092": 0.25,  # 易损
-    "1077": 0.25,  # 灵魂虹吸
-    "1080": 0.25,  # 会心防御
-    "1118": 0.25,  # 会心治疗
-    "1328": 0.25,  # 暴击律动
-    "3123": 0.25,  # 珠光手镯
-}
-EXEMPT_HYBRID_CRIT_AUGMENT_IDS: frozenset[str] = frozenset(
-    {"1048", "1092", "1077", "1080", "1118", "1328", "3123"}
-)
+# P0-5: Shared crit-stat overflow constants are imported & re-exported from build_synergy.py.
 
 # P0-7: Local comp-aware tactical augment classification sets
 _TANK_PROFILE_TOKENS: frozenset[str] = frozenset({"TANK", "VANGUARD", "WARDEN"})
@@ -514,6 +517,7 @@ class MatchBuildProfile:
     penalized_axes: tuple[str, ...]
     penalized_labels: tuple[str, ...]
     evidence: tuple[str, ...]
+    profile_committed: bool = True
 
 
 @dataclass(frozen=True)
@@ -1040,19 +1044,20 @@ def infer_match_build_profile(
                     evidence.append(f"已选【{nm}】触发「{rule.name}」")
 
     # 2. Live inventory signal (detects AP Miss Fortune / AP Kai'Sa / Enchanter Taric / Tank pivots immediately)
+    ap_item_w = 0.0
+    ad_item_w = 0.0
+    tank_item_w = 0.0
+    support_item_w = 0.0
+    complete_item_count = 0
     if store is not None:
-        ap_item_w = 0.0
-        ad_item_w = 0.0
-        tank_item_w = 0.0
-        support_item_w = 0.0
         for raw_iid in my_items:
             iid = str(raw_iid).strip()
             if not iid:
                 continue
             info = store.get_item_info(iid)
-            if not info.name or info.category == "consumable":
-                continue
             nid = normalize_item_id(iid)
+            if not info.name or info.gold <= 0 or info.category in ("consumable", "trinket") or nid == "220013":
+                continue
             stats = info.stats or {}
             tags = set(info.tags or ())
             if info.category == "boots":
@@ -1063,7 +1068,10 @@ def infer_match_build_profile(
                     ad_item_w += 0.6
                     _bump_axis("AUTO_ONHIT", 0.6)
                 continue
-            w = 1.8 if (info.category == "complete_equipment" or info.gold >= 2200) else 0.65
+            is_complete = info.category == "complete_equipment" or info.gold >= 2200
+            if is_complete:
+                complete_item_count += 1
+            w = 1.8 if is_complete else 0.65
             ap_v = float(stats.get("FlatMagicDamageMod", 0.0) or 0.0)
             ad_v = float(stats.get("FlatPhysicalDamageMod", 0.0) or 0.0)
             as_v = float(stats.get("PercentAttackSpeedMod", 0.0) or 0.0)
@@ -1116,7 +1124,15 @@ def infer_match_build_profile(
     top_prof, top_score = ranked_profiles[0]
     second_prof, second_score = ranked_profiles[1]
 
-    has_live_commitment = bool(owned_ids) or bool(my_items)
+    has_item_commitment = (complete_item_count >= 1) or (
+        max(ap_item_w, ad_item_w, tank_item_w, support_item_w) >= 1.8
+    )
+    has_aug_commitment = bool(owned_ids) and (
+        max(profile_scores.values(), default=0.0) >= 1.8
+        or any(v >= 1.7 for v in anti_votes.values())
+    )
+    profile_committed = bool(has_manual_pref or has_item_commitment or has_aug_commitment)
+
     if has_manual_pref:
         primary_profile = pref_prof
     elif top_prof == "CRIT_SPELL" and top_score >= 2.6 and top_score >= second_score:
@@ -1161,7 +1177,7 @@ def infer_match_build_profile(
                 return
             penalized.append(ax)
 
-    if has_live_commitment or has_manual_pref:
+    if profile_committed:
         if primary_profile == "AP" and not has_hybrid_bridge:
             for ax in ("AD_ATTACK", "AUTO_ONHIT", "CRIT_ATTACK"):
                 _penalize(ax)
@@ -1184,7 +1200,11 @@ def infer_match_build_profile(
         if vote >= 1.7 and not (has_hybrid_bridge and ax in ("AP_SPELL", "AD_ATTACK", "AUTO_ONHIT")):
             _penalize(ax)
 
-    direction_label = _format_direction_label(primary_profile, axis_scores)
+    direction_label = (
+        "待定流派 · 首选定方向"
+        if (not profile_committed and not owned_ids)
+        else _format_direction_label(primary_profile, axis_scores)
+    )
     penalized_labels = tuple(AXIS_LABELS[ax] for ax in penalized if ax in AXIS_LABELS)
     return MatchBuildProfile(
         primary_profile=primary_profile,
@@ -1193,6 +1213,7 @@ def infer_match_build_profile(
         penalized_axes=tuple(penalized),
         penalized_labels=penalized_labels,
         evidence=tuple(evidence[:3]),
+        profile_committed=profile_committed,
     )
 
 
@@ -1404,6 +1425,8 @@ def build_combo_plan(
 
     # Candidate follow-up augments to chase / save reroll dice for
     best_by_aug: dict[str, ComboFollowUp] = {}
+    has_no_ult = NO_ULTIMATE_AUGMENT_ID in owned_set
+    has_ult_cycle = any(_is_ult_cycle_augment(db, oid) for oid in owned_ids)
 
     def _consider_target(
         aid: str,
@@ -1417,6 +1440,8 @@ def build_combo_plan(
         hero_sig: bool = False,
     ) -> None:
         if aid in owned_set:
+            return
+        if (has_no_ult and _is_ult_cycle_augment(db, aid)) or (has_ult_cycle and aid == NO_ULTIMATE_AUGMENT_ID):
             return
         # Gate B: Authoritative pool filter (handles shared follow_ups cleanly)
         if not _is_aug_eligible(store, hid, aid):
@@ -1685,6 +1710,7 @@ def evaluate_picker_combos(
     active_rules: list[AugmentComboRule] = [
         r for r in db.entries if any(a in owned_set for a in r.core_augments)
     ]
+    owned_ult_ids = [oid for oid in owned_ids if _is_ult_cycle_augment(db, oid)]
 
     def _eval_base_card_advice(
         slot_index: int,
@@ -1734,6 +1760,35 @@ def evaluate_picker_combos(
                     combo_name="",
                     gamble=False,
                 )
+
+        # 0c. Bidirectional hard conflict: 1004 (回归基本功, disables R) vs all ULT_CYCLE augments
+        if NO_ULTIMATE_AUGMENT_ID in owned_set and _is_ult_cycle_augment(db, aid):
+            return PickerCardComboAdvice(
+                slot_index=slot_index,
+                augment_id=aid,
+                name=nm,
+                rarity=rar,
+                verdict="conflict",
+                verdict_label="禁R冲突·废卡",
+                combo_delta=-24.0,
+                reason=f"已选【回归基本功】禁用终极技能R，【{nm}】依赖大招机制完全失效",
+                combo_name="",
+                gamble=False,
+            )
+        if aid == NO_ULTIMATE_AUGMENT_ID and owned_ult_ids:
+            ult_names = [_aug_name_rarity(store, oid)[0] for oid in owned_ult_ids]
+            return PickerCardComboAdvice(
+                slot_index=slot_index,
+                augment_id=aid,
+                name=nm,
+                rarity=rar,
+                verdict="conflict",
+                verdict_label="禁R冲突·废卡",
+                combo_delta=-24.0,
+                reason=f"已选大招系【{'/'.join(ult_names[:2])}】，回归基本功将禁用R技能导致核心失效",
+                combo_name="",
+                gamble=False,
+            )
 
         # 1. Check JACKPOT: completes/amplifies core of an active owned combo
         best_jackpot: tuple[float, AugmentComboRule, str] | None = None
@@ -1834,12 +1889,12 @@ def evaluate_picker_combos(
             for rule in db.combos_for_augment(aid):
                 if aid not in rule.core_augments or not rule.gamble:
                     continue
-                if profile.primary_profile in ("AP", "AD", "TANK", "SUPPORT") and rule.profile in (
-                    "AP",
-                    "AD",
-                    "TANK",
-                    "SUPPORT",
-                ) and rule.profile != profile.primary_profile:
+                if (
+                    profile.profile_committed
+                    and profile.primary_profile in ("AP", "AD", "TANK", "SUPPORT")
+                    and rule.profile in ("AP", "AD", "TANK", "SUPPORT")
+                    and rule.profile != profile.primary_profile
+                ):
                     continue
                 h_match = bool(hid and hid in rule.hero_bonus)
                 if not h_match and rule.combo_id != "gacha_transmute_highroll":
@@ -2100,14 +2155,28 @@ def evaluate_picker_combos(
             best_delta = item.combo_delta
             best_slot = item.slot_index
 
+    has_no_ult = NO_ULTIMATE_AUGMENT_ID in owned_set
+
+    def _is_ult_conflicted(cand_aid: str) -> bool:
+        return (has_no_ult and _is_ult_cycle_augment(db, cand_aid)) or (
+            bool(owned_ult_ids) and cand_aid == NO_ULTIMATE_AUGMENT_ID
+        )
+
     reroll_advice = ""
     if best_slot < 0 and active_rules:
         # Gate C: Only chase pool-eligible unowned cores; never advise holding dice for unreachable augments
         eligible_chase_rules = [
             r
             for r in active_rules
-            if (not r.required_anchor or r.required_anchor in owned_set or _is_aug_eligible(store, hid, r.required_anchor))
-            and any(a not in owned_set and _is_aug_eligible(store, hid, a) for a in r.core_augments)
+            if (
+                not r.required_anchor
+                or r.required_anchor in owned_set
+                or (_is_aug_eligible(store, hid, r.required_anchor) and not _is_ult_conflicted(r.required_anchor))
+            )
+            and any(
+                a not in owned_set and _is_aug_eligible(store, hid, a) and not _is_ult_conflicted(a)
+                for a in r.core_augments
+            )
         ]
         if eligible_chase_rules:
             ranked_chase = sorted(
@@ -2122,7 +2191,7 @@ def evaluate_picker_combos(
             missing = [
                 _aug_name_rarity(store, a)[0]
                 for a in top_chase.core_augments
-                if a not in owned_set and _is_aug_eligible(store, hid, a)
+                if a not in owned_set and _is_aug_eligible(store, hid, a) and not _is_ult_conflicted(a)
             ]
             if missing:
                 reroll_advice = f"本轮无强联动 · 可用骰子追【{' / '.join(missing[:2])}】（{top_chase.name}）"

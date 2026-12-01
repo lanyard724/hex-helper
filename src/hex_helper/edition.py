@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.5"
 APP_NAME = "HexHelper"
 _COMPILED_EDITION = "dev"
 
