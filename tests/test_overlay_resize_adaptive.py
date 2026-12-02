@@ -672,8 +672,8 @@ def test_desktop_version_updated_to_1_4_6() -> None:
     import hex_helper
     from hex_helper.edition import APP_VERSION
 
-    # Keep APP_VERSION aligned with live version (1.5.5) across edition, package, and pyproject
-    assert APP_VERSION == "1.5.5"
+    # Keep APP_VERSION aligned with live version (1.5.6) across edition, package, and pyproject
+    assert APP_VERSION == "1.5.6"
     assert hex_helper.__version__ == APP_VERSION
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{APP_VERSION}"' in pyproject

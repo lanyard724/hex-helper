@@ -108,7 +108,7 @@
       "label_cn": "未叠满女神泪",
       "riot_group": "TearItems",
       "max_ownable": 1,
-      "enforce_in_plan": false,
+      "enforce_in_plan": true,
       "items": [
         "2526",
         "3003",

@@ -15,11 +15,13 @@ from hex_helper.data.store import SIX_DIGIT_ITEM_ALIASES, DataStore, _MAYHEM_ITE
 from hex_helper.game.models import PlayerLiveInfo
 from hex_helper.scoring.build_synergy import (
     DOUBLE_CRIT_HERO_IDS,
+    NO_ULT_FORBIDDEN_ITEM_IDS,
     UPGRADE_IE_AUGMENT_ID,
     YUNTAL_ITEM_IDS,
     detect_profile_override,
     estimate_committed_item_crit_chance,
     evaluate_augment_synergies,
+    get_augment_forbidden_item_ids,
     get_special_augment_candidate_items,
     item_is_owned,
     normalize_item_id,
@@ -52,8 +54,35 @@ HIGH_CC_HEROES = {
     "阿木木", "Amumu", "维迦", "Veigar", "拉克丝", "Lux", "锤石", "Thresh",
     "布里茨", "Blitzcrank", "斯卡纳", "Skarner", "瑟庄妮", "Sejuani",
     "艾希", "Ashe", "韦鲁斯", "Varus", "费德提克", "Fiddlesticks",
-    "妮蔻", "Neeko", "枷萝", "Zyra", "茂凯", "Maokai", "阿利斯塔", "Alistar",
+    "妮蔻", "Neeko", "枷萝", "婕拉", "Zyra", "茂凯", "Maokai", "阿利斯塔", "Alistar",
+    "芮尔", "Rell", "奥恩", "Ornn", "波比", "Poppy", "扎克", "Zac",
+    "布隆", "Braum", "古拉加斯", "Gragas", "赛恩", "Sion", "加里奥", "Galio",
+    "科加斯", "Chogath", "拉莫斯", "Rammus", "慎", "Shen", "奎桑提", "KSante",
+    "墨菲特", "Malphite", "萨勒芬妮", "Seraphine", "娜美", "Nami", "派克", "Pyke", "巴德", "Bard",
 }
+
+_MELEE_AD_BRUISER_HERO_IDS: frozenset[str] = frozenset(
+    {
+        "2", "5", "19", "24", "39", "56", "58", "59", "62", "64", "75", "77",
+        "80", "83", "86", "92", "106", "114", "120", "122", "131", "141", "164",
+        "200", "233", "234", "240", "254", "266", "420", "421", "799", "875",
+        "897", "904",
+    }
+)
+_CRIT_MELEE_AD_HERO_IDS: frozenset[str] = frozenset(
+    {"11", "23", "41", "157", "234", "777", "895"}
+)
+_RANGED_MARKSMAN_HERO_IDS: frozenset[str] = frozenset(
+    {
+        "15", "18", "21", "22", "29", "42", "51", "67", "81", "96", "104",
+        "110", "119", "126", "133", "145", "166", "202", "203", "221", "222",
+        "235", "236", "360", "429", "498", "523", "804", "901",
+    }
+)
+_AD_BRUISER_SIGNAL_ITEMS: frozenset[str] = frozenset(
+    {"6610", "3078", "3071", "6631", "6630", "3053", "3161", "3748"}
+)
+_PURE_TANK_MR_EXEMPT_ITEMS: frozenset[str] = frozenset({"4401", "2504", "3065"})
 
 HEAL_ITEM_IDS = {
     "3153", "3072", "3074", "6673", "3065", "6617", "6610", "3111", "4633", "3147",
@@ -85,9 +114,9 @@ _HYBRID_BRIDGE_AUGMENT_IDS: frozenset[str] = frozenset({"1054", "1029", "1129"})
 
 # Curated situational counter items per damage profile (only added when threat triggers)
 PROFILE_COUNTER_ITEMS: dict[str, tuple[str, ...]] = {
-    "AD": ("3033", "3036", "3153", "3156", "3091", "6695", "3139", "6333", "3026", "3123"),
+    "AD": ("3033", "6609", "3036", "3153", "3156", "3053", "3091", "6695", "3139", "6333", "3026", "3123"),
     "AP": ("3165", "3135", "3137", "6653", "4645", "3157", "3102", "3916"),
-    "TANK": ("3075", "2504", "4401", "3143", "3110", "3065", "3084", "2502"),
+    "TANK": ("3075", "2504", "4401", "3143", "3110", "3065", "3084", "2502", "2524", "3109", "3050", "8020"),
     "SUPPORT": ("6617", "2526", "3107", "3222", "3504", "6616", "6621", "4011", "3165", "3916", "3190", "3157"),
     "HYBRID": ("3153", "3115", "6653", "3165", "3033", "3157", "3091", "3156", "6333", "3102"),
 }
@@ -151,6 +180,31 @@ ARMOR_PEN_ITEMS = {"3036", "3033", "3071", "6694", "3035"}
 HP_SHRED_ITEMS = {"3153", "6653"}
 MAGIC_PEN_ITEMS = {"3135", "3137", "4645", "3118"}
 PHYSICAL_ONLY_ITEMS = {"3033", "3036", "3123", "6609", "6694", "3035", "3071", "6695", "6697"}
+SLOT1_HARD_LATE_AMPLIFIER_IDS: frozenset[str] = frozenset({"3089", "2501", "3026"})
+SLOT1_LATE_PEN_IDS: frozenset[str] = frozenset({"3036", "6694", "3135", "3137"})
+# Static-stats-absent fallback sets prevent AD/Tank items (e.g. 3156, 2502) from leaking when DDragon stats are {}
+_PHYSICAL_FALLBACK_IDS: frozenset[str] = frozenset(PHYSICAL_ONLY_ITEMS) | frozenset(
+    {
+        "3156",
+        "3053",
+        "6333",
+        "3031",
+        "6676",
+        "3032",
+        "3142",
+        "6696",
+        "6699",
+        "3072",
+        "3074",
+        "3078",
+        "6610",
+        "6692",
+        "2517",
+    }
+)
+_PURE_TANK_FALLBACK_IDS: frozenset[str] = frozenset(
+    {"3084", "3083", "2502", "2504", "4401", "3065", "3075", "3143", "3110", "3068", "6664", "6662"}
+)
 MAGIC_ONLY_ITEMS = {"3135", "3137", "3165", "3916"}
 MR_DEFENSE_ITEMS = {"3156", "3091", "3102", "2504", "4401", "3065", "3139"}
 ARMOR_DEFENSE_ITEMS = {"3157", "6333", "3075", "3143", "3110", "3026", "2502"}
@@ -479,6 +533,11 @@ def _resolve_special_builds_for_hero(
                 )
             except TypeError:
                 entry = db.resolve_for_hero(store, aid, hero_id, band_mode=band_mode)
+        elif str(profile or "").strip():
+            try:
+                entry = db.resolve_for_hero(store, aid, None, band_mode=band_mode, profile=profile)
+            except TypeError:
+                entry = db.resolve(store, aid)
         else:
             entry = db.resolve(store, aid)
         if entry is not None and entry.augment_id not in seen:
@@ -500,15 +559,28 @@ def _detect_profile_override_for_hero(
     return ""
 
 
+def _entries_forbidden_item_ids(entries: Sequence[SpecialAugmentBuild]) -> frozenset[str]:
+    forbid_set: set[str] = set()
+    for entry in entries:
+        for raw_id in entry.forbid_items:
+            nid = normalize_item_id(raw_id)
+            if nid:
+                forbid_set.add(nid)
+        if entry.augment_id == "1004":
+            forbid_set.update(NO_ULT_FORBIDDEN_ITEM_IDS)
+    return frozenset(forbid_set)
+
+
 def _special_candidates_from_entries(
     entries: Sequence[SpecialAugmentBuild],
 ) -> tuple[list[str], set[str]]:
+    forbid_set = _entries_forbidden_item_ids(entries)
     candidates: list[str] = []
     exempt: set[str] = set()
     for entry in entries:
         for raw_id in (*entry.force_items, *entry.core_items):
             nid = normalize_item_id(raw_id)
-            if not nid:
+            if not nid or nid in forbid_set:
                 continue
             if nid not in candidates:
                 candidates.append(nid)
@@ -529,6 +601,17 @@ def _evaluate_augment_synergies_from_entries(
     matched_labels: list[tuple[int, float, int, str]] = []
     norm_id = normalize_item_id(item.item_id)
     item_tags = set(item.tags)
+
+    global_forbid = _entries_forbidden_item_ids(entries)
+    if norm_id in global_forbid:
+        forbid_hits = 0
+        for entry in entries:
+            entry_forbid = {normalize_item_id(x) for x in entry.forbid_items if str(x).strip()}
+            if entry.augment_id == "1004":
+                entry_forbid |= NO_ULT_FORBIDDEN_ITEM_IDS
+            if norm_id in entry_forbid:
+                forbid_hits += 1
+        return round(-12.0 * max(1, forbid_hits), 2), []
 
     for seq_idx, entry in enumerate(entries):
         # Never boost an item explicitly gated off by force_item_gate (e.g. Heartsteel 3084 when gate failed)
@@ -658,7 +741,7 @@ def get_hero_build_templates(
         elig = [c for c in cands if c[0].games >= 15000] or cands
         best_wr = max(c[0].win_rate for c in elig)
         near_top = [c for c in elig if (best_wr - c[0].win_rate) <= 0.015] or elig
-        chosen_cb, chosen_items = max(near_top, key=lambda c: (c[0].games, c[0].win_rate))
+        chosen_cb, chosen_items = max(near_top, key=lambda c: (c[0].win_rate, c[0].games))
         seen_profiles.add(prof)
         templates.append(
             HeroBuildTemplate(
@@ -705,23 +788,65 @@ def get_hero_build_templates(
     return templates
 
 
+def _accumulate_weighted_core_build_archetypes(
+    store: DataStore,
+    hero_id: str,
+    band_mode: str = "all",
+) -> tuple[float, float, float, float]:
+    """Scan full core_builds weighted by games and return normalized (ad, ap, tank, support) archetype priors."""
+    cbs = _store_get_core_builds(store, hero_id, band_mode)
+    p_ad = p_ap = p_tk = p_sp = 0.0
+    total_w = 0.0
+    if cbs:
+        for cb in cbs:
+            w = float(max(1, cb.games))
+            cb_ad = cb_ap = cb_tk = cb_sp = 0.0
+            cb_n = 0
+            for iid in cb.items:
+                ad_p, ap_p, tk_p, sp_p = _score_item_archetype(store.get_item_info(iid))
+                if ad_p > 0.0 or ap_p > 0.0 or tk_p > 0.0 or sp_p > 0.0:
+                    cb_ad += ad_p
+                    cb_ap += ap_p
+                    cb_tk += tk_p
+                    cb_sp += sp_p
+                    cb_n += 1
+            if cb_n > 0:
+                p_ad += w * (cb_ad / cb_n)
+                p_ap += w * (cb_ap / cb_n)
+                p_tk += w * (cb_tk / cb_n)
+                p_sp += w * (cb_sp / cb_n)
+                total_w += w
+    else:
+        recs = _store_get_hero_item_recs(store, hero_id, band_mode)
+        if recs:
+            top_recs = sorted(recs.values(), key=lambda r: r.games, reverse=True)[:4]
+            for r in top_recs:
+                ad_p, ap_p, tk_p, sp_p = _score_item_archetype(store.get_item_info(r.item_id))
+                if ad_p > 0.0 or ap_p > 0.0 or tk_p > 0.0 or sp_p > 0.0:
+                    p_ad += ad_p
+                    p_ap += ap_p
+                    p_tk += tk_p
+                    p_sp += sp_p
+                    total_w += 1.0
+    if total_w <= 0.0:
+        return (0.0, 0.0, 0.0, 0.0)
+    norm_scale = 2.0 / total_w
+    return (p_ad * norm_scale, p_ap * norm_scale, p_tk * norm_scale, p_sp * norm_scale)
+
+
 def _infer_static_default_profile(
     store: DataStore,
     hero_id: str,
     *,
     data_band_mode: str = "all",
 ) -> str:
-    """Infer champion's conventional archetype from static core builds (ignoring augment overrides)."""
+    """Infer champion's conventional archetype from full static core builds (ignoring augment overrides)."""
     band_mode = _normalize_band_mode(data_band_mode)
-    sample_ids: list[str] = []
-    for cb in _store_get_core_builds(store, hero_id, band_mode)[:2]:
-        sample_ids.extend(cb.items)
-    if not sample_ids:
-        recs = _store_get_hero_item_recs(store, hero_id, band_mode)
-        if recs:
-            top_recs = sorted(recs.values(), key=lambda r: r.games, reverse=True)[:4]
-            sample_ids = [r.item_id for r in top_recs]
-    return _classify_items_profile(store, sample_ids)
+    p_ad, p_ap, p_tk, p_sp = _accumulate_weighted_core_build_archetypes(store, hero_id, band_mode)
+    if p_ad <= 0.0 and p_ap <= 0.0 and p_tk <= 0.0 and p_sp <= 0.0:
+        return "AP"
+    totals = {"AD": p_ad, "AP": p_ap, "TANK": p_tk, "SUPPORT": p_sp}
+    return max(totals, key=lambda k: totals[k])
 
 
 def _detect_build_pivot(
@@ -863,36 +988,13 @@ def infer_unified_hero_profile(
             tank_s += tk_p
             sup_s += sp_p
 
-    # 2. Compute static core-build prior (deferred add until after Round-1 multi-archetype pivot check)
+    # 2. Compute static core-build prior across full core_builds (deferred add until after Round-1 multi-archetype pivot check)
     prior_ad = prior_ap = prior_tk = prior_sp = 0.0
     prior_weight = max(0.25, 1.0 - 0.25 * completed_count)
     if store is not None and hid:
-        sample_ids: list[str] = []
-        for cb in _store_get_core_builds(store, hid, band_mode)[:2]:
-            sample_ids.extend(cb.items)
-        if not sample_ids:
-            recs = _store_get_hero_item_recs(store, hid, band_mode)
-            if recs:
-                top_recs = sorted(recs.values(), key=lambda r: r.games, reverse=True)[:4]
-                sample_ids = [r.item_id for r in top_recs]
-
-        if sample_ids:
-            p_ad = p_ap = p_tk = p_sp = 0.0
-            valid_n = 0
-            for iid in sample_ids:
-                ad_p, ap_p, tk_p, sp_p = _score_item_archetype(store.get_item_info(iid))
-                if ad_p > 0.0 or ap_p > 0.0 or tk_p > 0.0 or sp_p > 0.0:
-                    p_ad += ad_p
-                    p_ap += ap_p
-                    p_tk += tk_p
-                    p_sp += sp_p
-                    valid_n += 1
-            if valid_n > 0:
-                norm_scale = 2.0 / valid_n
-                prior_ad = p_ad * norm_scale
-                prior_ap = p_ap * norm_scale
-                prior_tk = p_tk * norm_scale
-                prior_sp = p_sp * norm_scale
+        prior_ad, prior_ap, prior_tk, prior_sp = _accumulate_weighted_core_build_archetypes(
+            store, hid, band_mode
+        )
 
     # 3. Non-override selected augment axis signals (HASTE_LOOP & utility axes stay strictly neutral!)
     aug_prof_totals = {"AD": 0.0, "AP": 0.0, "TANK": 0.0, "SUPPORT": 0.0}
@@ -1042,6 +1144,27 @@ def _infer_hero_profile(
 infer_hero_profile = _infer_hero_profile
 
 
+def _item_is_pure_tank(info: ItemStaticInfo, norm_i: str, is_support_item: bool) -> bool:
+    st = info.stats
+    ad_v = st.get("FlatPhysicalDamageMod", 0.0)
+    ap_v = st.get("FlatMagicDamageMod", 0.0)
+    crit_v = st.get("FlatCritChanceMod", 0.0)
+    as_v = st.get("PercentAttackSpeedMod", 0.0)
+    return (
+        ad_v <= 0
+        and ap_v <= 0
+        and crit_v <= 0
+        and as_v <= 0
+        and not is_support_item
+        and (
+            st.get("FlatArmorMod", 0.0) > 0
+            or st.get("FlatSpellBlockMod", 0.0) > 0
+            or st.get("FlatHPPoolMod", 0.0) >= 350
+        )
+        and norm_i not in ("3140", "3139", "3053")
+    )
+
+
 def _is_item_off_active_profile(
     store: DataStore,
     item_id: str,
@@ -1052,7 +1175,7 @@ def _is_item_off_active_profile(
     nid = canonicalize_item_id(item_id)
     if not prof or not nid or not store.static.items:
         return False
-    if prof in ("AP", "SUPPORT") and nid in PHYSICAL_ONLY_ITEMS:
+    if prof in ("AP", "SUPPORT") and (nid in PHYSICAL_ONLY_ITEMS or nid == "3053"):
         return True
     if prof == "AD" and nid in MAGIC_ONLY_ITEMS:
         return True
@@ -1071,19 +1194,7 @@ def _is_item_off_active_profile(
         or nid in ("3190", "3050", "3109")
         or (("ManaRegen" in tags or "Heal" in tags) and ad_v <= 0.0 and crit_v <= 0.0)
     )
-    is_pure_tank = (
-        ad_v <= 0
-        and ap_v <= 0
-        and crit_v <= 0
-        and as_v <= 0
-        and not is_support_item
-        and (
-            st.get("FlatArmorMod", 0.0) > 0
-            or st.get("FlatSpellBlockMod", 0.0) > 0
-            or st.get("FlatHPPoolMod", 0.0) >= 350
-        )
-        and nid not in ("3140", "3139")
-    )
+    is_pure_tank = _item_is_pure_tank(info, nid, is_support_item)
     if prof == "AP":
         if (ad_v > 0 or armor_pen) and ap_v <= 0:
             return True
@@ -2028,6 +2139,35 @@ def _evaluate_warmog_cod_state(
     )
 
 
+def compute_warmog_hp_gap(
+    store: DataStore,
+    hero_id: str | int,
+    profile: str,
+    preferred_profile: str,
+    my_items: Sequence[str],
+    selected_augments: Sequence[str],
+    allies: Sequence[PlayerLiveInfo],
+    *,
+    my_player: PlayerLiveInfo | None = None,
+    data_band_mode: str = "all",
+) -> int:
+    """Return remaining bonus-HP gap to activate Warmog (3083) 2000-HP threshold under 1015, else 0."""
+    st = _evaluate_warmog_cod_state(
+        store,
+        hero_id,
+        profile,
+        preferred_profile,
+        my_items,
+        selected_augments,
+        allies,
+        my_player=my_player,
+        data_band_mode=_normalize_band_mode(data_band_mode),
+    )
+    if st.active and ("3083" in st.blocked_ids or st.with_warmog_bonus_hp < 2000.0):
+        return max(0, int(round(2000.0 - st.with_warmog_bonus_hp)))
+    return 0
+
+
 def _resolve_my_player(
     store: DataStore,
     hero_id: str,
@@ -2075,13 +2215,14 @@ def optimize_next_items(
     data_band_mode: str = "all",
     preferred_profile: str = "",
     game_time: float = 0.0,
+    _threat_override: MatchupThreatProfile | None = None,
 ) -> tuple[MatchupThreatProfile, list[DynamicItemRec]]:
     """Compute dynamically re-ranked next items with slot-ordered core progression & plan continuity."""
     band_mode = _normalize_band_mode(data_band_mode)
     hid = str(hero_id)
     hero = _store_get_hero(store, hid, band_mode)
     hero_wr = hero.win_rate if hero else 0.50
-    threat = analyze_matchup_threats(store, allies, enemies)
+    threat = _threat_override if _threat_override is not None else analyze_matchup_threats(store, allies, enemies)
     profile = _infer_hero_profile(
         store,
         hid,
@@ -2091,6 +2232,9 @@ def optimize_next_items(
         preferred_profile=preferred_profile,
     )
     selected_aug_set = {str(a).strip() for a in selected_augments if str(a).strip()}
+    aug_forbidden_ids = get_augment_forbidden_item_ids(
+        store, selected_augments, hid, band_mode=band_mode, profile=profile
+    )
     resolved_me = _resolve_my_player(store, hid, my_items, allies, my_player=my_player)
     severely_behind = bool(resolved_me is not None and resolved_me.deaths >= resolved_me.kills + 6)
     has_fed_enemy_carry = any(e.kills >= 15 for e in enemies)
@@ -2149,7 +2293,7 @@ def optimize_next_items(
         for iid in my_items
         if (store.get_item_info(iid).category == "complete_equipment" or store.get_item_info(iid).gold >= 2200)
     )
-    next_slot_core_bonus = 3.2 if owned_complete_count == 0 else (2.6 if owned_complete_count == 1 else 1.4)
+    next_slot_core_bonus = 2.9 if owned_complete_count == 0 else (2.3 if owned_complete_count == 1 else 1.4)
 
     # Game-weighted consensus starter detection across profile-matched core builds / active template
     starter_games: dict[str, int] = {}
@@ -2174,6 +2318,7 @@ def optimize_next_items(
             nc = normalize_item_id(cid)
             if (
                 nc
+                and nc not in aug_forbidden_ids
                 and not item_is_owned(nc, my_items)
                 and not is_item_mutually_exclusive_with_owned(
                     nc, my_items, selected_augments=selected_augments, store=store
@@ -2186,6 +2331,7 @@ def optimize_next_items(
             nc = normalize_item_id(cid)
             if (
                 nc
+                and nc not in aug_forbidden_ids
                 and not item_is_owned(nc, my_items)
                 and not is_item_mutually_exclusive_with_owned(
                     nc, my_items, selected_augments=selected_augments, store=store
@@ -2208,9 +2354,10 @@ def optimize_next_items(
     }
     sig_avoid_passive = {normalize_item_id(x) for x in (hero_sig.avoid_passive if hero_sig else ())}
 
-    # Scale Bayesian shrinkage prior proportionally to hero's top-item sample size to defeat 1%-pickrate survivorship bias!
+    # Scale Bayesian shrinkage prior proportionally to hero's top-item sample size, capped at 1800 so
+    # niche-but-strong core items (e.g. Bandlepipes / Knight's Vow / Endless Hunger / Axiom) are not crushed.
     max_item_games = max((r.games for r in item_recs.values()), default=0)
-    shrink_prior = max(120.0, max_item_games * 0.05)
+    shrink_prior = min(1800.0, max(120.0, max_item_games * 0.05))
 
     committed_norm: list[str] = [normalize_item_id(x) for x in committed_plan if x]
     locked_norm = normalize_item_id(locked_next_item) if locked_next_item else ""
@@ -2292,6 +2439,33 @@ def optimize_next_items(
 
     has_ad_shift_special = any(sp.shifts_profile == "AD" for sp in active_specials)
     has_hybrid_bridge_aug = bool(selected_aug_set & {"1206", "1054"})
+    committed_crit = estimate_committed_item_crit_chance(store, hid, my_items, selected_augments)
+    owned_norm_set = {normalize_item_id(x) for x in my_items if x}
+    is_melee_ad_bruiser = (
+        profile == "AD"
+        and hid not in _RANGED_MARKSMAN_HERO_IDS
+        and hid not in DOUBLE_CRIT_HERO_IDS
+        and hid not in _CRIT_MELEE_AD_HERO_IDS
+        and committed_crit < 0.25
+        and (
+            hid in _MELEE_AD_BRUISER_HERO_IDS
+            or bool((core_item_ids | owned_norm_set) & _AD_BRUISER_SIGNAL_ITEMS)
+        )
+    )
+    primary_cb_items = (
+        {normalize_item_id(x) for x in scoped_core_builds[0].items}
+        if scoped_core_builds
+        else set()
+    )
+    is_non_crit_ad_bruiser = (
+        is_melee_ad_bruiser
+        and "3031" not in primary_cb_items
+    )
+    bruiser_heavy_ap = is_melee_ad_bruiser and (
+        threat.enemy_ap_ratio >= 0.65
+        or (threat.top_threat_type == "AP" and bool(threat.top_threat_name))
+    )
+    bruiser_heavy_ap_or_cc = bruiser_heavy_ap or (is_melee_ad_bruiser and threat.enemy_cc_score >= 2.2)
 
     def _is_off_profile_item(info: ItemStaticInfo) -> bool:
         norm_i = normalize_item_id(info.item_id)
@@ -2306,7 +2480,16 @@ def optimize_next_items(
         armor_pen = "ArmorPenetration" in tags
 
         # Strict damage-type gating BEFORE special_exempt: physical items NEVER leak onto pure AP/SUPPORT via allow_off_profile
-        if profile in ("AP", "SUPPORT") and not allows_ad_on_ap and norm_i in PHYSICAL_ONLY_ITEMS:
+        if profile in ("AP", "SUPPORT") and not allows_ad_on_ap and (norm_i in PHYSICAL_ONLY_ITEMS or norm_i == "3053"):
+            return True
+        if (
+            profile in ("AP", "SUPPORT")
+            and not allows_ad_on_ap
+            and not has_hybrid_bridge_aug
+            and not has_ad_shift_special
+            and norm_i in _PHYSICAL_FALLBACK_IDS
+            and not (profile == "AP" and allows_spell_crit and norm_i == "3031")
+        ):
             return True
         if profile == "AD" and not allows_ap_on_ad and norm_i in MAGIC_ONLY_ITEMS:
             return True
@@ -2338,6 +2521,8 @@ def optimize_next_items(
             and norm_i not in warmog_cod.exempt_ids
             and norm_i not in unowned_upgrade_single_targets
         ):
+            if norm_i in _PHYSICAL_FALLBACK_IDS and norm_i not in ("3053", "3071", "3078", "6610"):
+                return True
             hp_v = st.get("FlatHPPoolMod", 0.0)
             arm_v = st.get("FlatArmorMod", 0.0)
             mr_v = st.get("FlatSpellBlockMod", 0.0)
@@ -2363,24 +2548,20 @@ def optimize_next_items(
             or norm_i in core_item_ids
         ):
             return False
-        is_pure_tank = (
-            ad_v <= 0
-            and ap_v <= 0
-            and crit_v <= 0
-            and as_v <= 0
-            and not is_support_item
-            and (
-                st.get("FlatArmorMod", 0.0) > 0
-                or st.get("FlatSpellBlockMod", 0.0) > 0
-                or st.get("FlatHPPoolMod", 0.0) >= 350
-            )
-            and norm_i not in ("3140", "3139")
+        is_pure_tank = _item_is_pure_tank(info, norm_i, is_support_item) or (
+            not is_support_item and norm_i in _PURE_TANK_FALLBACK_IDS
         )
         if profile == "AP":
             if not allows_ad_on_ap and (ad_v > 0 or armor_pen) and ap_v <= 0:
                 if not (allows_spell_crit and crit_v > 0 and norm_i == "3031"):
                     return True
             if is_pure_tank and not allows_tank_on_carry:
+                return True
+            if (
+                norm_i in ENCHANTER_SUPPORT_ITEM_IDS
+                and not (owned_norm_set & ENCHANTER_SUPPORT_ITEM_IDS)
+                and not (core_item_ids & ENCHANTER_SUPPORT_ITEM_IDS)
+            ):
                 return True
         elif profile == "SUPPORT":
             if not allows_ad_on_ap and (ad_v > 0 or armor_pen) and ap_v <= 0 and not is_support_item:
@@ -2391,7 +2572,8 @@ def optimize_next_items(
             if not allows_ap_on_ad and ap_v > 0 and ad_v <= 0 and crit_v <= 0:
                 return True
             if is_pure_tank and not allows_tank_on_carry:
-                return True
+                if not (bruiser_heavy_ap and norm_i in _PURE_TANK_MR_EXEMPT_ITEMS):
+                    return True
         elif profile == "TANK":
             if not is_pure_tank and not is_support_item:
                 hp_v = st.get("FlatHPPoolMod", 0.0)
@@ -2425,6 +2607,12 @@ def optimize_next_items(
     def add_candidate(iid: str) -> None:
         norm = canonicalize_item_id(iid)
         if not norm or norm in seen_norm:
+            return
+        if (
+            normalize_item_id(norm) in aug_forbidden_ids
+            or norm in aug_forbidden_ids
+            or normalize_item_id(iid) in aug_forbidden_ids
+        ):
             return
         if item_is_owned(norm, my_items):
             return
@@ -2485,17 +2673,24 @@ def optimize_next_items(
             continue
         add_candidate(cid)
 
-    # If an AD carry already bought a non-GW LastWhisper item (e.g. 3036/6694/3071/3302), 3033 is locked out:
-    # inject Chempunk Chainsword (6609) as the buyable complete Grievous Wounds fallback.
+    # Ensure non-crit bruisers have Chempunk Chainsword (6609) and heavy-AP/CC melee bruisers have Sterak's / MR options
     if (
         profile == "AD"
         and threat.enemy_heal_score >= 1.8
         and not threat.ally_has_grievous
-        and is_item_mutually_exclusive_with_owned(
-            "3033", my_items, selected_augments=selected_augments, store=store
+        and (
+            is_non_crit_ad_bruiser
+            or is_item_mutually_exclusive_with_owned(
+                "3033", my_items, selected_augments=selected_augments, store=store
+            )
         )
     ):
         add_candidate("6609")
+    if bruiser_heavy_ap_or_cc:
+        add_candidate("3053")
+    if bruiser_heavy_ap:
+        for _mr_id in ("4401", "2504", "3065"):
+            add_candidate(_mr_id)
 
     # If player owns Tear of the Goddess (3070) or picked No Mana No Problem, include Archangel's Staff (3003)
     if profile == "AP" and (item_is_owned("3070", my_items) or "没法力" in aug_names):
@@ -2508,8 +2703,11 @@ def optimize_next_items(
         threat.enemy_mr_builder_count >= 2 and threat.enemy_mr_score >= 1.8
     )
 
-    committed_crit = estimate_committed_item_crit_chance(store, hid, my_items, selected_augments)
-    scored: list[DynamicItemRec] = []
+    player_has_mr_defense = bool(owned_norm_set & (MR_DEFENSE_ITEMS | {"3053"}))
+
+    # Pre-pass: compute candidate base scores and detect hero-level negative offset across mainstream staples
+    precomputed: dict[str, tuple[ItemStaticInfo, Any, int, float | None, float, float, bool, bool, bool]] = {}
+    mainstream_bases: list[float] = []
     for iid in candidate_ids:
         info: ItemStaticInfo = store.get_item_info(iid)
         rec_stat = item_recs.get(iid)
@@ -2526,20 +2724,26 @@ def optimize_next_items(
                 smoothed_wr = (rec_stat.wins + shrink_prior * class_prior_wr) / (rec_stat.games + shrink_prior)
             else:
                 smoothed_wr = (rec_stat.wins + shrink_prior * hero_wr) / (rec_stat.games + shrink_prior)
-            # P0-2 unilateral de-bias: trim positive snowball bias only; never award free points for negative bias
-            effective_delta = (smoothed_wr - hero_wr) - 0.65 * max(0.0, bias)
+            raw_delta = smoothed_wr - hero_wr
+            # Apply 0.65x positive global-bias trim, capped at 0.72 * raw_delta so positive-WR items never flip negative
+            bias_trim = 0.65 * max(0.0, bias)
+            if raw_delta > 0.0:
+                bias_trim = min(bias_trim, 0.72 * raw_delta)
+            effective_delta = raw_delta - bias_trim
             base_score = effective_delta * 100.0
             # Clamp low-adoption (<5% pick share) late-slot survivorship-bias outliers
             if pick_share < 0.05:
                 base_score = max(-2.0, min(2.0, base_score))
         elif role_prior is not None:
-            effective_delta = role_prior - 0.65 * max(0.0, bias)
+            bias_trim = 0.65 * max(0.0, bias)
+            if role_prior > 0.0:
+                bias_trim = min(bias_trim, 0.72 * role_prior)
+            effective_delta = role_prior - bias_trim
             base_score = max(-2.0, min(2.0, effective_delta * 100.0))
         else:
             base_score = 0.0
 
-        # P0-2 mandatory companion fix (confounding-by-indication guard):
-        # ONLY when active heal/shield threat triggers and allies lack coverage, clamp negative base_score >= 0
+        # Confounding-by-indication guards: only clamp negative base_score >= 0 when active counter threat triggers
         is_active_gw_counter = (
             threat.enemy_heal_score >= 1.8
             and not threat.ally_has_grievous
@@ -2550,8 +2754,66 @@ def optimize_next_items(
             and not threat.ally_has_shield_break
             and (info.has_shield_break or iid in SHIELD_BREAK_ITEMS)
         )
-        if (is_active_gw_counter or is_active_sb_counter) and base_score < 0.0:
+        is_active_bruiser_mr_counter = (
+            owned_complete_count >= 1
+            and bruiser_heavy_ap_or_cc
+            and not player_has_mr_defense
+            and (iid == "3053" or (bruiser_heavy_ap and iid in (MR_DEFENSE_ITEMS | _PURE_TANK_MR_EXEMPT_ITEMS)))
+        )
+        if (is_active_gw_counter or is_active_sb_counter or is_active_bruiser_mr_counter) and base_score < 0.0:
             base_score = 0.0
+
+        precomputed[iid] = (
+            info,
+            rec_stat,
+            games,
+            raw_wr,
+            pick_share,
+            base_score,
+            is_active_gw_counter,
+            is_active_sb_counter,
+            is_active_bruiser_mr_counter,
+        )
+        if (
+            iid not in SLOT1_HARD_LATE_AMPLIFIER_IDS
+            and iid not in SLOT1_LATE_PEN_IDS
+            and rec_stat is not None
+            and games >= 1500
+            and (pick_share >= 0.08 or iid in core_item_ids or iid in sig_starters or iid in sig_items)
+        ):
+            mainstream_bases.append(base_score)
+
+    anchor_gap = max(-2.5, max(mainstream_bases)) if (mainstream_bases and max(mainstream_bases) < 0.0) else 0.0
+
+    scored: list[DynamicItemRec] = []
+    for iid in candidate_ids:
+        (
+            info,
+            rec_stat,
+            games,
+            raw_wr,
+            pick_share,
+            base_score,
+            is_active_gw_counter,
+            is_active_sb_counter,
+            is_active_bruiser_mr_counter,
+        ) = precomputed[iid]
+
+        # Pre-compute augment synergy so augment-anchored builds (e.g. Lich Brain 3094 -> 4633) keep normal weights
+        syn_bonus, syn_labels = _evaluate_augment_synergies_from_entries(
+            active_specials,
+            info,
+            owned_complete_count=owned_complete_count,
+        )
+
+        # Continuous smooth popularity scaling relative to hero mainstream baseline (eliminates <0 cliff distortion)
+        if iid in special_force_ids or iid in unowned_upgrade_target_boosts or syn_bonus >= 2.0:
+            pop_bonus_scale = 1.0
+        elif anchor_gap < 0.0:
+            eff_rel = base_score - anchor_gap
+            pop_bonus_scale = max(0.0, min(1.0, (eff_rel + 1.6) / 1.8))
+        else:
+            pop_bonus_scale = max(0.0, min(1.0, (base_score + 0.40) / 0.40))
 
         score = base_score
         reasons: list[str] = []
@@ -2574,9 +2836,9 @@ def optimize_next_items(
             cc_def_delta = 0.0
             penalty_delta = 0.0
 
-        # Big-data mainstream adoption confidence bonus (rewards real high-sample core items over 0.3%-pick outliers)
-        if pick_share >= 0.08:
-            _adopt = min(2.4, math.log10(1.0 + pick_share * 20.0) * 1.8)
+        # Big-data mainstream adoption confidence bonus (smoothly scaled by pop_bonus_scale)
+        if pick_share >= 0.08 and pop_bonus_scale > 0.0:
+            _adopt = min(2.0, math.log10(1.0 + pick_share * 20.0) * 1.55) * pop_bonus_scale
             score += _adopt
             if collect_breakdown:
                 adoption_delta = _adopt
@@ -2607,6 +2869,29 @@ def optimize_next_items(
         )
         suppress_core = suppress_core or crit_suppress_core
         suppress_plan = suppress_plan or crit_suppress_plan
+
+        # Slot-1 pure late-game amplifier & percent-penetration gate (guards against late-slot survivorship bias)
+        slot1_gate_pen = 0.0
+        slot1_gate_reason = ""
+        if (
+            owned_complete_count == 0
+            and invested_credit < 1200
+            and iid not in special_exempt
+            and iid not in unowned_upgrade_target_boosts
+        ):
+            if iid in SLOT1_HARD_LATE_AMPLIFIER_IDS and not (iid == "3083" and warmog_cod.active):
+                slot1_gate_pen = -5.5
+                suppress_core = True
+                slot1_gate_reason = "纯后期放大/保命装，首件优先核心功能件"
+            elif (
+                (iid in ("3036", "6694") and not has_high_armor_tank)
+                or (iid in ("3135", "3137") and not has_mr_stack)
+                or (iid == "3033" and not is_active_gw_counter)
+            ):
+                slot1_gate_pen = -3.8
+                suppress_core = True
+                slot1_gate_reason = "中后期百分比穿透/重伤装，首件优先常规核心"
+
         if warmog_cod.active and warmog_cod.stage == 1 and warmog_cod.with_warmog_bonus_hp < 2000.0 and iid == "3083":
             suppress_core = True
             suppress_plan = True
@@ -2631,40 +2916,56 @@ def optimize_next_items(
             reasons.append(f"已购{invested_credit}G散件，顺势合成")
             tags.append("已有散件")
 
-        # Slot-ordered big-data core progression (gives consensus 1st-slot core like Heartsteel / Blackfire strong anchor)
-        if not suppress_core:
+        is_unneeded_gw = (info.has_grievous or iid in GRIEVOUS_WOUNDS_ITEMS) and threat.enemy_heal_score < 1.2
+        is_unneeded_sb = (info.has_shield_break or iid in SHIELD_BREAK_ITEMS) and threat.enemy_shield_score < 1.2
+        _eff_suppress_core = suppress_core or is_unneeded_gw or is_unneeded_sb
+
+        # Slot-ordered big-data core progression (smoothly scaled & suppressed when gated/unneeded)
+        if not _eff_suppress_core and pop_bonus_scale > 0.0:
             if owned_complete_count == 0 and iid in consensus_starters:
-                _core_add = 2.0 if (has_unowned_force_special and iid not in special_exempt) else 4.4
+                _core_add = (1.8 if (has_unowned_force_special and iid not in special_exempt) else 3.2) * pop_bonus_scale
                 score += _core_add
                 if collect_breakdown:
                     core_delta = _core_add
                 tags.append("大数据首选")
             elif iid in next_slot_core_ids:
-                score += next_slot_core_bonus
+                _next_add = next_slot_core_bonus * pop_bonus_scale
+                score += _next_add
                 if collect_breakdown:
-                    core_delta = next_slot_core_bonus
+                    core_delta = _next_add
                 tags.append("当前顺位核心")
             elif iid in core_item_ids:
-                score += 1.2
+                _core_tail = 1.2 * pop_bonus_scale
+                score += _core_tail
                 if collect_breakdown:
-                    core_delta = 1.2
+                    core_delta = _core_tail
                 tags.append("核心三件套")
 
-        # Gentle low-weight hero signature tie-breaker (strictly subordinate to big data & special augments!)
+        # Gentle low-weight hero signature tie-breaker (strictly subordinate to big data, special augments, & scaled WR)
         if not has_transformative_special:
-            if not suppress_core and owned_complete_count == 0 and iid in sig_starters:
-                score += 1.2
+            if not _eff_suppress_core and pop_bonus_scale > 0.0 and owned_complete_count == 0 and iid in sig_starters:
+                _sig_add = 1.2 * pop_bonus_scale
+                score += _sig_add
                 if collect_breakdown:
-                    sig_pos_delta = 1.2
+                    sig_pos_delta = _sig_add
                 tags.append("英雄招牌")
-            elif not suppress_core and iid in sig_items:
-                score += 0.8
+            elif not _eff_suppress_core and pop_bonus_scale > 0.0 and iid in sig_items:
+                _sig_sub = 0.8 * pop_bonus_scale
+                score += _sig_sub
                 if collect_breakdown:
-                    sig_pos_delta = 0.8
+                    sig_pos_delta = _sig_sub
             elif iid in sig_avoid_passive and iid not in special_exempt:
                 score -= 1.6
                 if collect_breakdown:
                     penalty_delta -= 1.6
+
+        if slot1_gate_pen < 0.0:
+            score += slot1_gate_pen
+            if collect_breakdown:
+                penalty_delta += slot1_gate_pen
+            tags.append("中后期装")
+            if slot1_gate_reason:
+                reasons.append(slot1_gate_reason)
 
         if late_pen < 0.0:
             score += late_pen
@@ -2702,12 +3003,7 @@ def optimize_next_items(
             reasons.append(f"命运之武器高胜率绑定 ({ddelta * 100:+.1f}%)")
             tags.append("命运绑定")
 
-        # Augment synergy bonus / anti-synergy penalty (hero-gated 26.23 Special Augment Database)
-        syn_bonus, syn_labels = _evaluate_augment_synergies_from_entries(
-            active_specials,
-            info,
-            owned_complete_count=owned_complete_count,
-        )
+        # Augment synergy bonus / anti-synergy penalty (pre-evaluated above from Special Augment Database)
         if syn_bonus != 0:
             score += syn_bonus
             if collect_breakdown:
@@ -2771,15 +3067,22 @@ def optimize_next_items(
             reasons.append("敌方多人已出魔抗，法穿收益拉满")
             tags.append("法穿对策")
 
-        # 3. Grievous Wounds vs High Healing (with ally deduplication!)
+        # 3. Grievous Wounds vs High Healing (with ally deduplication & non-crit bruiser 6609 preference!)
         if threat.enemy_heal_score >= 1.8:
-            if info.has_grievous:
+            if info.has_grievous or iid in GRIEVOUS_WOUNDS_ITEMS:
                 if not threat.ally_has_grievous:
-                    _gw_add = 5.8 if iid not in ("3123", "3916") else (4.8 if my_gold < 2200 else 2.0)
+                    if is_non_crit_ad_bruiser and iid == "6609":
+                        _gw_add = 6.2
+                        reasons.append("敌方高回复，近战战士优先链锯剑重伤")
+                    elif is_non_crit_ad_bruiser and iid == "3033":
+                        _gw_add = 1.4
+                        reasons.append("非暴击战士慎出凡性，优先链锯剑重伤")
+                    else:
+                        _gw_add = 5.8 if iid not in ("3123", "3916") else (4.8 if my_gold < 2200 else 2.0)
+                        reasons.append("敌方高回复且我方尚无重伤")
                     score += _gw_add
                     if collect_breakdown:
                         antiheal_pos_delta = _gw_add
-                    reasons.append("敌方高回复且我方尚无重伤")
                     tags.append("必出重伤")
                 else:
                     score -= 1.8
@@ -2793,12 +3096,13 @@ def optimize_next_items(
                     antiheal_pos_delta = 2.2
                 reasons.append("队友已有重伤，直出大轻语拉满输出")
 
-        # 4. Shield breaking
+        # 4. Shield breaking (scale gently against heavy 3-5 shield comps so Serpent's Fang stays Top 2)
         if threat.enemy_shield_score >= 1.8 and not threat.ally_has_shield_break:
-            if info.has_shield_break:
-                score += 4.8
+            if info.has_shield_break or iid in SHIELD_BREAK_ITEMS:
+                _sb_add = 4.8 + min(2.2, max(0.0, threat.enemy_shield_score - 3.0) * 0.45)
+                score += _sb_add
                 if collect_breakdown:
-                    shield_cut_delta = 4.8
+                    shield_cut_delta = _sb_add
                 reasons.append("敌方多护盾阵容，破盾收益极高")
                 tags.append("破盾对策")
             elif iid == "4645" and profile in ("AP", "HYBRID"):
@@ -2810,11 +3114,12 @@ def optimize_next_items(
         # Defensive counter scaling: don't force passive defensive items at 0 items over scaling core starters (e.g. Heartsteel / Hubris)!
         def_scale = 0.35 if owned_complete_count == 0 else (0.80 if owned_complete_count == 1 else 1.0)
 
-        # 5. Heavy AP enemy -> MR defensive-offensive
+        # 5. Heavy AP enemy -> MR defensive-offensive + bruiser Sterak's / MR counter
         if (threat.enemy_ap_ratio >= 0.65 or (threat.top_threat_type == "AP" and threat.top_threat_name)) and (
-            iid in MR_DEFENSE_ITEMS
+            iid in MR_DEFENSE_ITEMS or (is_melee_ad_bruiser and iid == "3053")
         ):
-            _mr_base = (4.2 if threat.enemy_ap_ratio >= 0.65 else 2.4) * def_scale
+            _mr_coef = 4.6 if (bruiser_heavy_ap and iid in _PURE_TANK_MR_EXEMPT_ITEMS and threat.enemy_ap_ratio >= 0.65) else (4.2 if threat.enemy_ap_ratio >= 0.65 else 2.4)
+            _mr_base = _mr_coef * def_scale
             score += _mr_base
             _mr_emg = 0.0
             if survival_emergency:
@@ -2822,7 +3127,9 @@ def optimize_next_items(
                 score += _mr_emg
             if collect_breakdown:
                 mr_def_delta = _mr_base + _mr_emg
-            if threat.top_threat_type == "AP" and threat.top_threat_name:
+            if iid == "3053":
+                reasons.append(f"敌方重AP({int(threat.enemy_ap_ratio * 100)}%)且需要进场抗伤，补血手防秒")
+            elif threat.top_threat_type == "AP" and threat.top_threat_name:
                 reasons.append(f"敌方重AP({int(threat.enemy_ap_ratio * 100)}%)且{threat.top_threat_name}肥，补魔抗防秒")
             else:
                 reasons.append(f"敌方实际AP出装占比{int(threat.enemy_ap_ratio * 100)}%，补魔抗")
@@ -2843,13 +3150,13 @@ def optimize_next_items(
             reasons.append(f"敌方实际AD出装占比{int(threat.enemy_ad_ratio * 100)}%，补护甲保命")
             tags.append("防AD")
 
-        # 7. Hard CC -> QSS / Spellshield
-        if threat.enemy_cc_score >= 2.2 and iid in QSS_CC_ITEMS:
-            _cc_add = 3.2 * def_scale
+        # 7. Hard CC -> QSS / Spellshield / Bruiser Sterak's tenacity
+        if threat.enemy_cc_score >= 2.2 and (iid in QSS_CC_ITEMS or (is_melee_ad_bruiser and iid == "3053")):
+            _cc_add = (2.8 if iid == "3053" else 3.2) * def_scale
             score += _cc_add
             if collect_breakdown:
                 cc_def_delta = _cc_add
-            reasons.append("敌方硬控开团多，补解控/法术护盾")
+            reasons.append("敌方硬控开团多，补血手韧性护盾抗控" if iid == "3053" else "敌方硬控开团多，补解控/法术护盾")
             tags.append("解控保命")
 
         if not reasons:
@@ -3178,17 +3485,26 @@ def compute_aram_opening_buy_hint(
         return ""
 
     budget = int(my_gold)
+    tinfo = store.get_item_info(target_item_id)
+    t_tags = set(tinfo.tags or ())
+    t_stats = tinfo.stats or {}
+    ad_guardian = (
+        ("3177", "守护者之刃", "长剑", 350)
+        if (profile == "AD" and ("ArmorPenetration" in t_tags or ("AbilityHaste" in t_tags and float(t_stats.get("FlatCritChanceMod", 0.0) or 0.0) <= 0.0)))
+        else ("3184", "守护者战锤", "长剑", 350)
+    )
     guardian_map = {
-        "AP": ("守护者宝珠", "增幅典籍", 400),
-        "AD": ("守护者战锤", "长剑", 350),
-        "TANK": ("守护者号角", "红水晶", 400),
-        "SUPPORT": ("守护者宝珠", "仙女护符", 200),
-        "HYBRID": ("守护者宝珠", "增幅典籍", 400),
+        "AP": ("3112", "守护者法球", "增幅典籍", 400),
+        "AD": ad_guardian,
+        "TANK": ("2051", "守护者号角", "红水晶", 400),
+        "SUPPORT": ("3112", "守护者法球", "仙女护符", 200),
+        "HYBRID": ("3112", "守护者法球", "增幅典籍", 400),
     }
-    g_name, g_sub, g_sub_cost = guardian_map.get(profile, ("守护者宝珠", "草鞋", 300))
+    g_id, g_fallback, g_sub, g_sub_cost = guardian_map.get(profile, ("3112", "守护者法球", "草鞋", 300))
+    g_info = store.get_item_info(g_id)
+    g_name = g_info.name if (g_info.name and not g_info.name.startswith("装备#")) else g_fallback
 
     # Inspect flagship component of the hero's 1st core item (e.g., Lost Chapter 1200G, Sheen 900G, Dirk 1000G, Bami 900G)
-    tinfo = store.get_item_info(target_item_id)
     best_comp: tuple[str, int] | None = None
     for cid in tinfo.components:
         cinfo = store.get_item_info(cid)
@@ -3198,16 +3514,16 @@ def compute_aram_opening_buy_hint(
     if profile == "TANK":
         # On ARAM tanks, Guardian's Horn (950G) is statistically broken early unless rushing a 900G core component
         if budget >= 1350:
-            return f"开局1400G：守护者号角(950G)+红水晶(400G)，或直接买{best_comp[0]}({best_comp[1]}G)" if best_comp else "开局1400G：守护者号角(950G)+红水晶(400G)"
-        return "开局出门：守护者号角(950G)+草鞋(300G)"
+            return f"开局1400G：{g_name}(950G)+红水晶(400G)，或直接买{best_comp[0]}({best_comp[1]}G)" if best_comp else f"开局1400G：{g_name}(950G)+红水晶(400G)"
+        return f"开局出门：{g_name}(950G)+草鞋(300G)"
 
     if best_comp is not None:
         cname, cgold = best_comp
         rem = budget - cgold
         if rem >= g_sub_cost:
-            return f"开局1400G：{cname}({cgold}G)+{g_sub}({g_sub_cost}G)"
+            return f"开局1400G：{cname}({cgold}G)+{g_sub}({g_sub_cost}G) · 或{g_name}(950G)+草鞋"
         if rem >= 300:
-            return f"开局1400G：{cname}({cgold}G)+草鞋(300G)"
+            return f"开局1400G：{cname}({cgold}G)+草鞋(300G) · 或{g_name}(950G)+散件"
         return f"开局1400G：{cname}({cgold}G)+药水，或{g_name}(950G)+草鞋"
 
     if budget >= 950 + g_sub_cost:
@@ -3245,6 +3561,9 @@ def evaluate_full_build_swap(
     fb_mode = "six_complete" if inv.is_six_complete else "five_plus_boots"
     hid = str(hero_id or "").strip()
     sel_aug_set = {str(a).strip() for a in selected_augments if str(a).strip()}
+    aug_forbidden_ids = get_augment_forbidden_item_ids(
+        store, selected_augments, hid or None, band_mode=band_mode, profile=prof
+    )
 
     raw_stripped_by_norm: dict[str, list[str]] = {}
     total_armor = 0.0
@@ -3347,57 +3666,59 @@ def evaluate_full_build_swap(
         st = info.stats or {}
         item_name = info.name or cid
 
+        is_aug_forbidden = cid in aug_forbidden_ids or normalize_item_id(cid) in aug_forbidden_ids
         protect_reason = ""
-        # 1. Special augment cores / stat-scaling cores
-        if "3049" in sel_aug_set and (
-            cid in armor_shock_core_ids or float(st.get("FlatArmorMod", 0.0) or 0.0) >= 40.0
-        ):
-            protect_reason = "装甲冲击高护甲核心"
-        elif "1996" in sel_aug_set and len(owned_sheen) == 1 and cid == owned_sheen[0]:
-            protect_reason = "升级耀光唯一咒刃核心"
-        elif bool(sel_aug_set & {"1152", "1041", "1192"}) and (
-            cid in ("3084", "3083") or float(st.get("FlatHPPoolMod", 0.0) or 0.0) >= 500.0
-        ):
-            protect_reason = "海克斯核心绑定"
-        elif "3059" in sel_aug_set and cid in _TEAR_BASE_IDS:
-            protect_reason = "海克斯核心绑定"
-        else:
-            for sp in active_specials:
-                if sp.augment_id == "1996" and len(owned_sheen) != 1:
-                    continue
-                sp_core_ids = {normalize_item_id(x) for x in (*sp.force_items, *sp.core_items[:3])}
-                if cid in sp_core_ids:
-                    protect_reason = "海克斯核心绑定"
-                    break
-
-        # 2. Stacked Tear upgrades (3040/3042/3121/2530) or Heartsteel (3084)
-        if not protect_reason and (
-            cid == "3084" or any(rs in _TEAR_STACKED_IDS for rs in raw_cands)
-        ):
-            protect_reason = "满层成长核心"
-
-        # 3. Sole counter item answering live threat
-        if not protect_reason and threat is not None:
-            if threat.enemy_heal_score >= 2.2 and len(owned_gw) == 1 and cid == owned_gw[0]:
-                protect_reason = "唯一重伤对策装"
-            elif threat.enemy_shield_score >= 2.0 and len(owned_sb) == 1 and cid == owned_sb[0]:
-                protect_reason = "唯一破盾对策装"
-            elif (
-                (threat.enemy_tank_count >= 2 or threat.enemy_armor_score >= 2.2)
-                and len(owned_apen) == 1
-                and cid == owned_apen[0]
+        if not is_aug_forbidden:
+            # 1. Special augment cores / stat-scaling cores
+            if "3049" in sel_aug_set and (
+                cid in armor_shock_core_ids or float(st.get("FlatArmorMod", 0.0) or 0.0) >= 40.0
             ):
-                protect_reason = "唯一穿甲打坦装"
-            elif (
-                (threat.enemy_mr_builder_count >= 2 or threat.enemy_mr_score >= 2.2)
-                and len(owned_mpen) == 1
-                and cid == owned_mpen[0]
+                protect_reason = "装甲冲击高护甲核心"
+            elif "1996" in sel_aug_set and len(owned_sheen) == 1 and cid == owned_sheen[0]:
+                protect_reason = "升级耀光唯一咒刃核心"
+            elif bool(sel_aug_set & {"1152", "1041", "1192"}) and (
+                cid in ("3084", "3083") or float(st.get("FlatHPPoolMod", 0.0) or 0.0) >= 500.0
             ):
-                protect_reason = "唯一法穿对策装"
+                protect_reason = "海克斯核心绑定"
+            elif "3059" in sel_aug_set and cid in _TEAR_BASE_IDS:
+                protect_reason = "海克斯核心绑定"
+            else:
+                for sp in active_specials:
+                    if sp.augment_id == "1996" and len(owned_sheen) != 1:
+                        continue
+                    sp_core_ids = {normalize_item_id(x) for x in (*sp.force_items, *sp.core_items[:3])}
+                    if cid in sp_core_ids:
+                        protect_reason = "海克斯核心绑定"
+                        break
 
-        # 4. Hero's top-2 highest pick-share complete items matching profile
-        if not protect_reason and cid in top2_hero_core_ids:
-            protect_reason = "英雄高胜主核"
+            # 2. Stacked Tear upgrades (3040/3042/3121/2530) or Heartsteel (3084)
+            if not protect_reason and (
+                cid == "3084" or any(rs in _TEAR_STACKED_IDS for rs in raw_cands)
+            ):
+                protect_reason = "满层成长核心"
+
+            # 3. Sole counter item answering live threat
+            if not protect_reason and threat is not None:
+                if threat.enemy_heal_score >= 2.2 and len(owned_gw) == 1 and cid == owned_gw[0]:
+                    protect_reason = "唯一重伤对策装"
+                elif threat.enemy_shield_score >= 2.0 and len(owned_sb) == 1 and cid == owned_sb[0]:
+                    protect_reason = "唯一破盾对策装"
+                elif (
+                    (threat.enemy_tank_count >= 2 or threat.enemy_armor_score >= 2.2)
+                    and len(owned_apen) == 1
+                    and cid == owned_apen[0]
+                ):
+                    protect_reason = "唯一穿甲打坦装"
+                elif (
+                    (threat.enemy_mr_builder_count >= 2 or threat.enemy_mr_score >= 2.2)
+                    and len(owned_mpen) == 1
+                    and cid == owned_mpen[0]
+                ):
+                    protect_reason = "唯一法穿对策装"
+
+            # 4. Hero's top-2 highest pick-share complete items matching profile
+            if not protect_reason and cid in top2_hero_core_ids:
+                protect_reason = "英雄高胜主核"
 
         if protect_reason:
             protected_items.append((cid, item_name, protect_reason))
@@ -3406,7 +3727,10 @@ def evaluate_full_build_swap(
         rec = item_recs.get(cid)
         pick_share = (rec.games / max_item_games) if (rec and max_item_games > 0) else 0.0
         wr_delta = (rec.win_rate - hero.win_rate) if (rec and hero is not None) else 0.0
-        if cid in _STARTER_GUARDIAN_IDS or (0 < info.gold < 1800):
+        if is_aug_forbidden:
+            tier = -1
+            weak_reason = "海克斯禁用R·废装优先替换"
+        elif cid in _STARTER_GUARDIAN_IDS or (0 < info.gold < 1800):
             tier = 0
             weak_reason = "前期守护者过渡装"
         elif _is_item_off_active_profile(store, cid, prof):
@@ -3499,7 +3823,12 @@ def evaluate_full_build_swap(
 
         for _, g_type, g_urg, g_desc, cands in raw_gaps:
             for cand_id in cands:
-                if not is_valid_plan_item(store, cand_id) or item_is_owned(cand_id, my_items):
+                if (
+                    cand_id in aug_forbidden_ids
+                    or normalize_item_id(cand_id) in aug_forbidden_ids
+                    or not is_valid_plan_item(store, cand_id)
+                    or item_is_owned(cand_id, my_items)
+                ):
                     continue
                 if is_item_mutually_exclusive_with_owned(
                     cand_id, kept_items, selected_augments=selected_augments, store=store
@@ -3534,6 +3863,8 @@ def evaluate_full_build_swap(
                     r
                     for r in dynamic_recs
                     if is_valid_plan_item(store, r.item_id)
+                    and normalize_item_id(r.item_id) not in aug_forbidden_ids
+                    and canonicalize_item_id(r.item_id) not in aug_forbidden_ids
                     and not item_is_owned(r.item_id, my_items)
                     and not is_item_mutually_exclusive_with_owned(
                         r.item_id, kept_items, selected_augments=selected_augments, store=store
@@ -3565,7 +3896,12 @@ def evaluate_full_build_swap(
 
         for _, g_type, g_urg, g_desc, cands in raw_gaps:
             for cand_id in cands:
-                if not is_valid_plan_item(store, cand_id) or item_is_owned(cand_id, my_items):
+                if (
+                    cand_id in aug_forbidden_ids
+                    or normalize_item_id(cand_id) in aug_forbidden_ids
+                    or not is_valid_plan_item(store, cand_id)
+                    or item_is_owned(cand_id, my_items)
+                ):
                     continue
                 if is_item_mutually_exclusive_with_owned(
                     cand_id, kept_items, selected_augments=selected_augments, store=store
@@ -3636,6 +3972,9 @@ def build_next_buy_plan(
         selected_augments,
         data_band_mode=band_mode,
         preferred_profile=preferred_profile,
+    )
+    aug_forbidden_ids = get_augment_forbidden_item_ids(
+        store, selected_augments, hero_id, band_mode=band_mode, profile=profile
     )
     inv = analyze_inventory_slots(store, my_items, profile=profile)
     if inv.is_full_build:
@@ -3801,7 +4140,9 @@ def build_next_buy_plan(
     buyable_recs = [
         r
         for r in dynamic_recs
-        if not is_item_mutually_exclusive_with_owned(
+        if normalize_item_id(r.item_id) not in aug_forbidden_ids
+        and canonicalize_item_id(r.item_id) not in aug_forbidden_ids
+        and not is_item_mutually_exclusive_with_owned(
             r.item_id, my_items, selected_augments=selected_augments, store=store
         )
     ]
@@ -3841,30 +4182,77 @@ def build_next_buy_plan(
         and (store.get_item_info(i).category == "complete_equipment" or store.get_item_info(i).gold >= 2200)
         for i in my_items
     )
-    for rec in dynamic_recs:
-        nid = canonicalize_item_id(rec.item_id)
-        if not is_valid_plan_item(store, nid) or nid in path_ids or rec.name in path_names:
-            continue
+    def _try_append_path_item(cand_id: str, cand_name: str = "") -> bool:
+        nonlocal has_gw_in_path
+        nid = canonicalize_item_id(cand_id)
+        if (
+            not nid
+            or normalize_item_id(nid) in aug_forbidden_ids
+            or nid in aug_forbidden_ids
+            or not is_valid_plan_item(store, nid)
+        ):
+            return False
+        info_rec = store.get_item_info(nid)
+        disp_name = cand_name or info_rec.name
+        if nid in path_ids or disp_name in path_names:
+            return False
+        if item_is_owned(nid, my_items):
+            return False
         if is_item_mutually_exclusive_with_owned(
             nid, my_items, selected_augments=selected_augments, store=store
         ):
-            continue
+            return False
         if any(
             items_mutually_exclusive_in_plan(
                 nid, prev_id, selected_augments=selected_augments, owned_items=my_items, store=store
             )
             for prev_id in path_ids
         ):
-            continue
-        info_rec = store.get_item_info(nid)
+            return False
         if info_rec.has_grievous:
             if has_gw_in_path:
-                continue
+                return False
             has_gw_in_path = True
         path_ids.append(nid)
-        path_names.append(rec.name)
+        path_names.append(disp_name)
+        return True
+
+    if threat is not None:
+        # Lock slot 1 from current-inventory recommendation, then recompute slots 2-4 per future def_scale (0.80 / 1.00)
+        for rec in dynamic_recs:
+            if _try_append_path_item(rec.item_id, rec.name):
+                break
+        if path_ids:
+            for _ in range(3):
+                if len(path_ids) >= 4:
+                    break
+                sim_items = [*my_items, *path_ids]
+                _, future_recs = optimize_next_items(
+                    store,
+                    hero_id,
+                    sim_items,
+                    3500.0,
+                    selected_augments,
+                    (),
+                    (),
+                    limit=16,
+                    data_band_mode=band_mode,
+                    preferred_profile=preferred_profile,
+                    game_time=game_time,
+                    _threat_override=threat,
+                )
+                picked_slot = False
+                for frec in future_recs:
+                    if _try_append_path_item(frec.item_id, frec.name):
+                        picked_slot = True
+                        break
+                if not picked_slot:
+                    break
+
+    for rec in dynamic_recs:
         if len(path_ids) >= 4:
             break
+        _try_append_path_item(rec.item_id, rec.name)
     # Pad from hero's profile-matched core build or preset template if fewer than 4 remaining items
     if len(path_ids) < 4:
         owned_complete_cnt = len(inv.complete_items)
@@ -3882,7 +4270,13 @@ def build_next_buy_plan(
                 pad_candidates.extend(cb.items)
         for iid in pad_candidates:
             nid = canonicalize_item_id(iid)
-            if not nid or item_is_owned(nid, my_items) or not is_valid_plan_item(store, nid):
+            if (
+                not nid
+                or normalize_item_id(nid) in aug_forbidden_ids
+                or nid in aug_forbidden_ids
+                or item_is_owned(nid, my_items)
+                or not is_valid_plan_item(store, nid)
+            ):
                 continue
             if _is_item_off_active_profile(store, nid, profile):
                 continue
@@ -3961,11 +4355,24 @@ def _sanitize_proposed_plan_items(
     proposed_ids: Sequence[str],
     *,
     selected_augments: Sequence[str] = (),
+    aug_forbidden_ids: frozenset[str] | set[str] | None = None,
 ) -> list[str]:
+    forbid_set = (
+        aug_forbidden_ids
+        if aug_forbidden_ids is not None
+        else get_augment_forbidden_item_ids(store, selected_augments)
+    )
     clean_proposed: list[str] = []
     for x in proposed_ids:
         nx = canonicalize_item_id(x)
-        if not nx or nx in clean_proposed or item_is_owned(nx, my_items) or not is_valid_plan_item(store, nx):
+        if (
+            not nx
+            or nx in clean_proposed
+            or normalize_item_id(nx) in forbid_set
+            or nx in forbid_set
+            or item_is_owned(nx, my_items)
+            or not is_valid_plan_item(store, nx)
+        ):
             continue
         if is_item_mutually_exclusive_with_owned(
             nx, my_items, selected_augments=selected_augments, store=store
@@ -4065,12 +4472,25 @@ def _clean_committed_and_lock(
     active_profile: str = "",
     game_time: float = 0.0,
     selected_augments: tuple[str, ...] | list[str] = (),
+    aug_forbidden_ids: frozenset[str] | set[str] | None = None,
 ) -> tuple[str, list[str], bool, str]:
     """Filter stale/owned/mutually-exclusive/off-profile/expired-stacker/crit-overflow entries from plan."""
+    forbid_set = (
+        aug_forbidden_ids
+        if aug_forbidden_ids is not None
+        else get_augment_forbidden_item_ids(store, selected_augments)
+    )
     clean_committed: list[str] = []
     for x in committed_plan:
         nx = canonicalize_item_id(x)
-        if not nx or nx in clean_committed or item_is_owned(nx, my_items) or not is_valid_plan_item(store, nx):
+        if (
+            not nx
+            or nx in clean_committed
+            or normalize_item_id(nx) in forbid_set
+            or nx in forbid_set
+            or item_is_owned(nx, my_items)
+            or not is_valid_plan_item(store, nx)
+        ):
             continue
         if is_item_mutually_exclusive_with_owned(
             nx, my_items, selected_augments=selected_augments, store=store
@@ -4105,6 +4525,10 @@ def _clean_committed_and_lock(
     purge_reason = ""
     if cur_lock and (item_is_owned(cur_lock, my_items) or not is_valid_plan_item(store, cur_lock)):
         cur_lock = ""
+    elif cur_lock and (normalize_item_id(cur_lock) in forbid_set or cur_lock in forbid_set):
+        cur_lock = ""
+        cur_lock_purged = True
+        purge_reason = "augment_forbidden_item"
     elif cur_lock and is_item_mutually_exclusive_with_owned(
         cur_lock, my_items, selected_augments=selected_augments, store=store
     ):
@@ -4137,6 +4561,64 @@ def _clean_committed_and_lock(
     return cur_lock, clean_committed, cur_lock_purged, purge_reason
 
 
+def _has_major_matchup_threat(threat: MatchupThreatProfile | None) -> bool:
+    """Return True when active enemy AP/AD skew, hard CC, or uncountered healing/shields justify slot 2-5 reordering."""
+    if threat is None:
+        return False
+    return bool(
+        threat.enemy_ap_ratio >= 0.65
+        or threat.enemy_ad_ratio >= 0.65
+        or threat.enemy_cc_score >= 2.2
+        or (threat.enemy_heal_score >= 1.8 and not threat.ally_has_grievous)
+        or (threat.enemy_shield_score >= 1.8 and not threat.ally_has_shield_break)
+    )
+
+
+def _is_urgent_missing_threat_counter(
+    cand_id: str,
+    cur_lock: str,
+    threat: MatchupThreatProfile | None,
+    *,
+    eff_lock_credit: int = 0,
+) -> bool:
+    """Return True iff `cand_id` addresses an uncountered urgent threat while `cur_lock` has <800G."""
+    if eff_lock_credit >= 800 or threat is None or not cand_id or cand_id == cur_lock:
+        return False
+    cid = normalize_item_id(cand_id)
+    cur_norm = normalize_item_id(cur_lock) if cur_lock else ""
+    if not cid or cid == cur_norm:
+        return False
+    return bool(
+        (
+            threat.enemy_heal_score >= 1.8
+            and not threat.ally_has_grievous
+            and cid in GRIEVOUS_WOUNDS_ITEMS
+            and cur_norm not in GRIEVOUS_WOUNDS_ITEMS
+        )
+        or (
+            threat.enemy_shield_score >= 1.8
+            and not threat.ally_has_shield_break
+            and cid == "6695"
+            and cur_norm != "6695"
+        )
+        or (
+            threat.enemy_cc_score >= 2.2
+            and cid in ("3139", "3140")
+            and cur_norm not in ("3139", "3140")
+        )
+        or (
+            threat.enemy_ap_ratio >= 0.65
+            and cid in (MR_DEFENSE_ITEMS | {"3053", "3156"})
+            and cur_norm not in (MR_DEFENSE_ITEMS | {"3053", "3156"})
+        )
+        or (
+            threat.enemy_ad_ratio >= 0.65
+            and cid in ARMOR_DEFENSE_ITEMS
+            and cur_norm not in ARMOR_DEFENSE_ITEMS
+        )
+    )
+
+
 def reconcile_match_build_plan(
     store: DataStore,
     my_items: tuple[str, ...] | list[str],
@@ -4150,6 +4632,7 @@ def reconcile_match_build_plan(
     transformative_overhaul: bool = False,
     active_profile: str = "",
     game_time: float = 0.0,
+    threat: MatchupThreatProfile | None = None,
 ) -> tuple[str, list[str]]:
     """Maintain a coherent full-match build plan with strict anti-flip-flop hysteresis.
 
@@ -4171,8 +4654,13 @@ def reconcile_match_build_plan(
     if analyze_inventory_slots(store, my_items).is_full_build:
         return "", []
 
+    aug_forbidden_ids = get_augment_forbidden_item_ids(store, selected_augments)
     clean_proposed = _sanitize_proposed_plan_items(
-        store, my_items, proposed_ids, selected_augments=selected_augments
+        store,
+        my_items,
+        proposed_ids,
+        selected_augments=selected_augments,
+        aug_forbidden_ids=aug_forbidden_ids,
     )
 
     cur_lock, clean_committed, _purged, _reason = _clean_committed_and_lock(
@@ -4185,6 +4673,7 @@ def reconcile_match_build_plan(
         active_profile=active_profile,
         game_time=game_time,
         selected_augments=selected_augments,
+        aug_forbidden_ids=aug_forbidden_ids,
     )
 
     lock_credit = _owned_component_credit(store, cur_lock, list(my_items))[0] if cur_lock else 0
@@ -4245,6 +4734,37 @@ def reconcile_match_build_plan(
                 )
             ]
             clean_committed.insert(0, best_inv_id)
+
+    # Reorder slots 2-5 dynamically under active threats while preserving valid slot 1 unless urgent counter (<800G)
+    if _has_major_matchup_threat(threat):
+        eff_lock_credit = _owned_component_credit(store, cur_lock, list(my_items))[0] if cur_lock else 0
+        urgent_slot1_override = bool(
+            cur_lock
+            and eff_lock_credit < 800
+            and clean_proposed
+            and _is_urgent_missing_threat_counter(
+                clean_proposed[0], cur_lock, threat, eff_lock_credit=eff_lock_credit
+            )
+        )
+        merged: list[str] = [cur_lock] if (cur_lock and not urgent_slot1_override) else []
+        _append_non_conflicting_plan_items(
+            merged,
+            clean_proposed,
+            limit=5,
+            selected_augments=selected_augments,
+            owned_items=my_items,
+            store=store,
+        )
+        _append_non_conflicting_plan_items(
+            merged,
+            clean_committed,
+            limit=5,
+            selected_augments=selected_augments,
+            owned_items=my_items,
+            store=store,
+        )
+        new_lock = merged[0] if merged else cur_lock
+        return new_lock, merged[:5]
 
     # Preserve locked_next_item and committed core slots; only pad open tail slots from proposed
     if cur_lock:
@@ -4343,6 +4863,7 @@ def reconcile_match_build_plan_with_trace(
     transformative_overhaul: bool = False,
     active_profile: str = "",
     game_time: float = 0.0,
+    threat: MatchupThreatProfile | None = None,
 ) -> tuple[str, list[str], dict[str, Any]]:
     """Reconcile build plan identically to `reconcile_match_build_plan` and return a diagnostic trace dict."""
     prev_lock = canonicalize_item_id(locked_next_item) if locked_next_item else ""
@@ -4367,8 +4888,13 @@ def reconcile_match_build_plan_with_trace(
         }
         return "", [], trace
 
+    aug_forbidden_ids = get_augment_forbidden_item_ids(store, selected_augments)
     clean_proposed = _sanitize_proposed_plan_items(
-        store, my_items, proposed_ids, selected_augments=selected_augments
+        store,
+        my_items,
+        proposed_ids,
+        selected_augments=selected_augments,
+        aug_forbidden_ids=aug_forbidden_ids,
     )
 
     cur_lock, clean_committed, cur_lock_purged, cur_lock_purge_reason = _clean_committed_and_lock(
@@ -4381,6 +4907,7 @@ def reconcile_match_build_plan_with_trace(
         active_profile=active_profile,
         game_time=game_time,
         selected_augments=selected_augments,
+        aug_forbidden_ids=aug_forbidden_ids,
     )
 
     lock_credit, lock_comp_ids = (
@@ -4476,6 +5003,56 @@ def reconcile_match_build_plan_with_trace(
             override_reason = "component_investment_gte_800g"
             chosen_gold = best_inv_gold
             chosen_comp_ids = best_inv_comp_ids
+
+    if _has_major_matchup_threat(threat):
+        eff_lock_credit = _owned_component_credit(store, cur_lock, list(my_items))[0] if cur_lock else 0
+        urgent_slot1_override = bool(
+            cur_lock
+            and eff_lock_credit < 800
+            and clean_proposed
+            and _is_urgent_missing_threat_counter(
+                clean_proposed[0], cur_lock, threat, eff_lock_credit=eff_lock_credit
+            )
+        )
+        merged: list[str] = [cur_lock] if (cur_lock and not urgent_slot1_override) else []
+        _append_non_conflicting_plan_items(
+            merged,
+            clean_proposed,
+            limit=5,
+            selected_augments=selected_augments,
+            owned_items=my_items,
+            store=store,
+        )
+        _append_non_conflicting_plan_items(
+            merged,
+            clean_committed,
+            limit=5,
+            selected_augments=selected_augments,
+            owned_items=my_items,
+            store=store,
+        )
+        new_plan = merged[:5]
+        new_lock = new_plan[0] if new_plan else cur_lock
+        if new_lock != prev_lock and prev_lock and not overridden:
+            overridden = True
+            override_reason = "threat_counter_reorder"
+        elif new_plan != clean_committed[:5] and not overridden:
+            override_reason = "threat_counter_reorder"
+        chosen_gold, chosen_comp_ids = (
+            _owned_component_credit_with_matched(store, new_lock, list(my_items)) if new_lock else (0, [])
+        )
+        trace = {
+            "overridden": overridden,
+            "override_reason": override_reason,
+            "committed_component_ids": chosen_comp_ids,
+            "committed_gold": chosen_gold,
+            "previous_route": previous_route,
+            "new_route": _format_route_str(new_lock, new_plan),
+            "matchup_hero_profile": _resolve_trace_profile(
+                store, hero_id, my_items, selected_augments, new_plan or clean_proposed, preferred_profile=active_profile
+            ),
+        }
+        return new_lock, new_plan, trace
 
     # Preserve locked_next_item and committed core slots; only pad open tail slots from proposed
     if cur_lock:

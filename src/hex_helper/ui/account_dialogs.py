@@ -6,6 +6,7 @@ import io
 import math
 from pathlib import Path
 import re
+import sys
 import threading
 from typing import Any, Callable
 
@@ -14,11 +15,13 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -29,7 +32,7 @@ from PySide6.QtWidgets import (
 from hex_helper.cloud.client import CloudCoachError, CloudGatewayClient
 from hex_helper.cloud.updater import UpdateInfo, UpdateVerificationError, download_and_verify_update
 from hex_helper.ui.hextech_widgets import HextechActionButton
-from hex_helper.ui.theme import BASE_OVERLAY_QSS, body_font, display_font, load_app_icon
+from hex_helper.ui.theme import ASSETS_DIR, BASE_OVERLAY_QSS, body_font, display_font, load_app_icon
 from hex_helper.ui.win32_window import UiBridgeInvoker
 
 ESTIMATED_CREDITS_PER_MATCH: dict[str, float] = {
@@ -196,6 +199,85 @@ def _render_qr_payload_pixmap(payload: str, size: int = 196) -> QPixmap | None:
     return None
 
 
+USER_AGREEMENT_VERSION = "v1.5.6-202612"
+_USER_AGREEMENT_FALLBACK = (
+    "HexHelper 用户服务协议（v1.5.6-202612）\n\n"
+    "1. 纯只读辅助：仅使用本地 LCU 公开只读接口，绝不注入内存或修改封包，与 Riot 及腾讯无官方关联。\n"
+    "2. 匿名数据改进：仅海克斯大乱斗（2400/2401/2402）满 300 秒正常对局汇总脱敏统计，零明文 PII，设置可随时关闭。\n"
+    "3. 主动反馈边界：不在后台静默回传本地日志，仅主动提交问题反馈时附带必要诊断信息。\n"
+    "4. 计费与风控：本地查表与基础推荐永久免费，云端 AI 消耗账户积分，严禁脚本刷号或恶意探测。\n"
+    "5. 免责声明：推荐路线与海斗分均为统计模型参考，不构成胜率担保。"
+)
+
+
+def load_user_agreement_text() -> str:
+    """Load the bundled User Agreement from package assets (works both in source tree and frozen bundle)."""
+    candidates: list[Path] = [ASSETS_DIR / "user_agreement.md"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(str(meipass)) / "hex_helper" / "assets" / "user_agreement.md")
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+        except OSError:
+            continue
+    return _USER_AGREEMENT_FALLBACK
+
+
+class UserAgreementDialog(QDialog):
+    """Hextech Dark modal displaying the bundled offline User Agreement document."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"HexHelper · 用户服务协议 ({USER_AGREEMENT_VERSION})")
+        self.setWindowIcon(load_app_icon())
+        self.setModal(True)
+        self.setMinimumSize(520, 440)
+        self.setStyleSheet(
+            BASE_OVERLAY_QSS
+            + """
+            QDialog {
+                background-color: #040E1A;
+                border: 1px solid #C8AA6E;
+            }
+            QPlainTextEdit {
+                background-color: #010A13;
+                border: 1px solid #463714;
+                border-radius: 2px;
+                color: #F0E6D2;
+                padding: 10px;
+                font-size: 12px;
+                line-height: 1.5;
+            }
+            """
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        header = QLabel("HEXHELPER 用户服务协议")
+        header.setFont(display_font(13, bold=True, letter_spacing=1.0))
+        header.setStyleSheet("color: #F0E6D2; background: transparent; border: none;")
+        lay.addWidget(header)
+
+        viewer = QPlainTextEdit()
+        viewer.setReadOnly(True)
+        viewer.setFont(body_font(10))
+        viewer.setPlainText(load_user_agreement_text())
+        lay.addWidget(viewer, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = HextechActionButton("关闭", variant="gold", height=32)
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+
+
 class LoginRegisterDialog(QDialog):
     """Hextech Dark login & registration modal dialog backed by CloudGatewayClient."""
 
@@ -342,11 +424,51 @@ class LoginRegisterDialog(QDialog):
         btn_row.addWidget(self.submit_btn)
         lay.addLayout(btn_row)
 
+        self.agreement_row_widget = QWidget()
+        self.agreement_row_widget.setStyleSheet("background: transparent; border: none;")
+        agr_row = QHBoxLayout(self.agreement_row_widget)
+        agr_row.setContentsMargins(0, 2, 0, 0)
+        agr_row.setSpacing(4)
+        self.agreement_chk = QCheckBox("我已阅读并同意")
+        self.agreement_chk.setChecked(False)
+        self.agreement_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.agreement_chk.setStyleSheet(
+            "QCheckBox { color: #A09B8C; font-size: 11px; spacing: 6px; background: transparent; border: none; }"
+            "QCheckBox:hover { color: #F0E6D2; }"
+            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #C8AA6E; background-color: #010A13; border-radius: 2px; }"
+            "QCheckBox::indicator:checked { background-color: #0AC8B9; border-color: #0AC8B9; }"
+        )
+        self.agreement_link_btn = QPushButton("《用户协议》")
+        self.agreement_link_btn.setFlat(True)
+        self.agreement_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.agreement_link_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #0AC8B9; "
+            "font-size: 11px; text-decoration: underline; padding: 0px 2px; }"
+            "QPushButton:hover { color: #7CF8EE; }"
+        )
+        self.agreement_link_btn.clicked.connect(self._open_user_agreement)
+        self.agreement_chk.toggled.connect(lambda _checked: self._update_submit_enabled())
+        agr_row.addWidget(self.agreement_chk)
+        agr_row.addWidget(self.agreement_link_btn)
+        agr_row.addStretch(1)
+        lay.addWidget(self.agreement_row_widget)
+
         self.username_edit.returnPressed.connect(self._submit)
         self.password_edit.returnPressed.connect(self._submit)
         self.confirm_password_edit.returnPressed.connect(self._submit)
 
         self.set_mode(self._mode)
+
+    def _open_user_agreement(self) -> None:
+        UserAgreementDialog(self).exec()
+
+    def _update_submit_enabled(self) -> None:
+        if self._busy:
+            self.submit_btn.setEnabled(False)
+        elif self._mode == "register":
+            self.submit_btn.setEnabled(self.agreement_chk.isChecked())
+        else:
+            self.submit_btn.setEnabled(True)
 
     def _toggle_pwd_vis(self) -> None:
         show = self.password_edit.echoMode() == QLineEdit.EchoMode.Password
@@ -361,6 +483,7 @@ class LoginRegisterDialog(QDialog):
         self.confirm_lbl.setVisible(is_reg)
         self.confirm_password_edit.setVisible(is_reg)
         self.register_bonus_hint_lbl.setVisible(is_reg)
+        self.agreement_row_widget.setVisible(is_reg)
         self.submit_btn.setText("注册并登录" if is_reg else "登录 HexHelper")
         self.status_lbl.setText("")
 
@@ -375,6 +498,7 @@ class LoginRegisterDialog(QDialog):
         )
         self.mode_login_btn.setStyleSheet(idle_qss if is_reg else active_qss)
         self.mode_register_btn.setStyleSheet(active_qss if is_reg else idle_qss)
+        self._update_submit_enabled()
 
     def _set_status(self, text: str, *, color: str = "#A09B8C") -> None:
         self.status_lbl.setText(text)
@@ -382,6 +506,9 @@ class LoginRegisterDialog(QDialog):
 
     def _submit(self) -> None:
         if self._busy:
+            return
+        if self._mode == "register" and not self.agreement_chk.isChecked():
+            self._set_status("✕ 请先勾选同意《用户协议》", color="#F87171")
             return
         username = self.username_edit.text().strip()
         password = self.password_edit.text()
@@ -396,14 +523,19 @@ class LoginRegisterDialog(QDialog):
             return
 
         self._busy = True
-        self.submit_btn.setEnabled(False)
+        self._update_submit_enabled()
         self._set_status("⏳ 正在连接云端验证身份...", color="#FBBF24")
         mode = self._mode
 
         def worker() -> None:
             try:
                 if mode == "register":
-                    res = self._client.register(username, password)
+                    res = self._client.register(
+                        username,
+                        password,
+                        terms_accepted=True,
+                        terms_version=USER_AGREEMENT_VERSION,
+                    )
                 else:
                     res = self._client.login(username, password)
                 self._invoker.invoke.emit(lambda r=res, m=mode: self._on_auth_ok(r, mode=m))
@@ -418,7 +550,7 @@ class LoginRegisterDialog(QDialog):
         self._busy = False
         if self._closed:
             return
-        self.submit_btn.setEnabled(True)
+        self._update_submit_enabled()
         self.auth_result = res
         self.was_registration = mode == "register"
         if self.was_registration:
@@ -438,7 +570,7 @@ class LoginRegisterDialog(QDialog):
         self._busy = False
         if self._closed:
             return
-        self.submit_btn.setEnabled(True)
+        self._update_submit_enabled()
         self._set_status(f"✕ {msg}", color="#F87171")
 
     def reject(self) -> None:

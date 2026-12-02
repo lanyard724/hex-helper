@@ -14,12 +14,16 @@ from hex_helper.bridge.protocol import (
     CoachAdviceItem,
     CoachAdvicePayload,
     CoachRequestPayload,
+    _parse_pick_slot,
+    coach_request_lane,
     normalize_opening_brief,
     utc_now_iso,
 )
 from hex_helper.config import resolve_thinking_level
+from hex_helper.data.aram_balance import get_aram_balance
 from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exclusion_item_id
 from hex_helper.data.store import DataStore
+from hex_helper.scoring import build_synergy
 from hex_helper.scoring.augment_combo import estimate_effective_crit_chance
 from hex_helper.scoring.build_synergy import (
     estimate_committed_item_crit_chance,
@@ -35,6 +39,7 @@ from hex_helper.scoring.matchup_optimizer import (
     PROFILE_COUNTER_ITEMS,
     SHIELD_BREAK_ITEMS,
     SHIELD_ITEM_IDS,
+    SLOT1_HARD_LATE_AMPLIFIER_IDS,
     TIER2_BOOT_IDS,
     _classify_items_profile,
     _infer_hero_profile,
@@ -181,7 +186,39 @@ _LOBBY_SCOUT_SLIM_KEYS: tuple[str, ...] = (
     "enemy_premades",
     "ally_mvp_champion",
     "ally_mvp_rating",
+    "team_elo_gap",
+    "enemy_weak_link",
+    "unrated_enemy_count",
 )
+
+_NO_ULT_FORBIDDEN_ITEM_IDS: frozenset[str] = frozenset({"6696", "3118", "3050", "2512", "3073"})
+_NO_ULT_FORBIDDEN_NAME_TO_ID: dict[str, str] = {
+    "公理圆弧": "6696",
+    "残疫": "3118",
+    "基克的聚合": "3050",
+    "猎魔人弩箭": "2512",
+    "海克斯注力刚壁": "3073",
+    "海克斯实验型刚壁": "3073",
+}
+_GUARD_FALLBACK_NAME_TO_ID: dict[str, str] = {
+    **_NO_ULT_FORBIDDEN_NAME_TO_ID,
+    "霸王血铠": "2501",
+    "狂徒铠甲": "3083",
+}
+
+_NEXT_ITEMS_ARRAY_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "item_id": {"type": "string"},
+            "name": {"type": "string"},
+            "priority": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": ["item_id", "name", "priority", "reason"],
+    },
+}
 
 COACH_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -225,16 +262,65 @@ COACH_RESPONSE_SCHEMA: dict[str, Any] = {
     ],
 }
 
-COACH_SYSTEM_INSTRUCTION = """LOL海克斯大乱斗(26.23)参谋。思考直切核心,禁复述/冗长自检。
-1.零脑补：仅据selected_augments,禁假定已选上轮。
-2a.选卡：offered_augments非空填augment_pick_advice(<=20,win_rate/delta/流派),否""。
-2b.追卡：非选卡<4槽且next_aug_pool非空填next_augment_goal(<=18,禁离池);余""。
-3.路线：守committed_build_plan/selected_archetype(allow_overhaul=false锁locked_next_item),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选。
-4.特流：special_augment_builds守force/core避avoid。
-5.数据：依大数据/本地Top/comp_summary补重伤/破盾/抗保。
-6.控字：守item_glossary(4位);next_items[0]下件必出(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path未出大件(2-5,禁鞋散);tactical_summary<=28纯团战。
-7.满格：full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌5人;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(或5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{针对理由}"。
-8.开局：仅game_start填opening_brief(含lobby_scout/comp_summary与1400G出装,三项各<=22-24字),余{}。"""
+PICKER_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "pick_slot": {"type": "integer"},
+        "action": {"type": "string", "enum": ["pick", "reroll"]},
+        "augment_pick_advice": {"type": "string"},
+        "tactical_summary": {"type": "string"},
+    },
+    "required": ["pick_slot", "action", "augment_pick_advice", "tactical_summary"],
+}
+
+OPENING_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "opening_brief": {
+            "type": "object",
+            "properties": {
+                "enemy_threat": {"type": "string"},
+                "augment_goal": {"type": "string"},
+                "opening_buy": {"type": "string"},
+            },
+            "required": ["enemy_threat", "augment_goal", "opening_buy"],
+        },
+        "next_items": _NEXT_ITEMS_ARRAY_SCHEMA,
+        "build_path": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "next_augment_goal": {"type": "string"},
+        "tactical_summary": {"type": "string"},
+    },
+    "required": ["opening_brief", "next_items", "build_path", "next_augment_goal", "tactical_summary"],
+}
+
+MIDGAME_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "next_items": _NEXT_ITEMS_ARRAY_SCHEMA,
+        "build_path": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "next_augment_goal": {"type": "string"},
+        "tactical_summary": {"type": "string"},
+        "swap_sell_id": {"type": "string"},
+    },
+    "required": ["next_items", "build_path", "next_augment_goal", "tactical_summary", "swap_sell_id"],
+}
+
+COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)参谋。思考直切核心,禁冗长自检。
+1.零脑补:仅据selected_augments,禁脑补。
+2a.选卡:offered_augments填augment_pick_advice(<=20),否""。
+2b.追卡:<4槽依next_aug_pool填next_augment_goal(<=18);余""。
+3.路线:守committed_build_plan/selected_archetype(allow_overhaul=false仅锁slot1/locked_next_item,重AP/AD/控/疗时2-5格可插队),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选;选1004禁推6696/3118/3050/2512/3073。
+4.特流:special_augment_builds守force/core避avoid。
+5.数据:依Top/comp_summary补重伤破盾抗保。
+6.控字:item_glossary(4位);next_items[0]下件(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path大件(2-5,禁鞋散);tactical_summary<=28。
+7.满格:full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{针对理由}"。
+8.开局:仅game_start填opening_brief(lobby_scout/comp_summary+1400G,<=24字),余{}。"""
 
 PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.23)极速选卡参谋。思考直切核心，禁冗长自检，仅据输入快速给出海克斯三/四选一结论，禁复述输入。
 要求：
@@ -244,6 +330,35 @@ PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.23)极速选�
 4.build_path：仅填未出成装大件名(严禁鞋子与散件)，无变动/满格填[]。
 5.next_items：无需变阵可填[]。
 6.tactical_summary<=22字：1句当前流派团战要点，禁提装备金币。"""
+
+PICKER_ARBITER_PROMPT = """LOL海克斯大乱斗(26.23)选卡仲裁参谋。仅输出合法JSON，禁Markdown。
+1. 锚定offered_augments的hex_score与is_local_best；默认遵循is_local_best=true；仅当top-2的hex_score差距<=4.5且结合ally_champs/enemy_champs具体9人阵容存在决定性机制克制(真伤/风墙/强突进/高回复/缺前排保排)时才改推次选并说明机制理由。
+2. 若local_reroll_advise=true且无明显阵容奇效卡，设action="reroll"。
+3. 严守硬禁：1004禁R且与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选；crit_chance_pct>=100禁推额外纯暴击率卡；选1004禁推6696/3118/3050/2512/3073。
+4. 契约：pick_slot填整数(无则-1)，action填"pick"或"reroll"，augment_pick_advice<=22字，tactical_summary<=26字。"""
+
+OPENING_BRIEF_PROMPT = """LOL海克斯大乱斗(26.23)开局十人定盘参谋。仅输出合法JSON，禁Markdown。
+1. 结合allies/enemies英雄机制、aram_mod及lobby_scout真实评分(忽略unrated玩家，严禁编造段位)锁定核心威胁与突破口。
+2. 围绕selected_archetype从local_engine_top_items/item_glossary选4-5件成装组成build_path与next_items(禁鞋子/散件/互斥装；守forbid_slot1及选1004禁推6696/3118/3050/2512/3073)。
+3. 从next_aug_pool选1-2个契合目标填入next_augment_goal(<=18字)。
+4. 契约：opening_brief三项(enemy_threat/augment_goal/opening_buy)各<=20字，tactical_summary<=28字。"""
+
+MIDGAME_PIVOT_PROMPT = """LOL海克斯大乱斗(26.23)局内实时变阵参谋。仅输出合法JSON，禁Markdown。
+1. 零脑补：仅selected_augments为已拥有强化；若special_augment_builds非空则围绕其force/core构筑并避开avoid。
+2. 槽位防抖：allow_overhaul=false时保持locked_next_item在next_items[0]，除非敌高回复/高护盾/单系爆发急缺反制且我方无人补位；仅重排build_path第2-5格。
+3. 硬禁：严禁owned_complete、商店互斥装、forbid_slot1首件；warmog_hp_gap>0禁推狂徒(3083)；选1004禁推6696/3118/3050/2512/3073；装备ID取自local_engine_top_items或item_glossary。
+4. 满格：full_6_complete/full_5_plus_boots禁第7件，prefer_elixir=true或无急缺推合剂(2138/2139/2140)；换装填swap_sell_id并在reason写"卖X换Y：理由"(<=28字)。
+5. 契约：禁算buy_now散件差价；next_items常规reason<=18字；next_augment_goal(<=18字或4槽填"")；tactical_summary<=30字。"""
+
+
+def select_prompt_and_schema(trigger_reason: str) -> tuple[str, dict[str, Any]]:
+    """Select scene-decoupled (system_instruction, response_schema) by trigger_reason."""
+    reason = (trigger_reason or "").strip().lower()
+    if reason == "augment_picking":
+        return PICKER_ARBITER_PROMPT, PICKER_RESPONSE_SCHEMA
+    if reason == "game_start":
+        return OPENING_BRIEF_PROMPT, OPENING_RESPONSE_SCHEMA
+    return MIDGAME_PIVOT_PROMPT, MIDGAME_RESPONSE_SCHEMA
 
 
 @dataclass(frozen=True)
@@ -1434,6 +1549,202 @@ def _extract_swap_item_ids(
     return buy_ids, sell_excl_ids
 
 
+def _extract_selected_aug_tokens(selected_augments: Sequence[Any] | None) -> list[str]:
+    """Extract normalized augment IDs/names from selected_augments entries."""
+    tokens: list[str] = []
+    for aug in selected_augments or ():
+        if isinstance(aug, dict):
+            aid = str(aug.get("id") or "").strip()
+            nm = str(aug.get("name") or "").strip()
+            if aid:
+                tokens.append(aid)
+            if nm:
+                tokens.append(nm)
+        elif isinstance(aug, str):
+            s = aug.strip()
+            if s:
+                tokens.append(s)
+                if "(" in s:
+                    tokens.append(s.split("(", 1)[0].strip())
+    return tokens
+
+
+def _collect_augment_forbidden_ids(
+    store: DataStore | None,
+    selected_aug_ids: Sequence[Any],
+) -> set[str]:
+    """Collect normalized 4-digit item IDs forbidden by owned augments (always includes 1004 no-ult items)."""
+    tokens = _extract_selected_aug_tokens(selected_aug_ids)
+    id_only = [t for t in tokens if t.isdigit()]
+    forbidden: set[str] = set()
+    fn = getattr(build_synergy, "get_augment_forbidden_item_ids", None)
+    if callable(fn) and id_only:
+        try:
+            raw_res = fn(store, id_only)
+        except TypeError:
+            try:
+                raw_res = fn(id_only)
+            except Exception:
+                raw_res = ()
+        except Exception:
+            raw_res = ()
+        for fid in raw_res or ():
+            tok = _extract_item_id_token(fid)
+            if tok:
+                forbidden.add(normalize_item_id(tok))
+    if "1004" in tokens or any("回归基本功" in t for t in tokens):
+        forbidden.update(_NO_ULT_FORBIDDEN_ITEM_IDS)
+    return forbidden
+
+
+def _is_item_forbidden_by_aug(
+    raw_item: Any,
+    aug_forbidden_ids: set[str] | frozenset[str],
+    name_to_id: dict[str, str] | None = None,
+) -> bool:
+    """Return True iff raw_item (ID, pipe string, dict, or CN name) maps to aug_forbidden_ids."""
+    if not aug_forbidden_ids:
+        return False
+    if isinstance(raw_item, dict):
+        for key in ("item_id", "id"):
+            val = raw_item.get(key)
+            if val is not None and _is_item_forbidden_by_aug(val, aug_forbidden_ids, name_to_id):
+                return True
+        nm = str(raw_item.get("name") or "").strip()
+        if nm:
+            return _is_item_forbidden_by_aug(nm, aug_forbidden_ids, name_to_id)
+        return False
+    s = str(raw_item or "").strip()
+    if not s:
+        return False
+    if "|" in s:
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+        for p in parts[:2]:
+            if _is_item_forbidden_by_aug(p, aug_forbidden_ids, name_to_id):
+                return True
+        return False
+    tok = _extract_item_id_token(s)
+    if tok and tok.isdigit():
+        return normalize_item_id(tok) in aug_forbidden_ids
+    base_nm = _PAREN_ITEM_ID_RE.sub("", s).strip()
+    clean_nm = _ITEM_NICKNAME_ALIASES.get(base_nm, base_nm)
+    for cand in (s, base_nm, clean_nm):
+        if cand in _NO_ULT_FORBIDDEN_NAME_TO_ID and _NO_ULT_FORBIDDEN_NAME_TO_ID[cand] in aug_forbidden_ids:
+            return True
+        if name_to_id and cand in name_to_id:
+            if normalize_item_id(name_to_id[cand]) in aug_forbidden_ids:
+                return True
+    return False
+
+
+def _filter_selected_special_builds(
+    builds: Sequence[dict[str, Any]] | None,
+    selected_augments: Sequence[Any] | None,
+) -> list[dict[str, Any]]:
+    """Drop special_augment_builds entries with an 'id' that is NOT in selected_augments."""
+    sel_ids: set[str] = set()
+    for a in selected_augments or ():
+        if isinstance(a, dict):
+            aid = str(a.get("id") or "").strip()
+            if aid:
+                sel_ids.add(aid)
+    out: list[dict[str, Any]] = []
+    for sp in builds or ():
+        if not isinstance(sp, dict):
+            continue
+        sp_id = str(sp.get("id") or "").strip()
+        if sp_id and sp_id not in sel_ids:
+            continue
+        out.append(sp)
+    return out
+
+
+def _resolve_hero_static_meta(
+    raw_my: dict[str, Any],
+    req: CoachRequestPayload,
+    store: DataStore | None,
+    hid: str,
+) -> tuple[str, str]:
+    """Resolve compact (match_mode, aram_mod) for hero_static."""
+    raw_plan = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
+    raw_sig = req.hero_signature_hint if isinstance(req.hero_signature_hint, dict) else {}
+    match_mode = str(
+        raw_my.get("match_mode")
+        or raw_my.get("dataset_mode")
+        or raw_plan.get("match_mode")
+        or raw_sig.get("match_mode")
+        or ""
+    ).strip()
+    if not match_mode and store is not None:
+        desc = getattr(store, "descriptor", None)
+        match_mode = str(getattr(store, "active_match_mode", "") or (desc.mode if desc else "") or "").strip()
+
+    aram_mod = str(raw_my.get("aram_mod") or raw_sig.get("aram_mod") or "").strip()
+    if not aram_mod and hid:
+        bal = get_aram_balance(hid)
+        if bal is not None:
+            badge_txt, _sent = bal.format_badge(max_tokens=3)
+            if badge_txt:
+                aram_mod = badge_txt
+    return match_mode, aram_mod
+
+
+def _resolve_roster_aram_mod(entry: dict[str, Any], store: DataStore | None) -> str:
+    """Return compact aram_mod hint for an ally/enemy entry when explicit or >=10% balance modifier."""
+    explicit = str(entry.get("aram_mod") or "").strip()
+    if explicit:
+        return explicit
+    hid = str(entry.get("hero_id") or "").strip()
+    if not hid and store is not None:
+        champ_nm = str(entry.get("champion") or entry.get("name") or "").strip()
+        if champ_nm:
+            hero_obj = store.find_hero_by_name(champ_nm)
+            if hero_obj is not None:
+                hid = hero_obj.hero_id
+    if not hid:
+        return ""
+    bal = get_aram_balance(hid)
+    if bal is None:
+        return ""
+    major = (
+        abs(bal.dmg_dealt - 1.0) >= 0.099
+        or abs(bal.dmg_taken - 1.0) >= 0.099
+        or abs(bal.healing - 1.0) >= 0.099
+        or abs(bal.shielding - 1.0) >= 0.099
+        or abs(bal.ability_haste) >= 10
+    )
+    if not major:
+        return ""
+    badge_txt, _sent = bal.format_badge(max_tokens=2)
+    return badge_txt
+
+
+def _compact_local_hard_guards(raw_plan: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract compact local_hard_guards dict when present in committed_build_plan."""
+    if not isinstance(raw_plan, dict):
+        return {}
+    raw_guards = raw_plan.get("local_hard_guards")
+    if not isinstance(raw_guards, dict) or not raw_guards:
+        return {}
+    out: dict[str, Any] = {}
+    for key in ("forbid_slot1", "forbid_augment_items"):
+        raw_list = raw_guards.get(key)
+        if isinstance(raw_list, (list, tuple)):
+            cleaned = [str(x).strip() for x in raw_list if str(x).strip()]
+            if cleaned:
+                out[key] = cleaned
+    if "warmog_hp_gap" in raw_guards and raw_guards.get("warmog_hp_gap") is not None:
+        gap = raw_guards.get("warmog_hp_gap")
+        if not isinstance(gap, bool):
+            try:
+                gap_int = int(gap)
+                if gap_int > 0:
+                    out["warmog_hp_gap"] = gap_int
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def _build_profile_scoped_glossary(
     *,
     req: CoachRequestPayload,
@@ -1447,6 +1758,8 @@ def _build_profile_scoped_glossary(
     is_game_start: bool = False,
     owned_raw_ids: Sequence[str] = (),
     selected_augments: Sequence[str] = (),
+    aug_forbidden_ids: set[str] | frozenset[str] = frozenset(),
+    filtered_special_builds: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Build profile-scoped, 4-fold deduplicated item_glossary (~150-220 chars)."""
     if store is None or not store.static.items:
@@ -1481,8 +1794,8 @@ def _build_profile_scoped_glossary(
         nid = normalize_item_id(extracted)
         if not nid or nid in glossary:
             return
-        # 1) Exclude already owned complete items
-        if nid in owned_complete_ids:
+        # 1) Exclude already owned complete items & augment-forbidden items (e.g. 1004 no-ult items)
+        if nid in owned_complete_ids or nid in aug_forbidden_ids:
             return
         # 1b) Exclude items locked out by shop mutual-exclusion groups vs currently owned items/components
         excl_owned = (
@@ -1564,7 +1877,8 @@ def _build_profile_scoped_glossary(
         _add(rec_elixir_id, allow_off_profile=True)
 
     # Dynamic turn special builds & full-build swap targets at tail
-    for sp in req.special_augment_builds or []:
+    sp_source = filtered_special_builds if filtered_special_builds is not None else (req.special_augment_builds or [])
+    for sp in sp_source:
         if not isinstance(sp, dict):
             continue
         for iid in sp.get("force_items") or sp.get("force") or []:
@@ -1577,12 +1891,20 @@ def _build_profile_scoped_glossary(
     return glossary
 
 
-def _build_compact_core_builds(store: DataStore | None, hid: str) -> list[str]:
+def _build_compact_core_builds(
+    store: DataStore | None,
+    hid: str,
+    forbidden_ids: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
     if store is None or not hid:
         return []
     routes: list[str] = []
     for b in store.get_core_builds(hid)[:2]:
-        names = [store.get_item_info(iid).name for iid in b.items if store.get_item_info(iid).name]
+        names = [
+            store.get_item_info(iid).name
+            for iid in b.items
+            if normalize_item_id(iid) not in forbidden_ids and store.get_item_info(iid).name
+        ]
         if names:
             routes.append(f"{'>'.join(names)}({b.win_rate * 100:.1f}%)")
     return routes
@@ -1689,14 +2011,25 @@ def _build_game_start_high_snr_payload(
         "name": hero_name,
         "win_rate": hero_win_rate,
     }
+    match_mode, aram_mod = _resolve_hero_static_meta(raw_my, req, store, hid)
+    if match_mode:
+        hero_static["match_mode"] = match_mode
+    if aram_mod:
+        hero_static["aram_mod"] = aram_mod
 
-    big_data_builds = _build_compact_core_builds(store, hid)
+    aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or [])
+    big_data_builds = _build_compact_core_builds(store, hid, forbidden_ids=aug_forbidden_ids)
     compact_sig_hint = _prune_empty(req.hero_signature_hint) if req.hero_signature_hint else {}
 
     local_top_ids: set[str] = set()
     pipe_local_items: list[str] = []
     my_gold = int(raw_my.get("gold") or 1400)
-    for rec in (req.local_engine_top_items or [])[:3]:
+    eligible_local = [
+        rec
+        for rec in (req.local_engine_top_items or [])
+        if not _is_item_forbidden_by_aug(rec, aug_forbidden_ids, name_to_id)
+    ]
+    for rec in eligible_local[:3]:
         if isinstance(rec, dict) and rec.get("item_id"):
             local_top_ids.add(normalize_item_id(str(rec["item_id"])))
         elif isinstance(rec, str) and "|" in rec:
@@ -1710,6 +2043,9 @@ def _build_game_start_high_snr_payload(
         for a in (req.selected_augments or [])
         if isinstance(a, dict) and str(a.get("id", "")).strip()
     ]
+    selected_special_gs = _filter_selected_special_builds(
+        req.special_augment_builds, req.selected_augments
+    )
     glossary = _build_profile_scoped_glossary(
         req=req,
         store=store,
@@ -1721,6 +2057,8 @@ def _build_game_start_high_snr_payload(
         include_sig_hint=bool(compact_sig_hint),
         is_game_start=True,
         selected_augments=sel_augs_gs,
+        aug_forbidden_ids=aug_forbidden_ids,
+        filtered_special_builds=selected_special_gs,
     )
 
     deduped_allies_raw, _self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -1784,11 +2122,16 @@ def _build_game_start_high_snr_payload(
     data["my_hero"] = my_hero_out
     raw_gs_plan = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
     gs_sel_arch = str(raw_gs_plan.get("selected_archetype") or "").strip().upper()
+    gs_guards = _compact_local_hard_guards(raw_gs_plan)
+    gs_plan_out: dict[str, Any] = {}
     if gs_sel_arch:
-        gs_plan_out: dict[str, Any] = {"selected_archetype": gs_sel_arch}
+        gs_plan_out["selected_archetype"] = gs_sel_arch
         gs_avails = [str(a).strip() for a in (raw_gs_plan.get("available_archetypes") or []) if str(a).strip()][:3]
         if len(gs_avails) >= 2:
             gs_plan_out["available_archetypes"] = gs_avails
+    if gs_guards:
+        gs_plan_out["local_hard_guards"] = gs_guards
+    if gs_plan_out:
         data["committed_build_plan"] = gs_plan_out
     if combo_out:
         data["augment_combo_context"] = combo_out
@@ -1819,10 +2162,18 @@ def _build_midgame_high_snr_payload(
         "name": hero_name,
         "win_rate": hero_win_rate,
     }
+    match_mode, aram_mod = _resolve_hero_static_meta(raw_my, req, store, hid)
+    if match_mode:
+        hero_static["match_mode"] = match_mode
+    if aram_mod:
+        hero_static["aram_mod"] = aram_mod
 
     raw_plan = dict(req.committed_build_plan or {})
     allow_overhaul_val = bool(raw_plan.get("allow_overhaul", False))
-    compact_special_builds = _format_compact_special_builds(req.special_augment_builds or [])
+    selected_special_builds = _filter_selected_special_builds(
+        req.special_augment_builds, req.selected_augments
+    )
+    compact_special_builds = _format_compact_special_builds(selected_special_builds)
 
     # Omit hero_signature_hint when complete_count >= 2 and not allow_overhaul OR when special_augment_builds active
     omit_sig_hint = bool(compact_special_builds) or (
@@ -1830,10 +2181,16 @@ def _build_midgame_high_snr_payload(
     )
     compact_sig_hint = {} if omit_sig_hint else (_prune_empty(req.hero_signature_hint) if req.hero_signature_hint else {})
 
+    aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or [])
     my_gold = int(raw_my.get("gold") or 0)
     local_top_ids: set[str] = set()
     pipe_local_items: list[str] = []
-    for rec in (req.local_engine_top_items or [])[:4]:
+    eligible_local = [
+        rec
+        for rec in (req.local_engine_top_items or [])
+        if not _is_item_forbidden_by_aug(rec, aug_forbidden_ids, name_to_id)
+    ]
+    for rec in eligible_local[:4]:
         if isinstance(rec, dict) and rec.get("item_id"):
             local_top_ids.add(normalize_item_id(str(rec["item_id"])))
         elif isinstance(rec, str) and "|" in rec:
@@ -1853,7 +2210,7 @@ def _build_midgame_high_snr_payload(
         if isinstance(a, dict) and str(a.get("id", "")).strip()
     ]
 
-    big_data_builds = _build_compact_core_builds(store, hid)
+    big_data_builds = _build_compact_core_builds(store, hid, forbidden_ids=aug_forbidden_ids)
     glossary = _build_profile_scoped_glossary(
         req=req,
         store=store,
@@ -1866,6 +2223,8 @@ def _build_midgame_high_snr_payload(
         is_game_start=False,
         owned_raw_ids=owned_raw_ids,
         selected_augments=sel_augs_ids,
+        aug_forbidden_ids=aug_forbidden_ids,
+        filtered_special_builds=selected_special_builds,
     )
 
     deduped_allies_raw, self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -1972,6 +2331,9 @@ def _build_midgame_high_snr_payload(
         swap_compact = _compact_full_build_swap_analysis(raw_plan.get("full_build_swap_analysis"))
         if swap_compact:
             compact_committed_plan["full_build_swap_analysis"] = swap_compact
+        mid_guards = _compact_local_hard_guards(raw_plan)
+        if mid_guards:
+            compact_committed_plan["local_hard_guards"] = mid_guards
 
     # P0-7 + P0-8: Omit augment_combo_context completely when 4/4 augments;
     # otherwise emit compact direction + next_aug_pool (Top 3-4 verified pool+comp candidates)
@@ -2072,7 +2434,7 @@ def build_high_snr_prompt_payload(
     """
     reason = (req.trigger_reason or "").strip().lower()
     if reason == "augment_picking":
-        return build_picker_fast_prompt_payload(req, store, compact_comp=True)
+        return build_picker_fast_prompt_payload(req, store, compact_comp=False)
     if reason == "game_start":
         return _build_game_start_high_snr_payload(req, store)
     return _build_midgame_high_snr_payload(req, store)
@@ -2114,6 +2476,7 @@ def build_coach_prompt_payload(
         "win_rate": hero_win_rate,
     }
 
+    aug_forbidden_ids_legacy = _collect_augment_forbidden_ids(store, req.selected_augments or [])
     big_data_builds: list[dict[str, Any]] = []
     glossary: dict[str, str] = {}
 
@@ -2124,7 +2487,7 @@ def build_coach_prompt_payload(
         if not extracted:
             return
         nid = normalize_item_id(extracted)
-        if not nid or nid in glossary:
+        if not nid or nid in glossary or nid in aug_forbidden_ids_legacy:
             return
         info = store.get_item_info(nid)
         if (not info.name or info.name.startswith("装备#")) and extracted != nid:
@@ -2141,16 +2504,19 @@ def build_coach_prompt_payload(
             for b in store.get_core_builds(hid)[:3]:
                 names = []
                 for iid in b.items:
+                    if normalize_item_id(iid) in aug_forbidden_ids_legacy:
+                        continue
                     _add_glossary_item(iid)
                     names.append(f"{store.get_item_info(iid).name}({normalize_item_id(iid)})")
-                big_data_builds.append(
-                    {
-                        "items": names,
-                        "win_rate": round(b.win_rate, 4),
-                        "pick_rate": round(b.pick_rate, 4),
-                        "games": b.games,
-                    }
-                )
+                if names:
+                    big_data_builds.append(
+                        {
+                            "items": names,
+                            "win_rate": round(b.win_rate, 4),
+                            "pick_rate": round(b.pick_rate, 4),
+                            "games": b.games,
+                        }
+                    )
         for iid in (req.hero_signature_hint or {}).get("starter_items") or []:
             _add_glossary_item(iid)
         for iid in (req.hero_signature_hint or {}).get("signature_items") or []:
@@ -2168,7 +2534,12 @@ def build_coach_prompt_payload(
                 _add_glossary_item(iid)
             for iid in sp.get("core_items") or []:
                 _add_glossary_item(iid)
-        for rec in (req.local_engine_top_items or [])[:4]:
+        eligible_local_legacy = [
+            rec
+            for rec in (req.local_engine_top_items or [])
+            if not _is_item_forbidden_by_aug(rec, aug_forbidden_ids_legacy)
+        ]
+        for rec in eligible_local_legacy[:4]:
             if isinstance(rec, dict):
                 _add_glossary_item(rec.get("item_id", ""))
 
@@ -2301,7 +2672,12 @@ def build_coach_prompt_payload(
                     compact_committed_plan[k] = cleaned_v
 
     compact_local_items: list[dict[str, Any]] = []
-    for rec in (req.local_engine_top_items or [])[:4]:
+    eligible_local_items = [
+        rec
+        for rec in (req.local_engine_top_items or [])
+        if not _is_item_forbidden_by_aug(rec, aug_forbidden_ids_legacy, name_to_id)
+    ]
+    for rec in eligible_local_items[:4]:
         if not isinstance(rec, dict):
             continue
         entry: dict[str, Any] = {}
@@ -2421,6 +2797,11 @@ def build_picker_fast_prompt_payload(
     archetype = str((req.hero_signature_hint or {}).get("archetype") or "").strip()
     if archetype:
         hero_static["archetype"] = archetype
+    match_mode, aram_mod = _resolve_hero_static_meta(raw_my, req, store, hid)
+    if match_mode:
+        hero_static["match_mode"] = match_mode
+    if aram_mod:
+        hero_static["aram_mod"] = aram_mod
 
     _, name_to_id = _canonical_item_lookup(store) if (store is not None and store.static.items) else ({}, {})
     my_items_clean = _clean_item_names(raw_my.get("items"))
@@ -2471,13 +2852,25 @@ def build_picker_fast_prompt_payload(
         if cleaned_card:
             offered_compact.append(cleaned_card)
 
+    raw_combo = req.augment_combo_context or {}
     combo_compact = _compact_augment_combo_context(
-        req.augment_combo_context or {},
+        raw_combo,
         trigger_reason="augment_picking",
         has_offered=bool(offered_compact),
     )
 
-    special_compact = _format_compact_special_builds(req.special_augment_builds or [])
+    selected_special_picker = _filter_selected_special_builds(
+        req.special_augment_builds, req.selected_augments
+    )
+    special_compact = _format_compact_special_builds(selected_special_picker)
+
+    reroll_advise: bool | None = None
+    if isinstance(raw_combo, dict) and "local_reroll_advise" in raw_combo and raw_combo.get("local_reroll_advise") is not None:
+        reroll_advise = bool(raw_combo.get("local_reroll_advise"))
+    elif getattr(req, "local_reroll_advise", None) is not None:
+        reroll_advise = bool(getattr(req, "local_reroll_advise"))
+    elif "local_reroll_advise" in raw_my and raw_my.get("local_reroll_advise") is not None:
+        reroll_advise = bool(raw_my.get("local_reroll_advise"))
 
     raw_plan = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
     plan_compact: dict[str, Any] = {}
@@ -2512,15 +2905,22 @@ def build_picker_fast_prompt_payload(
         is_game_start=False,
     )
 
+    def _format_picker_champ(entry: dict[str, Any]) -> str:
+        nm = str(entry.get("champion") or entry.get("name") or "").strip()
+        if not nm:
+            return ""
+        mod = _resolve_roster_aram_mod(entry, store)
+        return f"{nm}({mod})" if mod else nm
+
     enemy_champs = [
-        str(e.get("champion") or e.get("name") or "").strip()
-        for e in (req.enemies or [])
-        if isinstance(e, dict) and str(e.get("champion") or e.get("name") or "").strip()
+        disp
+        for disp in (_format_picker_champ(e) for e in (req.enemies or []) if isinstance(e, dict))
+        if disp
     ][:5]
     ally_champs = [
-        str(a.get("champion") or a.get("name") or "").strip()
-        for a in deduped_allies
-        if isinstance(a, dict) and str(a.get("champion") or a.get("name") or "").strip()
+        disp
+        for disp in (_format_picker_champ(a) for a in deduped_allies if isinstance(a, dict))
+        if disp
     ][:4]
     threats = [str(t).strip() for t in (req.threat_summary or []) if str(t).strip()][:6]
 
@@ -2533,6 +2933,8 @@ def build_picker_fast_prompt_payload(
         data["my_hero"] = my_compact
     data["selected_augments"] = selected_compact
     data["offered_augments"] = offered_compact
+    if reroll_advise is not None:
+        data["local_reroll_advise"] = reroll_advise
     if combo_compact:
         data["augment_combo_context"] = combo_compact
     if special_compact:
@@ -2660,6 +3062,44 @@ def ground_coach_advice(
         for a in (req.selected_augments or [])
         if isinstance(a, dict) and str(a.get("id", "")).strip()
     ]
+    aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or [])
+    raw_local_guards = (req.committed_build_plan or {}).get("local_hard_guards")
+    local_guards: dict[str, Any] = raw_local_guards if isinstance(raw_local_guards, dict) else {}
+    for raw_fg in local_guards.get("forbid_augment_items") or ():
+        fg_tok = _extract_item_id_token(raw_fg)
+        if fg_tok:
+            aug_forbidden_ids.add(normalize_item_id(fg_tok))
+
+    forbid_slot1_set: set[str] = set(SLOT1_HARD_LATE_AMPLIFIER_IDS | {"3135", "3036"})
+    for raw_fs in local_guards.get("forbid_slot1") or ():
+        fs_tok = _extract_item_id_token(raw_fs)
+        if fs_tok:
+            forbid_slot1_set.add(normalize_item_id(fs_tok))
+
+    raw_warmog_gap = local_guards.get("warmog_hp_gap")
+    warmog_hp_gap = 0
+    if raw_warmog_gap is not None and not isinstance(raw_warmog_gap, bool):
+        try:
+            warmog_hp_gap = max(0, int(raw_warmog_gap))
+        except (TypeError, ValueError):
+            warmog_hp_gap = 0
+
+    def _resolve_guard_nid(item_id_str: str, item_name_str: str) -> str:
+        tok = _extract_item_id_token(item_id_str)
+        if tok and tok.isdigit():
+            return normalize_item_id(tok)
+        clean_nm = _PAREN_ITEM_ID_RE.sub("", str(item_name_str or "")).strip()
+        clean_nm = _ITEM_NICKNAME_ALIASES.get(clean_nm, clean_nm)
+        for cand_nm in (item_name_str, clean_nm):
+            if not cand_nm:
+                continue
+            if cand_nm in _GUARD_FALLBACK_NAME_TO_ID:
+                return _GUARD_FALLBACK_NAME_TO_ID[cand_nm]
+            if cand_nm in _SPECIAL_EXCLUSION_NAME_TO_ID:
+                return normalize_item_id(_SPECIAL_EXCLUSION_NAME_TO_ID[cand_nm])
+            if cand_nm in name_to_id:
+                return normalize_item_id(name_to_id[cand_nm])
+        return ""
 
     # Resolve owned complete items so Gemini can never recommend finishing an already-owned completed item
     owned_complete_norm: set[str] = set()
@@ -2757,6 +3197,11 @@ def ground_coach_advice(
         if (canon_id and canon_id in owned_complete_norm) or (canon_name in owned_complete_names):
             already_owned_blocked += 1
             continue
+        guard_nid = _resolve_guard_nid(canon_id or raw_id, canon_name)
+        if aug_forbidden_ids and guard_nid and guard_nid in aug_forbidden_ids:
+            mutually_exclusive_blocked += 1
+            logger.debug("Dropping augment-forbidden Gemini item: %s (%s)", canon_name, guard_nid)
+            continue
         priority_str = str(it.get("priority") or ("下件必出" if not grounded_items else "次选")).strip()
         reason_str = str(it.get("reason", "")).strip()
         if inv_full_build and canon_id not in ELIXIR_IDS and not _is_explicit_swap_item(priority_str, reason_str):
@@ -2801,13 +3246,26 @@ def ground_coach_advice(
             )
         )
 
+    reason_norm = (req.trigger_reason or "").strip().lower()
+    while grounded_items:
+        head_nid = _resolve_guard_nid(grounded_items[0].item_id, grounded_items[0].name)
+        if len(owned_complete_norm) == 0 and head_nid and head_nid in forbid_slot1_set:
+            grounded_items.pop(0)
+            invalid_route_blocked += 1
+            continue
+        if warmog_hp_gap > 0 and "3083" not in owned_complete_norm and head_nid == "3083":
+            grounded_items.pop(0)
+            invalid_route_blocked += 1
+            continue
+        break
+
     buy_now_out = str(raw_json.get("buy_now", "")).strip()
     if inv_full_build and grounded_items and _is_explicit_swap_item(grounded_items[0].priority, grounded_items[0].reason):
         # Preserve explicit swap copy ("卖【X】→换【Y】：理由") & buy_now_out verbatim without clipping/overwriting.
         if not buy_now_out:
             r0 = grounded_items[0].reason
             buy_now_out = r0 if ("卖" in r0 or "换" in r0) else f"卖旧换【{grounded_items[0].name}】"
-    elif inv_full_build and not grounded_items:
+    elif inv_full_build and not grounded_items and not (reason_norm == "augment_picking" and not raw_json.get("next_items")):
         grounded_items.append(
             CoachAdviceItem(
                 item_id=default_elixir_id,
@@ -2873,6 +3331,10 @@ def ground_coach_advice(
             if s in owned_complete_names:
                 already_owned_blocked += 1
                 continue
+            path_guard_nid = _resolve_guard_nid(cid or pipe_id, s)
+            if aug_forbidden_ids and path_guard_nid and path_guard_nid in aug_forbidden_ids:
+                mutually_exclusive_blocked += 1
+                continue
             excl_path_id = normalize_exclusion_item_id(cid) or _resolve_single_owned_item_id(s, name_to_id)
             if excl_path_id and resolved_owned_raw_ids and ex_db.is_mutually_exclusive_with_owned(
                 excl_path_id,
@@ -2900,6 +3362,17 @@ def ground_coach_advice(
             build_path.append(s)
             if excl_path_id:
                 accepted_path_ids.append(excl_path_id)
+        while build_path:
+            head_path_nid = _resolve_guard_nid("", build_path[0])
+            if len(owned_complete_norm) == 0 and head_path_nid and head_path_nid in forbid_slot1_set:
+                build_path.pop(0)
+                invalid_route_blocked += 1
+                continue
+            if warmog_hp_gap > 0 and "3083" not in owned_complete_norm and head_path_nid == "3083":
+                build_path.pop(0)
+                invalid_route_blocked += 1
+                continue
+            break
     else:
         for step in raw_build_path:
             if str(step).strip():
@@ -2930,9 +3403,18 @@ def ground_coach_advice(
 
     raw_next_goal = raw_json.get("next_augment_goal")
     next_aug_goal = "" if raw_next_goal is None else str(raw_next_goal).strip()
-    reason_norm = (req.trigger_reason or "").strip().lower()
     if len(req.selected_augments or []) >= 4 or reason_norm == "augment_picking" or bool(req.offered_augments):
         next_aug_goal = ""
+
+    raw_action = "" if raw_json.get("action") is None else str(raw_json.get("action")).strip()
+    norm_action = raw_action.lower() if raw_action.lower() in ("pick", "reroll") else raw_action
+    raw_swap_sell = raw_json.get("swap_sell_id")
+    swap_sell_id = "" if raw_swap_sell is None else str(raw_swap_sell).strip()
+    offered_card_ids = tuple(
+        str(c.get("id") or "").strip()
+        for c in (req.offered_augments or [])
+        if isinstance(c, dict) and str(c.get("id") or "").strip()
+    )
 
     return CoachAdvicePayload(
         request_id=req.request_id,
@@ -2945,6 +3427,10 @@ def ground_coach_advice(
         source=f"Gemini ({model} · {thinking_level})",
         opening_brief=normalize_opening_brief(raw_json.get("opening_brief")),
         next_augment_goal=next_aug_goal,
+        pick_slot=_parse_pick_slot(raw_json.get("pick_slot")),
+        action=norm_action,
+        swap_sell_id=swap_sell_id,
+        offered_card_ids=offered_card_ids,
     )
 
 
@@ -3205,12 +3691,11 @@ class GeminiCoachClient:
         )
         if eff_thinking == "minimal" and _is_model_cached_no_minimal(eff_model):
             eff_thinking = "low"
+        sys_instruction, response_schema = select_prompt_and_schema(req.trigger_reason)
         if is_picker_fast:
-            prompt_obj = build_picker_fast_prompt_payload(req, store, compact_comp=True)
-            sys_instruction = PICKER_FAST_SYSTEM_INSTRUCTION
+            prompt_obj = build_picker_fast_prompt_payload(req, store, compact_comp=False)
         else:
             prompt_obj = build_high_snr_prompt_payload(req, store)
-            sys_instruction = COACH_SYSTEM_INSTRUCTION
         prompt_text = (
             "据以下对局JSON按Schema返回唯一JSON：\n"
             + json.dumps(prompt_obj, ensure_ascii=False, separators=(",", ":"))
@@ -3235,7 +3720,7 @@ class GeminiCoachClient:
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": COACH_RESPONSE_SCHEMA,
+                "schema": response_schema,
             },
             "store": False,
             "timeout": req_timeout_s,
@@ -3400,6 +3885,7 @@ _PREEMPTABLE_INFLIGHT_TRIGGERS: frozenset[str] = frozenset(
 _PREEMPTIVE_NEW_TRIGGERS: frozenset[str] = frozenset(
     {"augment_selected", "manual_f6"}
 )
+_COACH_LANE_PRIORITY: tuple[str, ...] = ("picker", "opening", "midgame")
 
 
 @dataclass
@@ -3412,6 +3898,7 @@ class _PendingGeminiJob:
     adaptive_thinking: bool
     proxy_url: str
     gen: int = 0
+    lane: str = ""
     fast_picker_model: str = ""
     use_fast_picker_payload: bool | None = None
     fast_death: bool = False
@@ -3421,11 +3908,12 @@ class _PendingGeminiJob:
 class _InFlightGeminiJob:
     gen: int
     req: CoachRequestPayload
+    lane: str = ""
     cancelled: bool = False
 
 
 class GeminiCoachWorker:
-    """Up-to-2-concurrency cancellable latest-wins executor preventing head-of-line blocking."""
+    """Up-to-2-concurrency 3-lane cancellable latest-wins executor preventing head-of-line blocking."""
 
     def __init__(
         self,
@@ -3442,6 +3930,9 @@ class GeminiCoachWorker:
         self._client = client or GeminiCoachClient()
         self._max_workers = max(1, min(4, int(max_workers)))
         self._cond = threading.Condition()
+        self._pending_by_lane: dict[str, _PendingGeminiJob] = {}
+        self._latest_id_by_lane: dict[str, str] = {}
+        self._latest_gen_by_lane: dict[str, int] = {}
         self._pending: _PendingGeminiJob | None = None
         self._active_jobs: dict[int, _InFlightGeminiJob] = {}
         self._generation: int = 0
@@ -3461,11 +3952,23 @@ class GeminiCoachWorker:
             self._threads.append(t)
         self._thread = self._threads[0]
 
+    def _sync_legacy_pending_locked(self) -> None:
+        nxt = self._peek_next_pending_locked()
+        self._pending = nxt[1] if nxt is not None else None
+
+    def _peek_next_pending_locked(self) -> tuple[str, _PendingGeminiJob] | None:
+        for lane in _COACH_LANE_PRIORITY:
+            if lane in self._pending_by_lane:
+                return lane, self._pending_by_lane[lane]
+        for lane, job in self._pending_by_lane.items():
+            return lane, job
+        return None
+
     @property
     def is_busy(self) -> bool:
         with self._cond:
             has_live_active = any(not j.cancelled for j in self._active_jobs.values())
-            return has_live_active or (self._pending is not None)
+            return has_live_active or bool(self._pending_by_lane)
 
     @property
     def active_count(self) -> int:
@@ -3478,27 +3981,27 @@ class GeminiCoachWorker:
         if not target:
             return False
         with self._cond:
-            if (
-                self._pending is not None
-                and (self._pending.req.trigger_reason or "").strip().lower() == target
-            ):
-                return True
+            for p_job in self._pending_by_lane.values():
+                if (p_job.req.trigger_reason or "").strip().lower() == target:
+                    return True
             return any(
                 not j.cancelled and (j.req.trigger_reason or "").strip().lower() == target
                 for j in self._active_jobs.values()
             )
 
     def _can_dispatch_pending_locked(self) -> bool:
-        if self._pending is None:
+        nxt = self._peek_next_pending_locked()
+        if nxt is None:
             return False
+        pending_lane, pending_job = nxt
         active_n = len(self._active_jobs)
         if active_n == 0:
             return True
         if active_n >= self._max_workers:
             return False
-        # Allow a 2nd concurrent thread immediately when active job(s) are cancelled or
-        # preemptable (e.g. dying augment_picking / pre_death_warmup), OR when a high-priority
-        # trigger (augment_selected / manual_f6) arrives so it never stalls behind a slow call.
+        # Allow a 2nd concurrent thread immediately when active job(s) are cancelled,
+        # preemptable, in a different lane (no head-of-line blocking across opening/picker/midgame),
+        # OR when a high-priority trigger (augment_selected / manual_f6) arrives.
         if all(j.cancelled for j in self._active_jobs.values()):
             return True
         if all(
@@ -3506,7 +4009,9 @@ class GeminiCoachWorker:
             for j in self._active_jobs.values()
         ):
             return True
-        pending_trig = (self._pending.req.trigger_reason or "").strip().lower()
+        if all(j.lane != pending_lane for j in self._active_jobs.values()):
+            return True
+        pending_trig = (pending_job.req.trigger_reason or "").strip().lower()
         if pending_trig in _PREEMPTIVE_NEW_TRIGGERS:
             return True
         return False
@@ -3525,12 +4030,15 @@ class GeminiCoachWorker:
         use_fast_picker_payload: bool | None = None,
         fast_death: bool = False,
     ) -> None:
-        """Queue request overwriting any unstarted older snapshot and bumping generation."""
+        """Queue request within its trigger lane, overwriting any unstarted older snapshot in that lane."""
+        lane = coach_request_lane(req.trigger_reason)
         with self._cond:
             self._generation += 1
             gen = self._generation
             self._latest_submitted_id = req.request_id
-            self._pending = _PendingGeminiJob(
+            self._latest_id_by_lane[lane] = req.request_id
+            self._latest_gen_by_lane[lane] = gen
+            self._pending_by_lane[lane] = _PendingGeminiJob(
                 req=req,
                 store=store,
                 api_key=api_key,
@@ -3539,10 +4047,12 @@ class GeminiCoachWorker:
                 adaptive_thinking=adaptive_thinking,
                 proxy_url=proxy_url,
                 gen=gen,
+                lane=lane,
                 fast_picker_model=fast_picker_model,
                 use_fast_picker_payload=use_fast_picker_payload,
                 fast_death=fast_death,
             )
+            self._sync_legacy_pending_locked()
             self._cond.notify_all()
 
     def cancel_pending(self, trigger_reasons: set[str] | None = None) -> int:
@@ -3558,10 +4068,13 @@ class GeminiCoachWorker:
         )
         with self._cond:
             cancelled_count = 0
-            if self._pending is not None:
-                p_trig = (self._pending.req.trigger_reason or "").strip().lower()
+            affected_lanes: set[str] = set()
+            for lane, p_job in list(self._pending_by_lane.items()):
+                p_trig = (p_job.req.trigger_reason or "").strip().lower()
                 if norm_reasons is None or p_trig in norm_reasons:
-                    self._pending = None
+                    self._pending_by_lane.pop(lane, None)
+                    self._latest_id_by_lane[lane] = ""
+                    affected_lanes.add(lane)
                     cancelled_count += 1
             for active in self._active_jobs.values():
                 if active.cancelled:
@@ -3569,19 +4082,31 @@ class GeminiCoachWorker:
                 a_trig = (active.req.trigger_reason or "").strip().lower()
                 if norm_reasons is None or a_trig in norm_reasons:
                     active.cancelled = True
+                    a_lane = active.lane or coach_request_lane(active.req.trigger_reason)
+                    self._latest_id_by_lane[a_lane] = ""
+                    affected_lanes.add(a_lane)
                     cancelled_count += 1
             if cancelled_count > 0:
                 self._generation += 1
+                for lane in affected_lanes:
+                    self._latest_gen_by_lane[lane] = self._generation
+                if norm_reasons is None:
+                    self._latest_submitted_id = ""
+                self._sync_legacy_pending_locked()
                 self._cond.notify_all()
             return cancelled_count
 
     def stop(self) -> None:
         with self._cond:
             self._stopped = True
+            self._pending_by_lane.clear()
+            self._latest_id_by_lane.clear()
             self._pending = None
             for active in self._active_jobs.values():
                 active.cancelled = True
             self._generation += 1
+            for lane in list(self._latest_gen_by_lane.keys()):
+                self._latest_gen_by_lane[lane] = self._generation
             self._cond.notify_all()
         deadline = time.monotonic() + 1.5
         for t in self._threads:
@@ -3597,11 +4122,14 @@ class GeminiCoachWorker:
                     self._cond.wait(timeout=1.0)
                 if self._stopped:
                     return
-                job = self._pending
-                self._pending = None
-                if job is None:
+                nxt = self._peek_next_pending_locked()
+                if nxt is None:
+                    self._sync_legacy_pending_locked()
                     continue
-                in_flight = _InFlightGeminiJob(gen=job.gen, req=job.req)
+                job_lane, job = nxt
+                self._pending_by_lane.pop(job_lane, None)
+                self._sync_legacy_pending_locked()
+                in_flight = _InFlightGeminiJob(gen=job.gen, req=job.req, lane=job_lane)
                 self._active_jobs[job.gen] = in_flight
 
             advise_kwargs: dict[str, Any] = {
@@ -3625,8 +4153,8 @@ class GeminiCoachWorker:
                     stopped = self._stopped
                     superseded = (
                         in_flight.cancelled
-                        or job.gen != self._generation
-                        or job.req.request_id != self._latest_submitted_id
+                        or job.gen != self._latest_gen_by_lane.get(job_lane, 0)
+                        or job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                     )
                     self._cond.notify_all()
                 if not superseded or self.last_stats is None:
@@ -3635,9 +4163,10 @@ class GeminiCoachWorker:
                     self.last_error = ""
                 if superseded:
                     logger.info(
-                        "Dropping superseded Gemini advice for %s (trigger=%s)",
+                        "Dropping superseded Gemini advice for %s (trigger=%s, lane=%s)",
                         job.req.request_id,
                         job.req.trigger_reason,
+                        job_lane,
                     )
                     if not stopped and self._on_superseded is not None:
                         try:
@@ -3653,8 +4182,8 @@ class GeminiCoachWorker:
                     stopped = self._stopped
                     superseded = (
                         in_flight.cancelled
-                        or job.gen != self._generation
-                        or job.req.request_id != self._latest_submitted_id
+                        or job.gen != self._latest_gen_by_lane.get(job_lane, 0)
+                        or job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                     )
                     self._cond.notify_all()
                 err_msg = f"{type(exc).__name__}: {exc}"

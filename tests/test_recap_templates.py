@@ -183,12 +183,13 @@ def test_all_four_templates_render_distinctly_and_safely(tmp_path: Path) -> None
         _assert_no_web_orange(img)
         rendered_full[tpl_id] = img
 
-        # Legacy ai_highlight must NEVER leak into any template
+        # P2-5 P0-3: non-empty ai_highlight renders compact Hextech callout on all 4 templates without web-orange
         with_ai = render_match_recap_image(
             MatchRecapData(**{**full_data.__dict__, "ai_highlight": "不应出现的废弃AI文本框"}),
             template=tpl_id,
         )
-        assert with_ai.bits().tobytes() == img.bits().tobytes()
+        assert with_ai.bits().tobytes() != img.bits().tobytes()
+        _assert_no_web_orange(with_ai)
 
         # Skin splash backdrop produces clearly visible difference in all 4 templates
         img_no_splash = render_match_recap_image(no_splash_data, template=tpl_id)

@@ -2387,7 +2387,23 @@ class LookupWindow(QWidget):
         chk_grid.addWidget(self.coach_auto_chk, 1, 1)
         chk_grid.addWidget(self.auto_first_prismatic_chk, 2, 0)
         chk_grid.addWidget(self.smart_picker_gate_chk, 2, 1)
-        chk_grid.addWidget(self.telemetry_chk, 3, 0)
+
+        tel_row = QHBoxLayout()
+        tel_row.setContentsMargins(0, 0, 0, 0)
+        tel_row.setSpacing(6)
+        self.view_agreement_btn = QPushButton("《用户协议》")
+        self.view_agreement_btn.setFlat(True)
+        self.view_agreement_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_agreement_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #0AC8B9; "
+            "font-size: 11px; text-decoration: underline; padding: 0px 2px; }"
+            "QPushButton:hover { color: #7CF8EE; }"
+        )
+        self.view_agreement_btn.clicked.connect(self._open_user_agreement_dialog)
+        tel_row.addWidget(self.telemetry_chk)
+        tel_row.addWidget(self.view_agreement_btn)
+        tel_row.addStretch(1)
+        chk_grid.addLayout(tel_row, 3, 0)
         chk_grid.addWidget(self.screen_recording_chk, 4, 0)
 
         # P0-3: Compact Data Band Mode Selector in unused chk_grid cell (3, 1) to preserve 940x610 vertical budget
@@ -2838,6 +2854,11 @@ class LookupWindow(QWidget):
             self.locale_ocr_hint_lbl.setToolTip(summary or short_txt)
         if hasattr(self, "install_tw_ocr_btn") and self.install_tw_ocr_btn is not None:
             self.install_tw_ocr_btn.setVisible(bool(loc == "zh_tw" and info.get("can_install_tw")))
+
+    def _open_user_agreement_dialog(self) -> None:
+        from hex_helper.ui.account_dialogs import UserAgreementDialog
+
+        UserAgreementDialog(self).exec()
 
     def _install_tw_ocr_clicked(self) -> None:
         ok, msg = trigger_install_ocr_pack("zh-TW")

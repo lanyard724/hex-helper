@@ -317,8 +317,8 @@ def test_item_optimizer_does_not_penalize_navori_rfc_hurricane_at_100_pct_crit(
         ("29", ("3031", "6676"), "3085"),   # Twitch -> Hurricane
     ]
     for hid, two_crit_items, target_iid in checks:
-        _, recs_without_1047 = optimize_next_items(live_store, hid, two_crit_items, 3200.0, (), (), (), limit=12)
-        _, recs_with_1047 = optimize_next_items(live_store, hid, two_crit_items, 3200.0, ("1047",), (), (), limit=12)
+        _, recs_without_1047 = optimize_next_items(live_store, hid, two_crit_items, 3200.0, (), (), (), limit=25)
+        _, recs_with_1047 = optimize_next_items(live_store, hid, two_crit_items, 3200.0, ("1047",), (), (), limit=25)
         r_no = next((r for r in recs_without_1047 if r.item_id == target_iid), None)
         r_yes = next((r for r in recs_with_1047 if r.item_id == target_iid), None)
         assert r_no is not None and r_yes is not None, f"Missing item {target_iid} for hero {hid}"

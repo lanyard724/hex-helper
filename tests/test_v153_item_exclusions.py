@@ -178,7 +178,7 @@ def test_bundled_exclusion_db_schema_and_groups() -> None:
     for gid in ("last_whisper", "void_pen", "cleave", "lifeline", "immolate", "spellblade", "annul", "tear_unstacked"):
         assert db.get_group(gid) is not None
 
-    assert db.get_group("tear_unstacked").enforce_in_plan is False  # type: ignore[union-attr]
+    assert db.get_group("tear_unstacked").enforce_in_plan is True  # type: ignore[union-attr]
     lifeline = db.get_group("lifeline")
     assert lifeline is not None
     assert {"2525", "3003", "3040", "3053", "3155", "3156", "6673"}.issubset(lifeline.items)
@@ -241,7 +241,8 @@ def test_exclusion_core_groups_components_evolved_tears_and_quests(tmp_path: Pat
     for lifeline_other in ("3053", "3156", "6673", "2525"):
         assert db.is_mutually_exclusive_with_owned(lifeline_other, ["3040"], store=store)
 
-    assert not db.are_mutually_exclusive_in_plan("3003", "3119", store=store)
+    assert db.are_mutually_exclusive_in_plan("3003", "3119", store=store) is True
+    assert not db.are_mutually_exclusive_in_plan("3040", "3119", store=store)
     assert db.are_mutually_exclusive_in_plan("3036", "3033", store=store)
 
     # 5) Quest exemptions: 2141 (终极九头蛇) & 1361 (艾卡西亚的陷落)

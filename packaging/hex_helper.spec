@@ -61,6 +61,9 @@ hiddenimports = [
     "hex_helper.game.lol_locator",
     "hex_helper.data.locale_pack",
     "hex_helper.data.locale_catalog_data",
+    "hex_helper.aram_elo",
+    "hex_helper.aram_elo.engine",
+    "hex_helper.aram_elo.protocol",
 ]
 
 winrt_datas, winrt_bins, winrt_hidden = collect_all("winrt")

@@ -786,6 +786,20 @@ class AugmentPickerDetector:
             else:
                 clusters.append((cx, card))
 
+        # Deduplicate clusters sharing the same augment_id (keep highest confidence; tie-break leftmost)
+        if len(clusters) > 1:
+            best_by_id: dict[str, tuple[int, float, DetectedCard]] = {}
+            for idx, (cx, card) in enumerate(clusters):
+                aid = card.augment.augment_id
+                prev = best_by_id.get(aid)
+                if prev is None or card.confidence > prev[2].confidence:
+                    best_by_id[aid] = (idx, cx, card)
+            if len(best_by_id) < len(clusters):
+                clusters = [
+                    (cx, card)
+                    for _idx, cx, card in sorted(best_by_id.values(), key=lambda item: item[0])
+                ]
+
         # Cap spurious extra hits > 4 by keeping the 4 highest-confidence clusters in left-to-right order
         if len(clusters) > 4:
             top4 = sorted(clusters, key=lambda item: item[1].confidence, reverse=True)[:4]
@@ -974,10 +988,7 @@ class AugmentPickerDetector:
                         }
                 continue
 
-            rel_x = mline.cx / max(1, band_w)
-            if match.augment.augment_id in existing_ids and not self._in_slot_core(
-                rel_x, missing_slot, total_slots=total_slots
-            ):
+            if match.augment.augment_id in existing_ids:
                 continue
 
             screen_box = (

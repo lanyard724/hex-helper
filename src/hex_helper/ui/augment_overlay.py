@@ -28,6 +28,8 @@ class AugmentBadgeRenderItem:
     unified: UnifiedAugmentDecision | None = None
     destiny_hint: str = ""
     destiny_warning: str = ""
+    ai_recommended: bool = False
+    ai_downgraded_local_best: bool = False
 
 
 def _compact_sample_text(score: AugmentScore) -> str:
@@ -48,21 +50,26 @@ class _SingleBadgeCard(QFrame):
         card_width: int = 258,
     ) -> None:
         super().__init__()
-        self._is_best = item.is_best
+        self._is_best = bool(item.ai_recommended or (item.is_best and not item.ai_downgraded_local_best))
         self._sheen_t: float = -0.35
         self._sheen_anim: QVariantAnimation | None = None
         u = item.unified
 
         self.setObjectName("PanelRoot")
-        if u is not None and u.overridden_by_combo:
+        if item.ai_recommended or (u is not None and u.overridden_by_combo):
             self.setStyleSheet(
                 "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
                 "border: 2px solid #0AC8B9; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
             )
-        elif item.is_best:
+        elif item.is_best and not item.ai_downgraded_local_best:
             self.setStyleSheet(
                 "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
                 "border: 2px solid #C89B3C; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
+            )
+        elif item.ai_downgraded_local_best:
+            self.setStyleSheet(
+                "QFrame#PanelRoot { background-color: rgba(1, 10, 19, 238); "
+                "border: 1px solid #785A28; border-top: 2px solid #C89B3C; border-radius: 2px; }"
             )
         else:
             rarity_color = RARITY_COLORS.get(item.score.rarity, ("#785A28", ""))[0]
@@ -91,7 +98,33 @@ class _SingleBadgeCard(QFrame):
         # Anchor 1 (Top row): Tier + HexScore on left, Shift Pill (or compact delta) on right
         top = QHBoxLayout()
         top.setSpacing(2 if compact else (3 if narrow_top else 4))
-        if u is not None and u.overridden_by_combo:
+        if item.ai_recommended:
+            tier_text = "◈AI首选" if ultra_compact else "◈ AI 对位首选"
+            t_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
+            t_fs = "9px" if compact else "11px"
+            t_lbl = QLabel(tier_text)
+            t_lbl.setStyleSheet(
+                "background-color: rgba(10, 200, 185, 42); border: 1px solid #0AC8B9; "
+                f"border-radius: 2px; padding: {t_pad}; color: #F0E6D2; "
+                f"font-weight: bold; font-size: {t_fs};"
+            )
+        elif item.ai_downgraded_local_best:
+            tier_text = f"{item.score.tier} 本地高胜" if compact else "本地数据高胜率"
+            t_lbl = QLabel(tier_text)
+            t_qss = (
+                "background-color: rgba(48, 36, 16, 210); border: 1px solid #785A28; "
+                "border-radius: 2px; color: #C8AA6E; font-weight: bold;"
+            )
+            if ultra_compact:
+                t_qss = f"{t_qss} padding: 1px 2px; font-size: 9px;"
+            elif compact:
+                t_qss = f"{t_qss} padding: 1px 3px; font-size: 10px;"
+            elif narrow_top:
+                t_qss = f"{t_qss} padding: 1px 4px; font-size: 10px;"
+            else:
+                t_qss = f"{t_qss} padding: 1px 5px; font-size: 11px;"
+            t_lbl.setStyleSheet(t_qss)
+        elif u is not None and u.overridden_by_combo:
             tier_text = "◈反超首选" if ultra_compact else ("◈ 反超首选" if narrow_top else "◈ 联动反超首选")
             t_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
             t_fs = "9px" if compact else "11px"
@@ -120,7 +153,7 @@ class _SingleBadgeCard(QFrame):
         if u is not None and item.score.games >= 30:
             hs_color = (
                 "#F0E6D2"
-                if (item.is_best or u.final_hex_score >= 78.0)
+                if (item.ai_recommended or (item.is_best and not item.ai_downgraded_local_best) or u.final_hex_score >= 78.0)
                 else ("#FCA5A5" if u.final_hex_score < 45.0 else "#C8AA6E")
             )
             hs_text = f"{u.final_hex_score:.1f}" if ultra_compact else f"{u.final_hex_score:.1f}分"
@@ -275,7 +308,7 @@ class _SingleBadgeCard(QFrame):
             u_lbl.setStyleSheet("border: none; background: transparent; color: #FDBA74; font-size: 11px;")
             lay.addWidget(u_lbl)
 
-        if item.is_best and animate_sheen:
+        if self._is_best and animate_sheen:
             anim = QVariantAnimation(self)
             anim.setDuration(460)
             anim.setStartValue(-0.35)
@@ -412,6 +445,8 @@ class AugmentBadgesOverlay(QWidget):
                     it.uncertain,
                     it.archetype_hint,
                     it.is_transmute,
+                    bool(it.ai_recommended),
+                    bool(it.ai_downgraded_local_best),
                     (
                         round(it.unified.final_hex_score, 1),
                         it.unified.shift_kind,
@@ -482,7 +517,17 @@ class AugmentBadgesOverlay(QWidget):
         is_gate_saved = False
         show_shimmer = False
         if coach_augment_tip:
-            banner_text = f"◈ AI 参谋：{coach_augment_tip}"
+            tip_clean = coach_augment_tip.strip()
+            is_reroll_warn = bool(
+                tip_clean.startswith("🎲")
+                or ("骰子" in tip_clean)
+                or ("建议刷新" in tip_clean)
+            )
+            if is_reroll_warn:
+                body = tip_clean.lstrip("🎲").strip() or tip_clean
+                banner_text = f"🎲 AI 参谋：{body}"
+            else:
+                banner_text = f"◈ AI 参谋：{coach_augment_tip}"
         elif reroll_banner:
             banner_text = f"🎲 {reroll_banner}" + ("  ·  AI 复核中…" if coach_pending else "")
             is_reroll_warn = True

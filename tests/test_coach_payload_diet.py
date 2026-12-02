@@ -367,7 +367,8 @@ def test_augment_picking_route_includes_crit_chance_pct_and_comp_summary(tmp_pat
     p_route1 = build_high_snr_prompt_payload(req_crit, store)
     assert p_route1["my_hero"]["crit_chance_pct"] == 100
     assert "comp_summary" in p_route1 and "蒙多医生" in p_route1["comp_summary"]
-    assert "enemy_champs" not in p_route1  # replaced by 1-line comp_summary in Route 1!
+    assert "enemy_champs" in p_route1 and "蒙多医生" in p_route1["enemy_champs"]
+    assert "ally_champs" in p_route1 and "斯卡纳" in p_route1["ally_champs"]
     assert "item_glossary" not in p_route1
 
     # 2) Crit == 0 (Lux with AP items) -> crit_chance_pct MUST be omitted
@@ -383,6 +384,7 @@ def test_augment_picking_route_includes_crit_chance_pct_and_comp_summary(tmp_pat
     p_zero = build_picker_fast_prompt_payload(req_zero, store, compact_comp=True)
     assert "crit_chance_pct" not in p_zero["my_hero"]
     assert "comp_summary" in p_zero
+    assert "enemy_champs" not in p_zero
 
 
 def test_p07_next_aug_pool_under_4_vs_full_4_and_grounding_and_protocol(tmp_path: Path) -> None:
@@ -654,7 +656,10 @@ def test_dual_end_system_instruction_schema_and_gateway_sync(tmp_path: Path) -> 
         assert '"3165":' not in sent_user_msg  # Morello pruned on Tank
         assert '"2138":' not in sent_user_msg  # Elixir pruned while building
         assert '"augment_combo_context":' not in sent_user_msg  # 4/4 augments omitted
-        assert '{"augment_pick_advice"' in ds_sent[0]["messages"][0]["content"]  # DeepSeek gets JSON schema footer
+        ds_sys = ds_sent[0]["messages"][0]["content"]
+        assert "仅输出合法JSON" in ds_sys  # DeepSeek gets MIDGAME JSON schema footer
+        assert '"next_items":' in ds_sys
+        assert '"swap_sell_id":' in ds_sys
     finally:
         gw.close()
 

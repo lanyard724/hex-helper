@@ -319,7 +319,7 @@
       "archetype": "蓝量转海量生命法坦流",
       "mechanic": "按最大法力值比例获得巨额额外最大生命值",
       "transformative": true,
-      "allow_off_profile": true,
+      "allow_off_profile": false,
       "shifts_profile": "",
       "boost": 4.4,
       "core_items": [
@@ -340,7 +340,59 @@
       ],
       "penalize_tags": [],
       "avoid_note": "时光+炽天使/凛冬之临+冰心可白嫖上千血量，法坦容错拉满",
-      "playstyle_tip": "多出带蓝量与抗性的装备，靠超高血条顶前排打持续输出"
+      "playstyle_tip": "多出带蓝量与抗性的装备，靠超高血条顶前排打持续输出",
+      "profile_overrides": {
+        "AD": {
+          "allow_off_profile": false,
+          "core_items": [
+            "3004"
+          ],
+          "force_items": [],
+          "required_tags": [
+            "Mana"
+          ],
+          "stat_keys": [
+            "FlatMPPoolMod"
+          ],
+          "avoid_note": "AD路线仅配魔宗(3004)等物理法力装，严禁硬出大天使(3003)/凛冬(3119)/冰心(3110)"
+        },
+        "HYBRID": {
+          "allow_off_profile": false,
+          "core_items": [
+            "3004",
+            "3003",
+            "6657"
+          ]
+        },
+        "AP": {
+          "allow_off_profile": false,
+          "core_items": [
+            "6657",
+            "3003",
+            "6655",
+            "2503",
+            "3110"
+          ]
+        },
+        "TANK": {
+          "allow_off_profile": true,
+          "core_items": [
+            "3119",
+            "3110",
+            "3084",
+            "6657"
+          ]
+        },
+        "SUPPORT": {
+          "allow_off_profile": false,
+          "core_items": [
+            "2526",
+            "3003",
+            "6617",
+            "3110"
+          ]
+        }
+      }
     },
     {
       "id": "3063",
@@ -2290,12 +2342,19 @@
         "4629"
       ],
       "force_items": [],
+      "forbid_items": [
+        "6696",
+        "3118",
+        "3050",
+        "2512",
+        "3073"
+      ],
       "required_tags": [
         "AbilityHaste"
       ],
       "stat_keys": [],
       "penalize_tags": [],
-      "avoid_note": "严禁出依赖终极技能触发的装备(残疫3118/公理圆弧6696/猎魔人弩箭2512/基克3050)，全力堆小技能伤害",
+      "avoid_note": "严禁出依赖终极技能触发的装备(残疫3118/公理圆弧6696/猎魔人弩箭2512/基克3050/海克斯注力刚壁3073)，全力堆小技能伤害",
       "playstyle_tip": "专注高频小技能连招与拉扯消耗，无须保留大招窗口，小技能伤害直接碾压常规流派"
     },
     {

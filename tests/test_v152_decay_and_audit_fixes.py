@@ -488,12 +488,32 @@ def test_p0_1_item_resolver_blocks_arena_collisions(tmp_path: Path) -> None:
     assert by_name.get("霸王血铠") == "2501"
     assert by_name.get("激发之匣") != "3084"
 
+    # At 0 complete items, P2-5 forbid_slot1 blocks late amplifier 2501 at slot 1
+    req_slot1 = CoachRequestPayload(
+        request_id="req-p01-slot1",
+        trigger_reason="death",
+        timestamp="2026-11-28T20:00:00Z",
+        dataset_patch="16.23",
+        my_hero={"hero_id": "36", "hero_name": "蒙多医生", "profile": "TANK"},
+    )
+    adv_slot1 = ground_coach_advice(
+        {
+            "next_items": [{"item_id": "447111", "name": "霸王血铠", "priority": "推荐", "reason": "血量转攻击"}],
+            "build_path": ["霸王血铠", "狂妄"],
+        },
+        req_slot1,
+        store,
+    )
+    assert adv_slot1.next_items == []
+    assert adv_slot1.build_path == ["狂妄"]
+
+    # At 1+ complete items (slot 2+), Arena trap ID 447111 canonicalizes to ARAM 2501
     req = CoachRequestPayload(
         request_id="req-p01",
         trigger_reason="death",
         timestamp="2026-11-28T20:00:00Z",
         dataset_patch="16.23",
-        my_hero={"hero_id": "36", "hero_name": "蒙多医生", "profile": "TANK"},
+        my_hero={"hero_id": "36", "hero_name": "蒙多医生", "profile": "TANK", "items": ["心之钢"]},
     )
     adv = ground_coach_advice(
         {

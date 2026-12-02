@@ -543,8 +543,9 @@ def test_v2_card_renders_final_stats_eog_telemetry_augment_icons_and_no_ai_highl
     )
 
     assert img_without_ai.width() == 760 and img_without_ai.height() == 480
-    # Strictly ZERO legacy "AI 副驾高光" box rendered: passing ai_highlight produces identical pixels!
-    assert img_without_ai.bits().tobytes() == img_with_ai.bits().tobytes()
+    # P2-5 P0-3: non-empty ai_highlight renders Hextech strip with zero web-orange pixels
+    assert img_without_ai.bits().tobytes() != img_with_ai.bits().tobytes()
+    assert _sample_pixel_stats(img_with_ai)["web_orange_hits"] == 0
 
     src_text = (Path(__file__).resolve().parents[1] / "src" / "hex_helper" / "ui" / "match_recap_card.py").read_text(
         encoding="utf-8"

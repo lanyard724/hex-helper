@@ -45,6 +45,7 @@ class SpecialAugmentBuild:
     playstyle_tip: str
     force_item_gate: tuple[tuple[str, Any], ...] = ()
     profile_overrides: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...] = ()
+    forbid_items: tuple[str, ...] = ()
 
     @property
     def force_item_gate_dict(self) -> dict[str, Any]:
@@ -176,7 +177,7 @@ class SpecialAugmentBuild:
             return self
 
         updates: dict[str, Any] = {}
-        for tuple_key in ("core_items", "force_items", "required_tags", "stat_keys", "penalize_tags"):
+        for tuple_key in ("core_items", "force_items", "forbid_items", "required_tags", "stat_keys", "penalize_tags"):
             if tuple_key in patch and isinstance(patch[tuple_key], (list, tuple)):
                 updates[tuple_key] = tuple(str(x).strip() for x in patch[tuple_key] if str(x).strip())
         for bool_key in ("allow_off_profile", "transformative"):
@@ -305,7 +306,7 @@ class SpecialAugmentBuild:
         prof = str(profile or "").strip().upper()
         if self.augment_id == "1015" and (hid == "350" or prof == "SUPPORT"):
             eff_avoid = _YUUMI_COD_AVOID_NOTE
-        return {
+        out: dict[str, Any] = {
             "id": self.augment_id,
             "name": self.name,
             "archetype": self.archetype,
@@ -315,6 +316,12 @@ class SpecialAugmentBuild:
             "avoid_note": eff_avoid,
             "playstyle_tip": self.playstyle_tip,
         }
+        if self.forbid_items:
+            out["forbid_items"] = [
+                f"{store.get_item_info(i).name}({i})" if store is not None else i
+                for i in self.forbid_items
+            ]
+        return out
 
 
 def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
@@ -363,6 +370,7 @@ def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
         playstyle_tip=str(raw.get("playstyle_tip", "")),
         force_item_gate=tuple(gate_pairs),
         profile_overrides=tuple(override_pairs),
+        forbid_items=tuple(str(i).strip() for i in (raw.get("forbid_items") or []) if str(i).strip()),
     )
 
 

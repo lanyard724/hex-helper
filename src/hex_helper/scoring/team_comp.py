@@ -11,6 +11,26 @@ from hex_helper.data.store import DataStore
 from hex_helper.scoring.matchup_optimizer import HIGH_CC_HEROES, HIGH_HEAL_HEROES, HIGH_SHIELD_HEROES
 
 
+_PRIMARY_AD_MARKSMAN_HERO_IDS: frozenset[str] = frozenset({"22"})
+_JUGGERNAUT_HERO_IDS: frozenset[str] = frozenset(
+    {"36", "48", "75", "77", "82", "83", "86", "102", "122", "223", "240", "420", "875"}
+)
+_JUGGERNAUT_HERO_NAMES: frozenset[str] = frozenset(
+    {
+        "蒙多医生", "DrMundo", "特朗德尔", "Trundle", "内瑟斯", "Nasus", "乌迪尔", "Udyr",
+        "莫德凯撒", "Mordekaiser", "约里克", "Yorick", "盖伦", "Garen", "希瓦娜", "Shyvana",
+        "德莱厄斯", "Darius", "塔姆", "TahmKench", "克烈", "Kled", "俄洛伊", "Illaoi",
+        "瑟提", "Sett", "腕豪",
+    }
+)
+_ENGAGE_TANK_HERO_IDS: frozenset[str] = frozenset(
+    {
+        "3", "12", "14", "31", "32", "33", "53", "54", "57", "72", "78", "79",
+        "89", "98", "111", "113", "154", "201", "412", "421", "516", "526", "897",
+    }
+)
+
+
 @dataclass(frozen=True)
 class _HeroFeat:
     hero_id: str
@@ -21,6 +41,8 @@ class _HeroFeat:
     has_sustain: bool
     balance_edge: float
     ceiling_bonus: float
+    is_engage_tank: bool = False
+    low_wr_penalty: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -53,25 +75,48 @@ class TeamCompAnalysis:
     needed_roles: frozenset[str]
 
 
+def _hero_low_wr_penalty(win_rate: float) -> float:
+    """Apply nonlinear penalty to low-winrate champions (<47%, steeper <45.5%)."""
+    if win_rate >= 0.47:
+        return 0.0
+    pen = (0.47 - win_rate) * 500.0
+    if win_rate < 0.455:
+        pen += (0.455 - win_rate) * 650.0
+    return pen
+
+
 def classify_hero_role(hero_id: str, store: DataStore) -> str:
-    """Classify a champion's primary ARAM profile ('AP' | 'AD' | 'TANK') from top core builds."""
+    """Classify a champion's primary ARAM profile ('AP' | 'AD' | 'TANK') weighted across full core builds."""
     ad_s = 0.0
     ap_s = 0.0
     tank_s = 0.0
-    for cb in store.get_core_builds(hero_id)[:2]:
+    for cb in store.get_core_builds(hero_id):
+        w = float(max(1, getattr(cb, "games", 1) or 1))
+        cb_ad = cb_ap = cb_tk = 0.0
         for iid in cb.items:
             info = store.get_item_info(iid)
             if info is None:
                 continue
             st = info.stats or {}
-            ad_s += float(st.get("FlatPhysicalDamageMod", 0.0)) * 1.4
-            ad_s += float(st.get("FlatCritChanceMod", 0.0)) * 110.0
-            ap_s += float(st.get("FlatMagicDamageMod", 0.0)) * 1.15
-            tank_s += float(st.get("FlatArmorMod", 0.0)) * 1.45
-            tank_s += float(st.get("FlatSpellBlockMod", 0.0)) * 1.45
-            tank_s += float(st.get("FlatHPPoolMod", 0.0)) * 0.14
+            cb_ad += float(st.get("FlatPhysicalDamageMod", 0.0)) * 1.4
+            cb_ad += float(st.get("FlatCritChanceMod", 0.0)) * 110.0
+            cb_ap += float(st.get("FlatMagicDamageMod", 0.0)) * 1.15
+            cb_tk += float(st.get("FlatArmorMod", 0.0)) * 1.45
+            cb_tk += float(st.get("FlatSpellBlockMod", 0.0)) * 1.45
+            cb_tk += float(st.get("FlatHPPoolMod", 0.0)) * 0.14
+        n_items = max(1, len(cb.items))
+        ad_s += w * (cb_ad / n_items)
+        ap_s += w * (cb_ap / n_items)
+        tank_s += w * (cb_tk / n_items)
+    total_w = sum(float(max(1, getattr(cb, "games", 1) or 1)) for cb in store.get_core_builds(hero_id))
+    if total_w > 0.0:
+        ad_s /= total_w / 6.0
+        ap_s /= total_w / 6.0
+        tank_s /= total_w / 6.0
     if tank_s > max(ad_s, ap_s) * 1.15 and tank_s >= 110.0:
         return "TANK"
+    if str(hero_id).strip() in _PRIMARY_AD_MARKSMAN_HERO_IDS:
+        return "AD"
     if ap_s >= ad_s and ap_s >= 40.0:
         return "AP"
     if ad_s > ap_s and ad_s >= 35.0:
@@ -83,22 +128,33 @@ def _extract_feat(hid: str, store: DataStore) -> _HeroFeat | None:
     h = store.get_hero(hid)
     if h is None:
         return None
-    role = classify_hero_role(hid, store)
-    bal = get_aram_balance(hid)
+    shid = str(hid).strip()
+    role = classify_hero_role(shid, store)
+    bal = get_aram_balance(shid)
     bal_edge = 0.0
     if bal is not None:
         bal_edge = (bal.dmg_dealt - 1.0) * 18.0 + (1.0 - bal.dmg_taken) * 18.0 + bal.ability_haste * 0.08
-    ceil_tag = get_hero_ceiling_tag(hid)
+    ceil_tag = get_hero_ceiling_tag(shid)
     ceil_bonus = 6.5 if ceil_tag else 0.0
+    wr = float(h.win_rate)
+    has_cc = h.name in HIGH_CC_HEROES
+    is_juggernaut = (not has_cc) and (
+        shid in _JUGGERNAUT_HERO_IDS or h.name in _JUGGERNAUT_HERO_NAMES
+    )
+    is_engage_tank = (role == "TANK") and (
+        has_cc or (shid in _ENGAGE_TANK_HERO_IDS) or (not is_juggernaut)
+    )
     return _HeroFeat(
-        hero_id=str(hid),
+        hero_id=shid,
         name=h.name,
         role=role,
-        win_rate=float(h.win_rate),
-        has_cc=(h.name in HIGH_CC_HEROES),
+        win_rate=wr,
+        has_cc=has_cc,
         has_sustain=(h.name in HIGH_HEAL_HEROES or h.name in HIGH_SHIELD_HEROES),
         balance_edge=round(bal_edge, 2),
         ceiling_bonus=ceil_bonus,
+        is_engage_tank=is_engage_tank,
+        low_wr_penalty=_hero_low_wr_penalty(wr),
     )
 
 
@@ -111,10 +167,12 @@ def _score_five(feats: tuple[_HeroFeat, ...], goal_mode: str) -> float:
     ap_cnt = 0
     ad_cnt = 0
     tank_cnt = 0
+    engage_tank_cnt = 0
     cc_cnt = 0
     sus_cnt = 0
     bal_sum = 0.0
     ceil_sum = 0.0
+    low_wr_pen_sum = 0.0
 
     for f in feats:
         wr_sum += f.win_rate
@@ -124,14 +182,17 @@ def _score_five(feats: tuple[_HeroFeat, ...], goal_mode: str) -> float:
             ad_cnt += 1
         elif f.role == "TANK":
             tank_cnt += 1
+        if f.is_engage_tank:
+            engage_tank_cnt += 1
         if f.has_cc:
             cc_cnt += 1
         if f.has_sustain:
             sus_cnt += 1
         bal_sum += f.balance_edge
         ceil_sum += f.ceiling_bonus
+        low_wr_pen_sum += f.low_wr_penalty
 
-    base = 55.0 + (wr_sum / n - 0.50) * 420.0 + (bal_sum / n) * 0.45
+    base = 55.0 + (wr_sum / n - 0.50) * 420.0 + (bal_sum / n) * 0.45 - low_wr_pen_sum
 
     if goal_mode == "fun":
         comp_adj = ceil_sum * 0.95
@@ -143,11 +204,13 @@ def _score_five(feats: tuple[_HeroFeat, ...], goal_mode: str) -> float:
             comp_adj += 3.0
     else:
         comp_adj = 0.0
-        # Frontline balance
+        # Frontline balance: only true engage tanks grant full +5.5 frontline bonus; juggernaut-only gets partial relief
         if tank_cnt == 0 and n >= 4:
             comp_adj -= 9.5
-        elif tank_cnt in (1, 2):
+        elif engage_tank_cnt >= 1 and tank_cnt in (1, 2):
             comp_adj += 5.5
+        elif tank_cnt in (1, 2):
+            comp_adj -= 3.0
         elif tank_cnt >= 4:
             comp_adj -= 5.5
         # Damage profile split (prevent enemy single-resistance stack)
@@ -164,7 +227,6 @@ def _score_five(feats: tuple[_HeroFeat, ...], goal_mode: str) -> float:
             comp_adj -= 3.0
         if sus_cnt >= 1 and (ad_cnt >= 1 or tank_cnt >= 1):
             comp_adj += 2.6
-        comp_adj += ceil_sum * 0.18
 
     return round(max(10.0, min(99.5, base + comp_adj)), 1)
 
@@ -185,6 +247,8 @@ def _find_best_five(pool_feats: list[_HeroFeat], mode: str) -> BestFiveComp | No
             1 if f.has_sustain else 0,
             f.balance_edge,
             f.ceiling_bonus,
+            1 if f.is_engage_tank else 0,
+            f.low_wr_penalty,
         )
         for f in pool_feats
     ]
@@ -203,8 +267,9 @@ def _find_best_five(pool_feats: list[_HeroFeat], mode: str) -> BestFiveComp | No
             sus_cnt = a[6] + b[6] + c[6] + d[6] + e[6]
             bal_sum = a[7] + b[7] + c[7] + d[7] + e[7]
             ceil_sum = a[8] + b[8] + c[8] + d[8] + e[8]
+            low_wr_pen = a[10] + b[10] + c[10] + d[10] + e[10]
 
-            raw = 55.0 + (wr_sum / 5.0 - 0.50) * 420.0 + (bal_sum / 5.0) * 0.45 + ceil_sum * 0.95
+            raw = 55.0 + (wr_sum / 5.0 - 0.50) * 420.0 + (bal_sum / 5.0) * 0.45 - low_wr_pen + ceil_sum * 0.95
             if tank_cnt >= 1:
                 raw += 3.5
             if ap_cnt == 5 or ad_cnt == 5:
@@ -224,13 +289,16 @@ def _find_best_five(pool_feats: list[_HeroFeat], mode: str) -> BestFiveComp | No
             cc_cnt = a[5] + b[5] + c[5] + d[5] + e[5]
             sus_cnt = a[6] + b[6] + c[6] + d[6] + e[6]
             bal_sum = a[7] + b[7] + c[7] + d[7] + e[7]
-            ceil_sum = a[8] + b[8] + c[8] + d[8] + e[8]
+            engage_cnt = a[9] + b[9] + c[9] + d[9] + e[9]
+            low_wr_pen = a[10] + b[10] + c[10] + d[10] + e[10]
 
-            raw = 55.0 + (wr_sum / 5.0 - 0.50) * 420.0 + (bal_sum / 5.0) * 0.45 + ceil_sum * 0.18
+            raw = 55.0 + (wr_sum / 5.0 - 0.50) * 420.0 + (bal_sum / 5.0) * 0.45 - low_wr_pen
             if tank_cnt == 0:
                 raw -= 9.5
-            elif tank_cnt <= 2:
+            elif engage_cnt >= 1 and tank_cnt <= 2:
                 raw += 5.5
+            elif tank_cnt <= 2:
+                raw -= 3.0
             elif tank_cnt >= 4:
                 raw -= 5.5
             if ap_cnt == 5 or ad_cnt == 5:
@@ -270,7 +338,7 @@ def _swap_reason(cand: _HeroFeat, teammates: tuple[_HeroFeat, ...], goal_mode: s
     ad_cnt = sum(1 for f in teammates if f.role == "AD")
     tank_cnt = sum(1 for f in teammates if f.role == "TANK")
     if cand.role == "TANK" and tank_cnt == 0:
-        return "补前排开团"
+        return "补前排开团" if cand.is_engage_tank else "补重装前排"
     if cand.role == "AD" and ad_cnt == 0 and ap_cnt >= 3:
         return "破纯AP困局"
     if cand.role == "AP" and ap_cnt == 0 and ad_cnt >= 3:
@@ -359,14 +427,14 @@ def analyze_champ_select_pool(
         summary_text = ""
     elif best_swap is not None and (best_swap.score_delta >= 4.0 or needed):
         is_warn = bool(needed)
-        summary_text = f"⚡ 建议换【{best_swap.hero_name}】整队 +{best_swap.score_delta:.1f}分 · {best_swap.reason}"
+        summary_text = f"⚡ 建议换【{best_swap.hero_name}】阵容分+{best_swap.score_delta:.1f} · {best_swap.reason}"
     elif needed:
         is_warn = True
         gap_txt = "/".join({"TANK": "前排", "AD": "物理", "AP": "法伤"}[r] for r in ("TANK", "AD", "AP") if r in needed)
-        summary_text = f"⚠ 阵容缺{gap_txt} ({ad_cnt}AD·{ap_cnt}AP·{tank_cnt}坦 · 当前 {current_score:.1f}分)"
+        summary_text = f"⚠ 阵容缺{gap_txt} ({ad_cnt}AD·{ap_cnt}AP·{tank_cnt}坦 · 阵容分 {current_score:.1f})"
     else:
         pct_opt = int(round((current_score / best_five.score) * 100)) if (best_five and best_five.score > 0) else 100
-        summary_text = f"✓ 阵容均衡 ({ad_cnt}AD·{ap_cnt}AP·{tank_cnt}坦 · 当前 {current_score:.1f}分 · 达池内 {min(100, pct_opt)}%)"
+        summary_text = f"✓ 阵容均衡 ({ad_cnt}AD·{ap_cnt}AP·{tank_cnt}坦 · 阵容分 {current_score:.1f} · 达池内最优选 {min(100, pct_opt)}%)"
 
     return TeamCompAnalysis(
         goal_mode=mode,

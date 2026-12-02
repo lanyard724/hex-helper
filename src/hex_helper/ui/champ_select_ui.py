@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 import threading
 from typing import Any
 
@@ -66,6 +67,17 @@ def _circular_portrait(path_str: str, size: int = 24, border_hex: str = "#785A28
     p.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
     p.end()
     return out
+
+
+def _supports_band_mode_kw(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "band_mode" or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
 
 
 def _classify_hero_role(hero_id: str, store: DataStore) -> str:
@@ -209,6 +221,7 @@ class ChampSelectOverlay(QWidget):
         self._last_state: ChampSelectState | None = None
         self._last_store: DataStore | None = None
         self._last_analysis: TeamCompAnalysis | None = None
+        self._data_band_mode: str = "all"
         self._fade_anim: QPropertyAnimation | None = None
         self._allow_screen_recording: bool = False
         self._custom_w: int | None = None
@@ -729,6 +742,10 @@ class ChampSelectOverlay(QWidget):
     def goal_mode(self) -> str:
         return self._goal_mode
 
+    def set_data_band_mode(self, mode: str) -> None:
+        raw = str(mode or "all").strip().lower()
+        self._data_band_mode = raw if raw in ("all", "blended", "high") else "all"
+
     def _sync_goal_mode_buttons(self) -> None:
         is_climb = self._goal_mode == "climb"
         self.mode_climb_btn.setChecked(is_climb)
@@ -784,11 +801,12 @@ class ChampSelectOverlay(QWidget):
             return
 
         hdr_txt = (
-            f"◈ 已算 {bf.evaluated_combos} 阵 · 最强 {bf.score:.1f}分"
+            f"◈ 已算 {bf.evaluated_combos} 阵 · 阵容分 {bf.score:.1f}"
             if is_narrow
-            else f"◈ 已算 {bf.evaluated_combos} 阵 · 最强5人 {bf.score:.1f}分"
+            else f"◈ 已算 {bf.evaluated_combos} 阵 · 最强5人阵容分 {bf.score:.1f}"
         )
         self.best_five_hdr_lbl.setText(hdr_txt)
+        self.best_five_hdr_lbl.setToolTip("C(n,5) 最优 5 人阵容综合分（非胜率%）")
 
         tag_txt = " · ".join(bf.tags) if bf.tags else ""
         self.best_five_tags_lbl.setText(tag_txt)
@@ -918,9 +936,19 @@ class ChampSelectOverlay(QWidget):
         state: ChampSelectState,
         store: DataStore,
         team_comp_analysis: TeamCompAnalysis | None = None,
+        data_band_mode: str | None = None,
     ) -> None:
         self._last_state = state
         self._last_store = store
+        if data_band_mode is not None:
+            self.set_data_band_mode(data_band_mode)
+        eff_band = self._data_band_mode
+        hero_supports_band = _supports_band_mode_kw(getattr(store, "get_hero", None))
+
+        def _get_hero(hid: str):
+            if hero_supports_band:
+                return store.get_hero(hid, band_mode=eff_band)
+            return store.get_hero(hid)
 
         while self.rows_container.count():
             item = self.rows_container.takeAt(0)
@@ -930,10 +958,32 @@ class ChampSelectOverlay(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
+        has_high_fn = getattr(store, "has_high_band", None)
+        has_high = (
+            bool(has_high_fn())
+            if callable(has_high_fn)
+            else bool(store.descriptor and getattr(store.descriptor, "bands", False))
+        )
+        ver_prefix = ""
         if store.descriptor:
             disp = format_display_patch(store.descriptor.patch)
             mode_tag = "首次必棱彩" if store.descriptor.mode == "first-prismatic" else "常规"
-            self.patch_lbl.setText(f"{disp.split('（')[0]} · {mode_tag}")
+            ver_prefix = f"{disp.split('（')[0]} · {mode_tag}"
+        if eff_band in ("high", "blended") and not has_high:
+            fb_txt = f"{ver_prefix} · 无前5%统计已回退全量" if ver_prefix else "无前5%统计已回退全量"
+            self.patch_lbl.setText(fb_txt)
+            self.patch_lbl.setStyleSheet("color: #FDE68A; font-size: 10px; font-weight: bold;")
+            self.patch_lbl.setToolTip("当前补丁暂无高分前 5% 分段统计，已自动回退使用全量对局数据")
+        elif eff_band in ("high", "blended") and has_high:
+            band_cn = "高分5%" if eff_band == "high" else "均衡高分"
+            hi_txt = f"{ver_prefix} · {band_cn}" if ver_prefix else band_cn
+            self.patch_lbl.setText(hi_txt)
+            self.patch_lbl.setStyleSheet("color: #0AC8B9; font-size: 11px; font-weight: bold;")
+            self.patch_lbl.setToolTip("当前选人胜率与推荐基于高分分段统计")
+        else:
+            self.patch_lbl.setText(ver_prefix)
+            self.patch_lbl.setStyleSheet("color: #C8AA6E; font-size: 11px;")
+            self.patch_lbl.setToolTip("")
 
         ally_ids = list(dict.fromkeys(([state.my_hero_id] if state.my_hero_id else []) + list(state.team_hero_ids)))
         ally_set = set(ally_ids)
@@ -953,9 +1003,11 @@ class ChampSelectOverlay(QWidget):
 
         mode_cn = "爽局" if self._goal_mode == "fun" else "冲分"
         if len(ally_ids) >= 3 and analysis.current_score > 0:
-            self.team_score_lbl.setText(f"阵容 {analysis.current_score:.1f}分 · {mode_cn}")
+            self.team_score_lbl.setText(f"阵容分 {analysis.current_score:.1f} · {mode_cn}")
+            self.team_score_lbl.setToolTip("阵容综合评价分（非胜率%）：综合英雄胜率、前后排、AD/AP均衡与控制链")
         else:
             self.team_score_lbl.setText("爽局高上限视角" if self._goal_mode == "fun" else "冲分均衡视角")
+            self.team_score_lbl.setToolTip("")
 
         eff_w = self._custom_w or self.width() or self.DEFAULT_W
         is_narrow = eff_w < 342
@@ -983,7 +1035,7 @@ class ChampSelectOverlay(QWidget):
             is_best_swap: bool = False,
             compact: bool = False,
         ) -> QFrame | None:
-            h = store.get_hero(hid)
+            h = _get_hero(hid)
             if h is None:
                 return None
             disp_name = store.display_hero_name(hid, h.name) if hasattr(store, "display_hero_name") else h.name
@@ -1080,7 +1132,7 @@ class ChampSelectOverlay(QWidget):
                     "border-radius: 2px; padding: 0px 4px; color: #FDE68A; font-size: 9px; font-weight: bold;"
                 )
                 if swap_reason:
-                    gain_lbl.setToolTip(f"换取后整队 +{swap_delta:.1f}分 · {swap_reason}")
+                    gain_lbl.setToolTip(f"换取后阵容综合分 +{swap_delta:.1f}（非胜率%） · {swap_reason}")
                 hl.addWidget(gain_lbl)
             elif not gap_badge and role_tag:
                 tag_lbl = QLabel(role_tag)
@@ -1160,7 +1212,7 @@ class ChampSelectOverlay(QWidget):
         for hid in state.bench_hero_ids:
             if not hid or hid in seen:
                 continue
-            h = store.get_hero(hid)
+            h = _get_hero(hid)
             if h is None:
                 continue
             seen.add(hid)
@@ -1178,7 +1230,7 @@ class ChampSelectOverlay(QWidget):
         if bench_items:
             bench_items.sort(key=lambda it: (it[0], it[1], it[2], it[3]), reverse=True)
             _append_widget(_make_section_hdr(f"◈ 备战席 · 可立即换取 ({len(bench_items)})", "#0AC8B9"))
-            for _pg, _sd, _prio, _wr, hid, gap_badge, swap_delta, swap_reason in bench_items[:8]:
+            for _pg, _sd, _prio, _wr, hid, gap_badge, swap_delta, swap_reason in bench_items[:10]:
                 brow = _build_hero_row(
                     hid,
                     "备战",
@@ -1195,7 +1247,7 @@ class ChampSelectOverlay(QWidget):
         for hid in state.team_hero_ids:
             if not hid or hid in seen:
                 continue
-            h = store.get_hero(hid)
+            h = _get_hero(hid)
             if h is None:
                 continue
             seen.add(hid)

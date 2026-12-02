@@ -866,3 +866,19 @@ class LcuClient:
             game_mode=game_mode,
             map_number=map_number,
         )
+
+    def get_match_history_game_detail(self, game_id: int) -> dict[str, Any] | None:
+        """Read-only GET of full 10-player match detail (/lol-match-history/v1/games/{gameId})."""
+        gid = max(0, _safe_int(game_id, 0))
+        if gid <= 0:
+            return None
+        raw = self._get_json(f"/lol-match-history/v1/games/{gid}")
+        return raw if isinstance(raw, dict) else None
+
+    def get_match_history_game_timeline(self, game_id: int) -> dict[str, Any] | None:
+        """Read-only GET of match purchase timeline (/lol-match-history/v1/game-timelines/{gameId})."""
+        gid = max(0, _safe_int(game_id, 0))
+        if gid <= 0:
+            return None
+        raw = self._get_json(f"/lol-match-history/v1/game-timelines/{gid}")
+        return raw if isinstance(raw, dict) else None

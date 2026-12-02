@@ -384,6 +384,14 @@ def test_ground_coach_advice_normalizes_build_path_and_blocks_hallucinated_pipes
 ) -> None:
     assert COACH_SYSTEM_INSTRUCTION == server_gw.COACH_SYSTEM_INSTRUCTION
     store = _make_store(tmp_path)
+    store.static.items["4645"] = ItemStaticInfo(
+        "4645",
+        "影焰",
+        3200,
+        ("SpellDamage",),
+        {"FlatMagicDamageMod": 115.0},
+        category="complete_equipment",
+    )
     req = CoachRequestPayload(
         request_id="req-bp-norm",
         trigger_reason="death_enemy_build_changed",
@@ -425,10 +433,10 @@ def test_ground_coach_advice_normalizes_build_path_and_blocks_hallucinated_pipes
             "build_path": [
                 "9999|虚构神装",
                 {"item_id": "9999", "name": "虚构神装"},
-                "3089|灭世者的死亡之帽",
+                "4645|影焰",
             ],
             "next_items": [
-                {"item_id": "3089", "name": "灭世者的死亡之帽", "priority": "下件必出", "reason": "高法强"}
+                {"item_id": "4645", "name": "影焰", "priority": "下件必出", "reason": "高法强"}
             ],
             "tactical_summary": "消耗为主",
         },
@@ -436,5 +444,26 @@ def test_ground_coach_advice_normalizes_build_path_and_blocks_hallucinated_pipes
         store,
         stats_out=stats_bad,
     )
-    assert grounded_bad.build_path == ["灭世者的死亡之帽"]
+    assert grounded_bad.build_path == ["影焰"]
     assert stats_bad["invalid_route_blocked"] == 2
+
+    # P2-5 P0-2: 0-complete Lux MUST block 3089 Deathcap at slot-1 in both next_items and build_path
+    stats_slot1_blocked: dict[str, int] = {}
+    grounded_slot1_blocked = ground_coach_advice(
+        {
+            "augment_pick_advice": "",
+            "next_augment_goal": "",
+            "buy_now": "买无用大棒",
+            "build_path": ["3089|灭世者的死亡之帽", "6655|卢登的伙伴"],
+            "next_items": [
+                {"item_id": "3089", "name": "灭世者的死亡之帽", "priority": "下件必出", "reason": "高法强"}
+            ],
+            "tactical_summary": "消耗为主",
+        },
+        req,
+        store,
+        stats_out=stats_slot1_blocked,
+    )
+    assert grounded_slot1_blocked.next_items == []
+    assert grounded_slot1_blocked.build_path == ["卢登的伙伴"]
+    assert stats_slot1_blocked["invalid_route_blocked"] == 2

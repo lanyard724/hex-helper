@@ -11,6 +11,16 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def coach_request_lane(trigger_reason: str) -> str:
+    """Map trigger_reason to one of 3 independent async lanes: opening | picker | midgame."""
+    reason = str(trigger_reason or "").strip().lower()
+    if reason == "game_start":
+        return "opening"
+    if reason == "augment_picking":
+        return "picker"
+    return "midgame"
+
+
 @dataclass
 class CoachRequestPayload:
     request_id: str
@@ -81,6 +91,24 @@ class CoachAdviceItem:
     reason: str = ""
 
 
+def _parse_pick_slot(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return -1
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else -1
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return -1
+        try:
+            return int(txt)
+        except ValueError:
+            return -1
+    return -1
+
+
 @dataclass
 class CoachAdvicePayload:
     request_id: str
@@ -93,11 +121,19 @@ class CoachAdvicePayload:
     source: str = "Antigravity"
     opening_brief: dict[str, str] = field(default_factory=dict)
     next_augment_goal: str = ""
+    pick_slot: int = -1
+    action: str = ""
+    swap_sell_id: str = ""
+    offered_card_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["opening_brief"] = normalize_opening_brief(self.opening_brief)
         data["next_augment_goal"] = str(self.next_augment_goal or "").strip()
+        data["pick_slot"] = _parse_pick_slot(self.pick_slot)
+        data["action"] = str(self.action or "").strip()
+        data["swap_sell_id"] = str(self.swap_sell_id or "").strip()
+        data["offered_card_ids"] = [str(cid).strip() for cid in (self.offered_card_ids or ()) if str(cid).strip()]
         return data
 
     @classmethod
@@ -120,6 +156,8 @@ class CoachAdvicePayload:
             build_path = [str(p).strip() for p in raw_path if str(p).strip()]
         raw_goal = raw.get("next_augment_goal")
         next_augment_goal = "" if raw_goal is None else str(raw_goal).strip()
+        raw_offered_ids = raw.get("offered_card_ids") or ()
+        offered_card_ids = tuple(str(cid).strip() for cid in raw_offered_ids if str(cid).strip())
         return cls(
             request_id=str(raw.get("request_id", "")),
             next_items=items,
@@ -131,4 +169,8 @@ class CoachAdvicePayload:
             source=str(raw.get("source") or "Antigravity"),
             opening_brief=normalize_opening_brief(raw.get("opening_brief")),
             next_augment_goal=next_augment_goal,
+            pick_slot=_parse_pick_slot(raw.get("pick_slot")),
+            action="" if raw.get("action") is None else str(raw.get("action")).strip(),
+            swap_sell_id="" if raw.get("swap_sell_id") is None else str(raw.get("swap_sell_id")).strip(),
+            offered_card_ids=offered_card_ids,
         )

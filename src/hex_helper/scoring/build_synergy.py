@@ -39,6 +39,8 @@ ITEM_EQUIVALENCE: dict[str, str] = {
     "2530": "2526",
 }
 
+NO_ULT_FORBIDDEN_ITEM_IDS: frozenset[str] = frozenset({"6696", "3118", "3050", "2512", "3073"})
+
 
 def normalize_item_id(item_id: str | int) -> str:
     s = str(item_id).strip()
@@ -118,7 +120,7 @@ _EXTRA_TRANSFORMATIVE_KEYWORDS: tuple[str, ...] = (
 
 def resolve_special_builds(
     store: DataStore | None,
-    selected_augment_ids: list[str] | tuple[str, ...],
+    selected_augment_ids: Sequence[str | int],
     hero_id: str | int | None = None,
     *,
     band_mode: str | None = None,
@@ -128,16 +130,44 @@ def resolve_special_builds(
     db = get_special_augment_db()
     out: list[SpecialAugmentBuild] = []
     seen: set[str] = set()
+    has_hero = hero_id is not None and bool(str(hero_id).strip())
+    has_profile = bool(str(profile or "").strip())
+    eff_hid = hero_id if has_hero else None
     for aid in selected_augment_ids:
         entry = (
-            db.resolve_for_hero(store, aid, hero_id, band_mode=band_mode, profile=profile)
-            if hero_id is not None
+            db.resolve_for_hero(store, aid, eff_hid, band_mode=band_mode, profile=profile)
+            if (has_hero or has_profile)
             else db.resolve(store, aid)
         )
         if entry is not None and entry.augment_id not in seen:
             seen.add(entry.augment_id)
             out.append(entry)
     return out
+
+
+def get_augment_forbidden_item_ids(
+    store: DataStore | None,
+    selected_augment_ids: Sequence[str | int],
+    hero_id: str | int | None = None,
+    *,
+    band_mode: str | None = None,
+    profile: str = "",
+) -> frozenset[str]:
+    """Return canonicalized item IDs strictly forbidden by currently selected augments (e.g. 1004)."""
+    aug_ids = [str(a).strip() for a in selected_augment_ids if str(a).strip()]
+    forbidden: set[str] = set()
+    if "1004" in aug_ids:
+        forbidden.update(NO_ULT_FORBIDDEN_ITEM_IDS)
+    for entry in resolve_special_builds(
+        store, aug_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    ):
+        for raw_iid in entry.forbid_items:
+            nid = normalize_item_id(raw_iid)
+            if nid:
+                forbidden.add(nid)
+        if entry.augment_id == "1004":
+            forbidden.update(NO_ULT_FORBIDDEN_ITEM_IDS)
+    return frozenset(forbidden)
 
 
 def is_transformative_augment(
@@ -165,14 +195,23 @@ def is_transformative_augment(
 def get_special_augment_candidate_items(
     store: DataStore,
     selected_augment_ids: list[str] | tuple[str, ...],
+    hero_id: str | int | None = None,
+    *,
+    band_mode: str | None = None,
+    profile: str = "",
 ) -> tuple[list[str], set[str]]:
     """Return (candidate_item_ids_to_inject, off_profile_exempt_item_ids) from selected special augments."""
+    forbid_set = get_augment_forbidden_item_ids(
+        store, selected_augment_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    )
     candidates: list[str] = []
     exempt: set[str] = set()
-    for entry in resolve_special_builds(store, selected_augment_ids):
+    for entry in resolve_special_builds(
+        store, selected_augment_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    ):
         for raw_id in (*entry.force_items, *entry.core_items):
             nid = normalize_item_id(raw_id)
-            if not nid:
+            if not nid or nid in forbid_set:
                 continue
             if nid not in candidates:
                 candidates.append(nid)
@@ -185,14 +224,33 @@ def evaluate_augment_synergies(
     store: DataStore,
     selected_augment_ids: list[str] | tuple[str, ...],
     item: ItemStaticInfo,
+    hero_id: str | int | None = None,
+    *,
+    band_mode: str | None = None,
+    profile: str = "",
 ) -> tuple[float, list[str]]:
     """Return (synergy_score_delta, matched_labels) for an item using the Patch 26.23 Special Augment DB."""
     bonus = 0.0
     labels: list[str] = []
     norm_id = normalize_item_id(item.item_id)
     item_tags = set(item.tags)
+    entries = resolve_special_builds(
+        store, selected_augment_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    )
+    global_forbid = get_augment_forbidden_item_ids(
+        store, selected_augment_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    )
+    if norm_id in global_forbid:
+        forbid_hits = 0
+        for entry in entries:
+            entry_forbid = {normalize_item_id(x) for x in entry.forbid_items if str(x).strip()}
+            if entry.augment_id == "1004":
+                entry_forbid |= NO_ULT_FORBIDDEN_ITEM_IDS
+            if norm_id in entry_forbid:
+                forbid_hits += 1
+        return round(-12.0 * max(1, forbid_hits), 2), []
 
-    for entry in resolve_special_builds(store, selected_augment_ids):
+    for entry in entries:
         force_set = {normalize_item_id(x) for x in entry.force_items}
         core_list = [normalize_item_id(x) for x in entry.core_items]
         core_set = set(core_list)
@@ -230,9 +288,15 @@ def evaluate_augment_synergies(
 def detect_profile_override(
     store: DataStore,
     selected_augment_ids: list[str] | tuple[str, ...],
+    hero_id: str | int | None = None,
+    *,
+    band_mode: str | None = None,
+    profile: str = "",
 ) -> str:
     """Return 'AP' | 'AD' | 'TANK' if a selected special augment fundamentally shifts build profile."""
-    for entry in resolve_special_builds(store, selected_augment_ids):
+    for entry in resolve_special_builds(
+        store, selected_augment_ids, hero_id=hero_id, band_mode=band_mode, profile=profile
+    ):
         if entry.shifts_profile:
             return entry.shifts_profile
     return ""

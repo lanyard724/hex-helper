@@ -323,12 +323,12 @@ def test_g2_real_1622_high_band_mode_and_low_sample_smooth_decay() -> None:
     store = _load_live_store(d22, "16.22", bands=True)
     assert store.has_high_band() is True
 
-    # Darius (122): all-rank starter is Heartsteel (3084), high-band shifts to Stridebreaker (6631)
+    # Darius (122): all-rank starter is positive-WR Heartsteel (3084), high-band shifts to high-WR bruiser core (6333) instead of 3084
     _, dar_all = optimize_next_items(store, "122", (), 3300.0, (), (), (), limit=4, data_band_mode="all")
     _, dar_mid = optimize_next_items(store, "122", (), 3300.0, (), (), (), limit=4, data_band_mode="blended")
     _, dar_hi = optimize_next_items(store, "122", (), 3300.0, (), (), (), limit=4, data_band_mode="high")
     assert dar_all[0].item_id == "3084"
-    assert dar_hi[0].item_id == "6631"
+    assert dar_hi[0].item_id != "3084" and dar_hi[0].item_id == "6333"
     assert len(dar_mid) >= 3
 
     # Olaf (2): all-rank favors Experimental Hexplate (3073), high-band shifts to Stridebreaker (6631)

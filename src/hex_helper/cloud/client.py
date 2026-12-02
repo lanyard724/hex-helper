@@ -13,7 +13,7 @@ import uuid
 
 import httpx
 
-from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload
+from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload, coach_request_lane
 from hex_helper.cloud.session_store import DpapiSessionStore
 from hex_helper.coach.gemini_coach import build_high_snr_prompt_payload, ground_coach_advice
 from hex_helper.data.store import DataStore
@@ -355,12 +355,29 @@ class CloudGatewayClient:
         retry_headers.update(retry_auth)
         return self._request(method, path, headers=retry_headers, **kwargs), gen_before
 
-    def register(self, username: str, password: str, device_id: str = "") -> dict[str, Any]:
+    def register(
+        self,
+        username: str,
+        password: str,
+        device_id: str = "",
+        *,
+        terms_accepted: bool = True,
+        terms_version: str = "",
+    ) -> dict[str, Any]:
         dev_id = (device_id or "").strip() or _default_device_id()
+        payload: dict[str, Any] = {
+            "username": username.strip(),
+            "password": password,
+            "device_id": dev_id,
+            "terms_accepted": bool(terms_accepted),
+        }
+        clean_ver = (terms_version or "").strip()[:32]
+        if clean_ver:
+            payload["terms_version"] = clean_ver
         resp = self._request(
             "POST",
             "/v1/auth/register",
-            json={"username": username.strip(), "password": password, "device_id": dev_id},
+            json=payload,
         )
         if resp.status_code not in (200, 201):
             code, msg, wallet, extra = _parse_error_payload(resp)
@@ -749,15 +766,19 @@ class CloudGatewayClient:
         return _safe_json(resp)
 
 
+_CLOUD_LANE_PRIORITY: tuple[str, ...] = ("picker", "opening", "midgame")
+
+
 @dataclass
 class _PendingCloudJob:
     req: CoachRequestPayload
     store: DataStore | None
     tier: str
+    lane: str = ""
 
 
 class CloudCoachWorker:
-    """Single-worker latest-wins background executor for commercial cloud AI Coach."""
+    """Single-worker 3-lane latest-wins background executor for commercial cloud AI Coach."""
 
     def __init__(
         self,
@@ -773,9 +794,13 @@ class CloudCoachWorker:
         self._on_error = on_error
 
         self._cond = threading.Condition()
+        self._pending_by_lane: dict[str, _PendingCloudJob] = {}
+        self._latest_id_by_lane: dict[str, str] = {}
         self._pending: _PendingCloudJob | None = None
         self._latest_submitted_id: str = ""
         self._in_flight_trigger: str = ""
+        self._in_flight_lane: str = ""
+        self._in_flight_request_id: str = ""
         self._stopped = False
         self._in_flight = False
         self.last_stats: CloudAdviseStats | None = None
@@ -784,27 +809,39 @@ class CloudCoachWorker:
         self._thread = threading.Thread(target=self._run_loop, name="HexCloudCoachWorker", daemon=True)
         self._thread.start()
 
+    def _peek_next_pending_locked(self) -> tuple[str, _PendingCloudJob] | None:
+        for lane in _CLOUD_LANE_PRIORITY:
+            if lane in self._pending_by_lane:
+                return lane, self._pending_by_lane[lane]
+        for lane, job in self._pending_by_lane.items():
+            return lane, job
+        return None
+
+    def _sync_legacy_pending_locked(self) -> None:
+        nxt = self._peek_next_pending_locked()
+        self._pending = nxt[1] if nxt is not None else None
+
     @property
     def is_busy(self) -> bool:
         with self._cond:
-            return self._in_flight or (self._pending is not None)
+            return self._in_flight or bool(self._pending_by_lane)
 
     def has_inflight_trigger(self, trigger_reason: str) -> bool:
         """Return True iff a queued or non-cancelled in-flight cloud call matches trigger_reason."""
         target = (trigger_reason or "").strip().lower()
         if not target:
             return False
+        target_lane = coach_request_lane(target)
         with self._cond:
             if (
                 self._in_flight
-                and bool(self._latest_submitted_id)
+                and bool(self._in_flight_request_id)
+                and self._latest_id_by_lane.get(self._in_flight_lane, "") == self._in_flight_request_id
                 and self._in_flight_trigger.strip().lower() == target
             ):
                 return True
-            if (
-                self._pending is not None
-                and (self._pending.req.trigger_reason or "").strip().lower() == target
-            ):
+            p_job = self._pending_by_lane.get(target_lane)
+            if p_job is not None and (p_job.req.trigger_reason or "").strip().lower() == target:
                 return True
             return False
 
@@ -818,63 +855,96 @@ class CloudCoachWorker:
         norm_tier = (tier or "a").strip().lower()
         if norm_tier not in ("a", "b", "auto"):
             norm_tier = "a"
+        lane = coach_request_lane(req.trigger_reason)
         with self._cond:
+            self._latest_id_by_lane[lane] = req.request_id
             self._latest_submitted_id = req.request_id
-            self._pending = _PendingCloudJob(req=req, store=store, tier=norm_tier)
+            self._pending_by_lane[lane] = _PendingCloudJob(
+                req=req, store=store, tier=norm_tier, lane=lane
+            )
+            self._sync_legacy_pending_locked()
             self._cond.notify_all()
 
     def cancel_pending(self, trigger_reasons: set[str] | frozenset[str] | None = None) -> int:
         """Drop queued/in-flight cloud requests matching trigger_reasons so late replies cannot overwrite live advice."""
+        norm_reasons = (
+            {str(r).strip().lower() for r in trigger_reasons if str(r).strip()}
+            if trigger_reasons is not None
+            else None
+        )
         cancelled = 0
         with self._cond:
-            if self._pending is not None:
-                if trigger_reasons is None or self._pending.req.trigger_reason in trigger_reasons:
-                    self._pending = None
-                    self._latest_submitted_id = ""
+            for lane, p_job in list(self._pending_by_lane.items()):
+                p_trig = (p_job.req.trigger_reason or "").strip().lower()
+                if norm_reasons is None or p_trig in norm_reasons:
+                    self._pending_by_lane.pop(lane, None)
+                    self._latest_id_by_lane[lane] = ""
                     cancelled += 1
-            if self._in_flight and (trigger_reasons is None or self._in_flight_trigger in trigger_reasons):
+            if self._in_flight:
+                in_trig = self._in_flight_trigger.strip().lower()
+                if norm_reasons is None or in_trig in norm_reasons:
+                    if self._latest_id_by_lane.get(self._in_flight_lane, "") == self._in_flight_request_id:
+                        self._latest_id_by_lane[self._in_flight_lane] = ""
+                        cancelled += 1
+                    if norm_reasons is None or self._latest_submitted_id == self._in_flight_request_id:
+                        self._latest_submitted_id = ""
+            elif norm_reasons is None:
                 self._latest_submitted_id = ""
-                cancelled += 1
+            self._sync_legacy_pending_locked()
         return cancelled
 
     def stop(self) -> None:
         with self._cond:
             self._stopped = True
+            self._pending_by_lane.clear()
+            self._latest_id_by_lane.clear()
             self._pending = None
             self._latest_submitted_id = ""
             self._in_flight_trigger = ""
+            self._in_flight_lane = ""
+            self._in_flight_request_id = ""
             self._cond.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=1.5)
 
+    def _clear_inflight_locked(self) -> None:
+        self._in_flight = False
+        self._in_flight_trigger = ""
+        self._in_flight_lane = ""
+        self._in_flight_request_id = ""
+
     def _run_loop(self) -> None:
         while True:
             with self._cond:
-                while not self._stopped and self._pending is None:
+                while not self._stopped and not self._pending_by_lane:
                     self._cond.wait(timeout=1.0)
                 if self._stopped:
                     return
-                job = self._pending
-                self._pending = None
+                nxt = self._peek_next_pending_locked()
+                if nxt is None:
+                    self._sync_legacy_pending_locked()
+                    continue
+                job_lane, job = nxt
+                self._pending_by_lane.pop(job_lane, None)
+                self._sync_legacy_pending_locked()
                 self._in_flight = True
-                self._in_flight_trigger = str(getattr(job.req, "trigger_reason", "") or "") if job else ""
-
-            if job is None:
-                with self._cond:
-                    self._in_flight = False
-                    self._in_flight_trigger = ""
-                continue
+                self._in_flight_trigger = str(getattr(job.req, "trigger_reason", "") or "")
+                self._in_flight_lane = job_lane
+                self._in_flight_request_id = job.req.request_id
 
             try:
                 advice, stats = self._client.advise(job.req, job.store, tier=job.tier)
                 with self._cond:
-                    superseded = job.req.request_id != self._latest_submitted_id
-                    self._in_flight = False
-                    self._in_flight_trigger = ""
+                    superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                    self._clear_inflight_locked()
                 self.last_stats = stats
                 self.last_error = ""
                 if superseded:
-                    logger.info("Dropping superseded cloud advice for %s", job.req.request_id)
+                    logger.info(
+                        "Dropping superseded cloud advice for %s (lane=%s)",
+                        job.req.request_id,
+                        job_lane,
+                    )
                     continue
                 if self._on_advice:
                     self._on_advice(advice, stats)
@@ -882,18 +952,21 @@ class CloudCoachWorker:
                 # If server rejected with 429 in-flight overlap, wait briefly and retry once if still latest
                 if exc.status_code == 429 or exc.code == "COACH_REQUEST_IN_FLIGHT":
                     with self._cond:
-                        superseded = self._stopped or (job.req.request_id != self._latest_submitted_id)
+                        superseded = self._stopped or (
+                            job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                        )
                     if not superseded:
                         time.sleep(1.5)
                         with self._cond:
-                            superseded = self._stopped or (job.req.request_id != self._latest_submitted_id)
+                            superseded = self._stopped or (
+                                job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                            )
                         if not superseded:
                             try:
                                 advice, stats = self._client.advise(job.req, job.store, tier=job.tier)
                                 with self._cond:
-                                    superseded = job.req.request_id != self._latest_submitted_id
-                                    self._in_flight = False
-                                    self._in_flight_trigger = ""
+                                    superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                                    self._clear_inflight_locked()
                                 self.last_stats = stats
                                 self.last_error = ""
                                 if not superseded and self._on_advice:
@@ -903,18 +976,16 @@ class CloudCoachWorker:
                                 exc = retry_exc
                             except Exception as retry_err:
                                 with self._cond:
-                                    superseded = job.req.request_id != self._latest_submitted_id
-                                    self._in_flight = False
-                                    self._in_flight_trigger = ""
+                                    superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                                    self._clear_inflight_locked()
                                 err_msg = f"{type(retry_err).__name__}: {retry_err}"
                                 self.last_error = err_msg
                                 if not superseded and self._on_error:
                                     self._on_error(job.req.request_id, err_msg)
                                 continue
                 with self._cond:
-                    superseded = job.req.request_id != self._latest_submitted_id
-                    self._in_flight = False
-                    self._in_flight_trigger = ""
+                    superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                    self._clear_inflight_locked()
                 self.last_error = exc.message
                 if exc.code in (
                     "INSUFFICIENT_CREDITS",
@@ -939,8 +1010,8 @@ class CloudCoachWorker:
                     self._on_error(job.req.request_id, exc.message)
             except Exception as exc:
                 with self._cond:
-                    superseded = job.req.request_id != self._latest_submitted_id
-                    self._in_flight = False
+                    superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
+                    self._clear_inflight_locked()
                 err_msg = f"{type(exc).__name__}: {exc}"
                 self.last_error = err_msg
                 logger.warning("Cloud coach call failed for %s: %s", job.req.request_id, err_msg)

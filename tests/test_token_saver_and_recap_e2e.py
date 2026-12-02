@@ -85,7 +85,7 @@ def _write_png_file(path: Path, color: str) -> Path:
 
 
 def _build_test_store(tmp_path: Path) -> DataStore:
-    static = StaticAssetsManager(tmp_path / "static_cache", proxy_url="")
+    static = StaticAssetsManager(tmp_path / "static_cache", proxy_url="", fetcher=lambda _u: b"")
     static.hero_aliases["103"] = "Ahri"
     test_items = {
         # Cheap base components & consumables
@@ -420,7 +420,8 @@ def test_opening_brief_card_render_auto_expand_dismiss_and_balance_pill(
             assert drawer.opening_brief_card.isHidden() is True
             assert drawer._expanded is False
 
-            # Resetting state (new match) allows opening_brief_card again, and empty opening_brief auto-hides it
+            # Resetting state (new match) allows opening_brief_card again; empty opening_brief
+            # within the 90s keep-alive window preserves it, and hides cleanly once >= 90s elapsed
             drawer.reset_opening_brief_state()
             ctrl._on_coach_advice(opening_adv)
             qapp.processEvents()
@@ -432,6 +433,11 @@ def test_opening_brief_card_render_auto_expand_dismiss_and_balance_pill(
                 tactical_summary="敌方双回血已成型，直接锁莫雷洛秘典压制团战回复！",
                 opening_brief={},
             )
+            ctrl._on_coach_advice(later_adv)
+            qapp.processEvents()
+            assert drawer.opening_brief_card.isHidden() is False
+
+            drawer._opening_brief_shown_mono -= 95.0
             ctrl._on_coach_advice(later_adv)
             qapp.processEvents()
             assert drawer.opening_brief_card.isHidden() is True

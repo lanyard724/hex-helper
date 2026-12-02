@@ -252,7 +252,7 @@ class MatchRecapData:
     combo_completed: bool = False
     item_entries: tuple[tuple[str, str], ...] = ()  # (item_name, icon_path) up to 6
     item_ids: tuple[str, ...] = ()  # parallel raw item IDs for async icon hydration
-    ai_highlight: str = ""  # Retained strictly for backward compatibility with legacy callers
+    ai_highlight: str = ""  # Optional AI tactical callout rendered across all recap templates when non-empty
     dataset_patch: str = "26.23"
     # v2 telemetry & visual fields
     augment_icon_paths: tuple[str, ...] = ()  # parallel local PNG paths for up to 6 augments
@@ -1463,6 +1463,65 @@ def _draw_empty_items_box(p: QPainter, rect: QRectF) -> None:
     p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "暂未采集到终局装备数据")
 
 
+def _draw_ai_highlight_strip(
+    p: QPainter,
+    rect: QRectF,
+    highlight_text: str,
+    *,
+    tag: str = "AI 战术复盘",
+    font_px: int = 10,
+) -> None:
+    """Render a compact Hextech callout banner for non-empty AI tactical highlights."""
+    clean = " ".join((highlight_text or "").split())
+    if not clean or rect.width() < 80.0 or rect.height() < 22.0:
+        return
+
+    path = _chamfer_path(rect, 3.0)
+    p.fillPath(path, QColor(6, 16, 28, 212))
+    p.save()
+    p.setClipPath(path)
+    p.fillRect(QRectF(rect.left(), rect.top(), 2.8, rect.height()), QColor(_CYAN_PRIMARY))
+    p.restore()
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(10, 200, 185, 108), 0.95))
+    p.drawPath(path)
+
+    tag_f = _sans_font(max(9, font_px - 1), bold=True)
+    tag_fm = QFontMetricsF(tag_f)
+    tag_w = tag_fm.horizontalAdvance(tag) + 12.0
+    tag_h = 17.0
+    tag_x = rect.left() + 9.0
+    tag_y = rect.top() + (rect.height() - tag_h) * 0.5
+    tag_r = QRectF(tag_x, tag_y, tag_w, tag_h)
+    tag_p = _chamfer_path(tag_r, 2.0)
+    p.fillPath(tag_p, QColor(10, 200, 185, 34))
+    p.setPen(QPen(QColor(10, 200, 185, 125), 0.85))
+    p.drawPath(tag_p)
+    p.setFont(tag_f)
+    p.setPen(QColor(_CYAN_BRIGHT))
+    p.drawText(tag_r, Qt.AlignmentFlag.AlignCenter, tag)
+
+    tx = tag_r.right() + 9.0
+    max_tw = max(40.0, rect.right() - tx - 10.0)
+    tf = _sans_font(font_px, bold=False)
+    tfm = QFontMetricsF(tf)
+    lines = _wrap_text_max_lines(clean, tfm, max_tw, max_lines=2)
+    if not lines:
+        return
+
+    line_h = max(float(font_px) + 3.5, tfm.height())
+    total_th = len(lines) * line_h
+    start_y = rect.top() + max(2.0, (rect.height() - total_th) * 0.5)
+    p.setFont(tf)
+    for idx, line in enumerate(lines):
+        ly = start_y + idx * line_h
+        lr = QRectF(tx, ly, max_tw, line_h)
+        p.setPen(QColor(0, 0, 0, 175))
+        p.drawText(lr.translated(0.0, 0.8), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, line)
+        p.setPen(QColor(_GOLD_CREAM))
+        p.drawText(lr, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, line)
+
+
 # ---------------------------------------------------------------------------
 # Template 1: Endfield Operator Archive Asymmetrical Split (820 x 480)
 # ---------------------------------------------------------------------------
@@ -1676,14 +1735,23 @@ def _render_endfield_split(p: QPainter, data: MatchRecapData) -> None:
             _draw_item_slot_modern(p, QRectF(ix, 246.0, 42.0, 42.0), entry, idx, name_px=10, max_name_w=cell_w - 2.0)
 
     # Bottom Telemetry Split
+    hl_txt = (data.ai_highlight or "").strip()
+    tel_div_y = 311.0 if hl_txt else 318.0
+    tel_hdr_y = 317.0 if hl_txt else 328.0
+    tel_top_y = 335.0 if hl_txt else 348.0
+    tel_row_step = 35.0 if hl_txt else 48.0
+    tel_cell_h = 31.0 if hl_txt else 42.0
+    tel_single_h = 66.0 if hl_txt else 88.0
+    tel_vdiv_bot = 401.0 if hl_txt else 444.0
+
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-    p.drawLine(QPointF(rx, 318.0), QPointF(rx + rw, 318.0))
+    p.drawLine(QPointF(rx, tel_div_y), QPointF(rx + rw, tel_div_y))
 
     has_stats, stat_cells = _prepare_stat_items(data)
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_GOLD_PRIMARY))
     p.drawText(
-        QRectF(rx, 328.0, 220.0, 14.0),
+        QRectF(rx, tel_hdr_y, 220.0, 14.0),
         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         "FINAL STATS // 属性面板" if has_stats else "MATCH PROFILE // 对局摘要",
     )
@@ -1693,82 +1761,96 @@ def _render_endfield_split(p: QPainter, data: MatchRecapData) -> None:
         cols = 4 if len(stat_cells) > 6 else max(2, min(4, (len(stat_cells) + 1) // 2))
         rows = 2 if len(stat_cells) > cols else 1
         scw = stat_w / float(cols)
-        cell_h = 42.0 if rows == 2 else 88.0
+        cell_h = tel_cell_h if rows == 2 else tel_single_h
+        lbl_y_off = 3.0 if hl_txt else 4.0
+        val_y_off = 14.0 if hl_txt else 18.0
+        val_h = max(14.0, cell_h - (16.0 if hl_txt else 22.0))
         for idx, sc_item in enumerate(stat_cells[: cols * rows]):
             r_i, c_i = divmod(idx, cols)
             sx = rx + c_i * scw
-            sy = 348.0 + r_i * 48.0
+            sy = tel_top_y + r_i * tel_row_step
             p.fillRect(QRectF(sx, sy, scw - 5.0, cell_h), QColor(10, 20, 32, 165))
             if sc_item.highlighted:
                 p.fillRect(QRectF(sx, sy, 2.0, cell_h), QColor(_GOLD_PRIMARY))
             p.setFont(_sans_font(9, bold=False))
             p.setPen(QColor(_GOLD_PRIMARY if sc_item.highlighted else _TEXT_MUTED))
-            p.drawText(QRectF(sx + 5.0, sy + 4.0, scw - 10.0, 13.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.short_label)
-            p.setFont(_mono_font(13, bold=True, letter_spacing=0.2))
+            p.drawText(QRectF(sx + 5.0, sy + lbl_y_off, scw - 10.0, 12.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.short_label)
+            p.setFont(_mono_font(12 if hl_txt else 13, bold=True, letter_spacing=0.2))
             p.setPen(QColor(_GOLD_CREAM))
-            p.drawText(QRectF(sx + 5.0, sy + 18.0, scw - 10.0, cell_h - 22.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.value)
+            p.drawText(QRectF(sx + 5.0, sy + val_y_off, scw - 10.0, val_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.value)
     else:
         scw = stat_w / 2.0
+        lbl_y_off = 3.0 if hl_txt else 4.0
+        val_y_off = 14.0 if hl_txt else 18.0
+        val_h = 15.0 if hl_txt else 20.0
         for idx, sc_item in enumerate(stat_cells[:4]):
             r_i, c_i = divmod(idx, 2)
             sx = rx + c_i * scw
-            sy = 348.0 + r_i * 48.0
-            p.fillRect(QRectF(sx, sy, scw - 6.0, 42.0), QColor(10, 20, 32, 165))
+            sy = tel_top_y + r_i * tel_row_step
+            p.fillRect(QRectF(sx, sy, scw - 6.0, tel_cell_h), QColor(10, 20, 32, 165))
             if sc_item.highlighted:
-                p.fillRect(QRectF(sx, sy, 2.0, 42.0), QColor(_GOLD_PRIMARY))
+                p.fillRect(QRectF(sx, sy, 2.0, tel_cell_h), QColor(_GOLD_PRIMARY))
             p.setFont(_sans_font(9, bold=False))
             p.setPen(QColor(_GOLD_PRIMARY if sc_item.highlighted else _TEXT_MUTED))
-            p.drawText(QRectF(sx + 7.0, sy + 4.0, scw - 14.0, 13.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.full_label)
+            p.drawText(QRectF(sx + 7.0, sy + lbl_y_off, scw - 14.0, 12.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.full_label)
             sc_w = scw - 14.0
-            vf = _sans_font(11, bold=True)
+            vf = _sans_font(10 if hl_txt else 11, bold=True)
             vfm = QFontMetricsF(vf)
             if vfm.horizontalAdvance(sc_item.value) > sc_w:
-                vf = _sans_font(10, bold=True)
+                vf = _sans_font(9 if hl_txt else 10, bold=True)
                 vfm = QFontMetricsF(vf)
             v_el = vfm.elidedText(sc_item.value, Qt.TextElideMode.ElideRight, sc_w)
             p.setFont(vf)
             p.setPen(QColor(_GOLD_CREAM))
-            p.drawText(QRectF(sx + 7.0, sy + 18.0, sc_w, 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, v_el)
+            p.drawText(QRectF(sx + 7.0, sy + val_y_off, sc_w, val_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, v_el)
 
     vx = rx + stat_w + 10.0
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-    p.drawLine(QPointF(vx, 328.0), QPointF(vx, 444.0))
+    p.drawLine(QPointF(vx, tel_hdr_y), QPointF(vx, tel_vdiv_bot))
 
     cx = vx + 14.0
     cw = rx + rw - cx
     combat = _prepare_combat_summary(data)
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_CYAN_PRIMARY))
-    p.drawText(QRectF(cx, 328.0, cw, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA // 战绩")
+    p.drawText(QRectF(cx, tel_hdr_y, cw, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA // 战绩")
 
+    hl_y = 334.0 if hl_txt else 348.0
     p.setFont(_sans_font(10, bold=False))
     p.setPen(QColor(_TEXT_MUTED))
-    p.drawText(QRectF(cx, 348.0, 62.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_label)
+    p.drawText(QRectF(cx, hl_y, 62.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_label)
     p.setFont(_mono_font(14, bold=True))
     p.setPen(QColor(_GOLD_CREAM if combat.is_carry or not combat.has_dmg else _CYAN_BRIGHT))
-    p.drawText(QRectF(cx + 58.0, 346.0, 74.0, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_val)
+    p.drawText(QRectF(cx + 58.0, hl_y - 2.0, 74.0, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_val)
     p.setFont(_mono_font(10, bold=True))
     p.setPen(QColor(_CYAN_BRIGHT))
-    p.drawText(QRectF(cx + cw - 78.0, 348.0, 78.0, 16.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
+    p.drawText(QRectF(cx + cw - 78.0, hl_y, 78.0, 16.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
 
-    p.fillRect(QRectF(cx, 370.0, cw, 3.5), QColor(255, 255, 255, 24))
-    bar_g = QLinearGradient(cx, 370.0, cx + cw * combat.fill_ratio, 370.0)
+    bar_y = 354.0 if hl_txt else 370.0
+    p.fillRect(QRectF(cx, bar_y, cw, 3.5), QColor(255, 255, 255, 24))
+    bar_g = QLinearGradient(cx, bar_y, cx + cw * combat.fill_ratio, bar_y)
     bar_g.setColorAt(0.0, QColor(_GOLD_PRIMARY))
     bar_g.setColorAt(1.0, QColor(_CYAN_PRIMARY))
-    p.fillRect(QRectF(cx, 370.0, cw * combat.fill_ratio, 3.5), QBrush(bar_g))
+    p.fillRect(QRectF(cx, bar_y, cw * combat.fill_ratio, 3.5), QBrush(bar_g))
 
     mcw = (cw - 8.0) / 2.0
+    c_top = 363.0 if hl_txt else 384.0
+    c_step = 21.0 if hl_txt else 31.0
+    c_h = 18.0 if hl_txt else 26.0
     for idx, (clbl, cval, ccol) in enumerate(combat.cells):
         r_i, c_i = divmod(idx, 2)
         mx = cx + c_i * (mcw + 8.0)
-        my = 384.0 + r_i * 31.0
-        p.fillRect(QRectF(mx, my, mcw, 26.0), QColor(10, 20, 32, 165))
+        my = c_top + r_i * c_step
+        p.fillRect(QRectF(mx, my, mcw, c_h), QColor(10, 20, 32, 165))
         p.setFont(_sans_font(9, bold=False))
         p.setPen(QColor(_TEXT_MUTED))
-        p.drawText(QRectF(mx + 6.0, my, 52.0, 26.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, clbl)
-        p.setFont(_mono_font(11, bold=True))
+        p.drawText(QRectF(mx + 6.0, my, 52.0, c_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, clbl)
+        p.setFont(_mono_font(10 if hl_txt else 11, bold=True))
         p.setPen(ccol)
-        p.drawText(QRectF(mx + 46.0, my, mcw - 52.0, 26.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cval)
+        p.drawText(QRectF(mx + 46.0, my, mcw - 52.0, c_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cval)
+
+    if hl_txt:
+        _draw_ai_highlight_strip(p, QRectF(rx, 410.0, rw, 40.0), hl_txt, font_px=10)
 
     patch_txt = (data.dataset_patch or "26.23").strip()
     p.setPen(QPen(QColor(200, 170, 110, 65), 1.0))
@@ -1945,12 +2027,15 @@ def _render_cinematic_banner(p: QPainter, data: MatchRecapData) -> None:
 
     pad = 24.0
     aw = lw - pad * 2.0
+    hl_txt = (data.ai_highlight or "").strip()
 
     # 1. Single horizontal row of augments (0..6)
     augs = list(data.augments[:6])
     aug_icons = tuple(data.augment_icon_paths or ())
+    aug_y = 252.0 if hl_txt else 256.0
+    aug_h = 44.0 if hl_txt else 46.0
     if not augs:
-        _draw_empty_augments_box(p, QRectF(pad, 256.0, aw, 46.0))
+        _draw_empty_augments_box(p, QRectF(pad, aug_y, aw, aug_h))
     else:
         n = len(augs)
         agap = 6.0 if n >= 6 else 8.0
@@ -1958,65 +2043,76 @@ def _render_cinematic_banner(p: QPainter, data: MatchRecapData) -> None:
         ico_sz = 20.0 if n >= 6 else 24.0
         n_px = 10 if n >= 6 else 11
         for idx, (aname, rar) in enumerate(augs):
-            ar = QRectF(pad + idx * (apw + agap), 256.0, apw, 46.0)
+            ar = QRectF(pad + idx * (apw + agap), aug_y, apw, aug_h)
             ico_p = aug_icons[idx] if idx < len(aug_icons) else ""
             _draw_augment_bar_modern(p, ar, aname, rar, ico_p, idx, style="top_bar", icon_sz=ico_sz, name_px=n_px)
 
     # 2. Middle Split: Items + Combat Summary
+    mid_hdr_y = 304.0 if hl_txt else 314.0
+    item_y = 321.0 if hl_txt else 333.0
+    item_sz = 40.0 if hl_txt else 42.0
     items = list(data.item_entries[:6])
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_GOLD_PRIMARY))
-    p.drawText(QRectF(pad, 314.0, 220.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"FINAL BUILD  ·  0{len(items)} / 06")
+    p.drawText(QRectF(pad, mid_hdr_y, 220.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"FINAL BUILD  ·  0{len(items)} / 06")
     if not items:
-        _draw_empty_items_box(p, QRectF(pad, 333.0, 456.0, 62.0))
+        _draw_empty_items_box(p, QRectF(pad, item_y, 456.0, 58.0 if hl_txt else 62.0))
     else:
         icw = 456.0 / 6.0
         for idx in range(6):
-            ix = pad + idx * icw + (icw - 42.0) * 0.5
+            ix = pad + idx * icw + (icw - item_sz) * 0.5
             entry = items[idx] if idx < len(items) else None
-            _draw_item_slot_modern(p, QRectF(ix, 333.0, 42.0, 42.0), entry, idx, name_px=10, max_name_w=icw - 2.0)
+            _draw_item_slot_modern(p, QRectF(ix, item_y, item_sz, item_sz), entry, idx, name_px=10, max_name_w=icw - 2.0)
 
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-    p.drawLine(QPointF(494.0, 314.0), QPointF(494.0, 404.0))
+    p.drawLine(QPointF(494.0, mid_hdr_y), QPointF(494.0, 385.0 if hl_txt else 404.0))
 
     cx, cw = 510.0, lw - pad - 510.0
     combat = _prepare_combat_summary(data)
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_CYAN_PRIMARY))
-    p.drawText(QRectF(cx, 314.0, cw, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA")
+    p.drawText(QRectF(cx, mid_hdr_y, cw, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA")
+    c_hl_y = 320.0 if hl_txt else 331.0
     p.setFont(_sans_font(10, bold=False))
     p.setPen(QColor(_TEXT_MUTED))
-    p.drawText(QRectF(cx, 331.0, 70.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_label)
+    p.drawText(QRectF(cx, c_hl_y, 70.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_label)
     p.setFont(_mono_font(14, bold=True))
     p.setPen(QColor(_GOLD_CREAM if combat.is_carry or not combat.has_dmg else _CYAN_BRIGHT))
-    p.drawText(QRectF(cx + 58.0, 330.0, 76.0, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_val)
+    p.drawText(QRectF(cx + 58.0, c_hl_y - 1.0, 76.0, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, combat.headline_val)
     p.setFont(_mono_font(10, bold=True))
     p.setPen(QColor(_CYAN_BRIGHT))
-    p.drawText(QRectF(cx + cw - 82.0, 331.0, 82.0, 16.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
+    p.drawText(QRectF(cx + cw - 82.0, c_hl_y, 82.0, 16.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
 
-    p.fillRect(QRectF(cx, 353.0, cw, 3.5), QColor(255, 255, 255, 24))
-    bg = QLinearGradient(cx, 353.0, cx + cw * combat.fill_ratio, 353.0)
+    c_bar_y = 340.0 if hl_txt else 353.0
+    p.fillRect(QRectF(cx, c_bar_y, cw, 3.5), QColor(255, 255, 255, 24))
+    bg = QLinearGradient(cx, c_bar_y, cx + cw * combat.fill_ratio, c_bar_y)
     bg.setColorAt(0.0, QColor(_GOLD_PRIMARY))
     bg.setColorAt(1.0, QColor(_CYAN_PRIMARY))
-    p.fillRect(QRectF(cx, 353.0, cw * combat.fill_ratio, 3.5), QBrush(bg))
+    p.fillRect(QRectF(cx, c_bar_y, cw * combat.fill_ratio, 3.5), QBrush(bg))
 
     ccw = (cw - 8.0) / 2.0
+    c_cell_top = 349.0 if hl_txt else 362.0
+    c_cell_step = 19.0 if hl_txt else 22.0
+    c_cell_h = 17.0 if hl_txt else 20.0
     for idx, (clbl, cval, ccol) in enumerate(combat.cells):
         r_i, c_i = divmod(idx, 2)
         mx = cx + c_i * (ccw + 8.0)
-        my = 362.0 + r_i * 22.0
+        my = c_cell_top + r_i * c_cell_step
         p.setFont(_sans_font(9, bold=False))
         p.setPen(QColor(_TEXT_MUTED))
-        p.drawText(QRectF(mx, my, 54.0, 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, clbl)
+        p.drawText(QRectF(mx, my, 54.0, c_cell_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, clbl)
         p.setFont(_mono_font(11, bold=True))
         p.setPen(ccol)
-        p.drawText(QRectF(mx + 44.0, my, ccw - 44.0, 20.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cval)
+        p.drawText(QRectF(mx + 44.0, my, ccw - 44.0, c_cell_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cval)
 
     # 3. Bottom Stat Ticker Strip
+    tick_top = 392.0 if hl_txt else 414.0
+    tick_h = 40.0 if hl_txt else 50.0
+    tick_bot = tick_top + 1.0 + tick_h + 1.0
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-    p.drawLine(QPointF(pad, 414.0), QPointF(lw - pad, 414.0))
-    p.drawLine(QPointF(pad, 466.0), QPointF(lw - pad, 466.0))
-    p.fillRect(QRectF(pad, 415.0, aw, 50.0), QColor(9, 17, 29, 165))
+    p.drawLine(QPointF(pad, tick_top), QPointF(lw - pad, tick_top))
+    p.drawLine(QPointF(pad, tick_bot), QPointF(lw - pad, tick_bot))
+    p.fillRect(QRectF(pad, tick_top + 1.0, aw, tick_h), QColor(9, 17, 29, 165))
 
     has_stats, stat_cells = _prepare_stat_items(data)
     cols = max(1, len(stat_cells))
@@ -2025,22 +2121,25 @@ def _render_cinematic_banner(p: QPainter, data: MatchRecapData) -> None:
         tx = pad + idx * tcw
         if idx > 0:
             p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
-            p.drawLine(QPointF(tx, 422.0), QPointF(tx, 458.0))
+            p.drawLine(QPointF(tx, tick_top + 7.0), QPointF(tx, tick_bot - 7.0))
         if sc_item.highlighted:
-            p.fillRect(QRectF(tx + 12.0, 415.0, tcw - 24.0, 2.0), QColor(_GOLD_PRIMARY))
+            p.fillRect(QRectF(tx + 12.0, tick_top + 1.0, tcw - 24.0, 2.0), QColor(_GOLD_PRIMARY))
         p.setFont(_sans_font(9, bold=False))
         p.setPen(QColor(_GOLD_PRIMARY if sc_item.highlighted else _TEXT_MUTED))
-        p.drawText(QRectF(tx + 4.0, 420.0, tcw - 8.0, 15.0), Qt.AlignmentFlag.AlignCenter, sc_item.full_label)
-        vf = _mono_font(14 if has_stats else 12, bold=True)
+        p.drawText(QRectF(tx + 4.0, tick_top + (4.0 if hl_txt else 6.0), tcw - 8.0, 14.0), Qt.AlignmentFlag.AlignCenter, sc_item.full_label)
+        vf = _mono_font((13 if has_stats else 11) if hl_txt else (14 if has_stats else 12), bold=True)
         v_el = QFontMetricsF(vf).elidedText(sc_item.value, Qt.TextElideMode.ElideRight, tcw - 12.0)
         p.setFont(vf)
         p.setPen(QColor(_GOLD_CREAM))
-        p.drawText(QRectF(tx + 4.0, 436.0, tcw - 8.0, 22.0), Qt.AlignmentFlag.AlignCenter, v_el)
+        p.drawText(QRectF(tx + 4.0, tick_top + (19.0 if hl_txt else 22.0), tcw - 8.0, 20.0), Qt.AlignmentFlag.AlignCenter, v_el)
+
+    if hl_txt:
+        _draw_ai_highlight_strip(p, QRectF(pad, 440.0, aw, 36.0), hl_txt, font_px=10)
 
     patch_txt = (data.dataset_patch or "26.23").strip()
     p.setFont(_mono_font(8, bold=False, letter_spacing=1.2))
     p.setPen(QColor(_TEXT_FAINT))
-    p.drawText(QRectF(pad, 472.0, aw, 16.0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, f"HEXHELPER  //  ARAM MAYHEM {patch_txt} ENGINE")
+    p.drawText(QRectF(pad, 480.0 if hl_txt else 472.0, aw, 15.0 if hl_txt else 16.0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, f"HEXHELPER  //  ARAM MAYHEM {patch_txt} ENGINE")
 
     p.setPen(QPen(QColor(200, 170, 110, 95), 1.0))
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2264,18 +2363,28 @@ def _render_diagonal_hologram(p: QPainter, data: MatchRecapData) -> None:
     p.setPen(QPen(QColor(_GOLD_PRIMARY), 1.3))
     p.drawLine(QPointF(0.0, dock_y), QPointF(lw, dock_y))
 
+    hl_txt = (data.ai_highlight or "").strip()
     items = list(data.item_entries[:6])
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_GOLD_PRIMARY))
-    p.drawText(QRectF(16.0, dock_y + 10.0, 200.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"FINAL BUILD  ·  0{len(items)} / 06")
+    p.drawText(
+        QRectF(16.0, dock_y + (6.0 if hl_txt else 10.0), 200.0, 14.0),
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        f"FINAL BUILD  ·  0{len(items)} / 06",
+    )
     if not items:
-        _draw_empty_items_box(p, QRectF(16.0, dock_y + 32.0, 426.0, 62.0))
+        _draw_empty_items_box(p, QRectF(16.0, dock_y + (24.0 if hl_txt else 32.0), 426.0, 52.0 if hl_txt else 62.0))
     else:
         icw = 426.0 / 6.0
+        slot_sz = 38.0 if hl_txt else 42.0
+        slot_y = dock_y + (22.0 if hl_txt else 32.0)
         for idx in range(6):
-            ix = 16.0 + idx * icw + (icw - 42.0) * 0.5
+            ix = 16.0 + idx * icw + (icw - slot_sz) * 0.5
             entry = items[idx] if idx < len(items) else None
-            _draw_item_slot_modern(p, QRectF(ix, dock_y + 32.0, 42.0, 42.0), entry, idx, name_px=10, max_name_w=icw - 2.0)
+            _draw_item_slot_modern(p, QRectF(ix, slot_y, slot_sz, slot_sz), entry, idx, name_px=10, max_name_w=icw - 2.0)
+
+    if hl_txt:
+        _draw_ai_highlight_strip(p, QRectF(16.0, 434.0, 426.0, 40.0), hl_txt, tag="AI 复盘", font_px=10)
 
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
     p.drawLine(QPointF(450.0, dock_y + 12.0), QPointF(450.0, lh - 12.0))
@@ -2525,22 +2634,27 @@ def _render_editorial_glass(p: QPainter, data: MatchRecapData) -> None:
         p.setPen(QColor(_GOLD_PRIMARY))
         p.drawText(QRectF(info_x, 84.0, info_max_w, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "◈ 海克斯大乱斗 · ARAM MAYHEM")
 
-    # Smoked-glass Augments Row (y: 130..198)
+    hl_txt = (data.ai_highlight or "").strip()
+
+    # Smoked-glass Augments Row (y: 130..198 or compact 118..183)
     augs = list(data.augments[:6])
     aug_icons = tuple(data.augment_icon_paths or ())
     aug_den = 6 if len(augs) == 6 else max(4, len(augs))
+    aug_hdr_y = 118.0 if hl_txt else 130.0
+    aug_row_y = 135.0 if hl_txt else 147.0
+    aug_row_h = 48.0 if hl_txt else 50.0
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_GOLD_PRIMARY))
-    p.drawText(QRectF(pad, 130.0, 220.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "HEXTECH AUGMENTS")
+    p.drawText(QRectF(pad, aug_hdr_y, 220.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "HEXTECH AUGMENTS")
     p.setPen(QColor(_CYAN_PRIMARY))
     p.drawText(
-        QRectF(lw - pad - 80.0, 130.0, 80.0, 14.0),
+        QRectF(lw - pad - 80.0, aug_hdr_y, 80.0, 14.0),
         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
         f"0{len(augs)} / 0{aug_den}" if augs else "00 / 04",
     )
 
     if not augs:
-        _draw_empty_augments_box(p, QRectF(pad, 147.0, aw, 50.0))
+        _draw_empty_augments_box(p, QRectF(pad, aug_row_y, aw, aug_row_h))
     else:
         n = len(augs)
         agap = 6.0 if n >= 6 else 8.0
@@ -2548,29 +2662,34 @@ def _render_editorial_glass(p: QPainter, data: MatchRecapData) -> None:
         ico_sz = 20.0 if n >= 6 else 24.0
         n_px = 10 if n >= 6 else 11
         for idx, (aname, rar) in enumerate(augs):
-            ar = QRectF(pad + idx * (apw + agap), 147.0, apw, 50.0)
+            ar = QRectF(pad + idx * (apw + agap), aug_row_y, apw, aug_row_h)
             ico_p = aug_icons[idx] if idx < len(aug_icons) else ""
             _draw_augment_bar_modern(p, ar, aname, rar, ico_p, idx, style="smoked_glass", icon_sz=ico_sz, name_px=n_px)
 
-    # Floating 6 Items Row (y: 218..304)
+    # Floating 6 Items Row (y: 218..304 or compact 194..273)
     items = list(data.item_entries[:6])
+    item_hdr_y = 194.0 if hl_txt else 218.0
+    item_row_y = 212.0 if hl_txt else 238.0
+    item_sz = 42.0 if hl_txt else 44.0
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.1))
     p.setPen(QColor(_GOLD_PRIMARY))
-    p.drawText(QRectF(pad, 218.0, 200.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "FINAL BUILD")
+    p.drawText(QRectF(pad, item_hdr_y, 200.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "FINAL BUILD")
     p.setPen(QColor(_CYAN_PRIMARY))
-    p.drawText(QRectF(lw - pad - 80.0, 218.0, 80.0, 14.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"0{len(items)} / 06")
+    p.drawText(QRectF(lw - pad - 80.0, item_hdr_y, 80.0, 14.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"0{len(items)} / 06")
 
     if not items:
-        _draw_empty_items_box(p, QRectF(pad, 238.0, aw, 64.0))
+        _draw_empty_items_box(p, QRectF(pad, item_row_y, aw, 58.0 if hl_txt else 64.0))
     else:
         icw = aw / 6.0
         for idx in range(6):
-            ix = pad + idx * icw + (icw - 44.0) * 0.5
+            ix = pad + idx * icw + (icw - item_sz) * 0.5
             entry = items[idx] if idx < len(items) else None
-            _draw_item_slot_modern(p, QRectF(ix, 238.0, 44.0, 44.0), entry, idx, name_px=10, max_name_w=icw - 4.0)
+            _draw_item_slot_modern(p, QRectF(ix, item_row_y, item_sz, item_sz), entry, idx, name_px=10, max_name_w=icw - 4.0)
 
-    # Unified Translucent Glass Footer Deck (y: 326..446)
-    deck_r = QRectF(pad, 326.0, aw, 120.0)
+    # Unified Translucent Glass Footer Deck (y: 326..446 or compact 281..395)
+    deck_y = 281.0 if hl_txt else 326.0
+    deck_h = 114.0 if hl_txt else 120.0
+    deck_r = QRectF(pad, deck_y, aw, deck_h)
     deck_p = _chamfer_path(deck_r, 4.0)
     p.fillPath(deck_p, QColor(4, 11, 20, 188))
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2578,10 +2697,13 @@ def _render_editorial_glass(p: QPainter, data: MatchRecapData) -> None:
     p.drawPath(deck_p)
 
     has_stats, stat_cells = _prepare_stat_items(data)
+    st_hdr_y = deck_y + (9.0 if hl_txt else 10.0)
+    st_top_y = deck_y + (28.0 if hl_txt else 30.0)
+    st_row_step = 39.0 if hl_txt else 41.0
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.0))
     p.setPen(QColor(_GOLD_PRIMARY))
     p.drawText(
-        QRectF(pad + 14.0, 336.0, 200.0, 14.0),
+        QRectF(pad + 14.0, st_hdr_y, 200.0, 14.0),
         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         "FINAL STATS // 终局面板" if has_stats else "MATCH PROFILE // 对局摘要",
     )
@@ -2591,19 +2713,19 @@ def _render_editorial_glass(p: QPainter, data: MatchRecapData) -> None:
         for idx, sc_item in enumerate(stat_cells[:8]):
             r_i, c_i = divmod(idx, 4)
             sx = pad + 14.0 + c_i * scw
-            sy = 356.0 + r_i * 41.0
+            sy = st_top_y + r_i * st_row_step
             p.setFont(_sans_font(9, bold=False))
             p.setPen(QColor(_GOLD_PRIMARY if sc_item.highlighted else _TEXT_MUTED))
             p.drawText(QRectF(sx, sy, scw - 6.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.full_label)
-            p.setFont(_mono_font(14, bold=True))
+            p.setFont(_mono_font(13 if hl_txt else 14, bold=True))
             p.setPen(QColor(_GOLD_CREAM))
-            p.drawText(QRectF(sx, sy + 15.0, scw - 6.0, 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.value)
+            p.drawText(QRectF(sx, sy + 14.0, scw - 6.0, 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sc_item.value)
     else:
         scw = 340.0 / 2.0
         for idx, sc_item in enumerate(stat_cells[:4]):
             r_i, c_i = divmod(idx, 2)
             sx = pad + 14.0 + c_i * scw
-            sy = 356.0 + r_i * 41.0
+            sy = st_top_y + r_i * st_row_step
             if sc_item.highlighted:
                 p.fillRect(QRectF(sx, sy + 3.0, 2.0, 28.0), QColor(_GOLD_PRIMARY))
             tx_off = 6.0 if sc_item.highlighted else 0.0
@@ -2617,36 +2739,42 @@ def _render_editorial_glass(p: QPainter, data: MatchRecapData) -> None:
             p.drawText(QRectF(sx + tx_off, sy + 15.0, scw - 10.0, 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, v_el)
 
     p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-    p.drawLine(QPointF(386.0, 336.0), QPointF(386.0, 436.0))
+    p.drawLine(QPointF(386.0, st_hdr_y), QPointF(386.0, deck_y + deck_h - 10.0))
 
     cx, cw = 402.0, lw - pad - 14.0 - 402.0
     combat = _prepare_combat_summary(data)
-    p.fillRect(QRectF(cx, 337.5, 3.0, 11.0), QColor(_CYAN_PRIMARY))
+    p.fillRect(QRectF(cx, st_hdr_y + 1.5, 3.0, 11.0), QColor(_CYAN_PRIMARY))
     p.setFont(_mono_font(9, bold=True, letter_spacing=1.0))
     p.setPen(QColor(_CYAN_PRIMARY))
-    p.drawText(QRectF(cx + 8.0, 336.0, 140.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA // 战绩")
+    p.drawText(QRectF(cx + 8.0, st_hdr_y, 140.0, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA // 战绩")
     p.setFont(_mono_font(11, bold=True))
     p.setPen(QColor(_GOLD_CREAM if combat.is_carry or not combat.has_dmg else _CYAN_BRIGHT))
     short_hl = "输出" if combat.has_dmg else "参团"
-    p.drawText(QRectF(cx + cw - 175.0, 334.0, 96.0, 18.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{short_hl} {combat.headline_val}")
+    p.drawText(QRectF(cx + cw - 175.0, st_hdr_y - 2.0, 96.0, 18.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{short_hl} {combat.headline_val}")
     p.setPen(QColor(_CYAN_BRIGHT))
-    p.drawText(QRectF(cx + cw - 78.0, 334.0, 78.0, 18.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
+    p.drawText(QRectF(cx + cw - 78.0, st_hdr_y - 2.0, 78.0, 18.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, combat.right_tag)
 
-    p.fillRect(QRectF(cx, 356.0, cw, 5.0), QColor(255, 255, 255, 24))
-    bg_bar = QLinearGradient(cx, 356.0, cx + cw * combat.fill_ratio, 356.0)
+    c_bar_y = deck_y + (29.0 if hl_txt else 30.0)
+    p.fillRect(QRectF(cx, c_bar_y, cw, 5.0), QColor(255, 255, 255, 24))
+    bg_bar = QLinearGradient(cx, c_bar_y, cx + cw * combat.fill_ratio, c_bar_y)
     bg_bar.setColorAt(0.0, QColor(_GOLD_PRIMARY))
     bg_bar.setColorAt(1.0, QColor(_CYAN_PRIMARY))
-    p.fillRect(QRectF(cx, 356.0, cw * combat.fill_ratio, 5.0), QBrush(bg_bar))
+    p.fillRect(QRectF(cx, c_bar_y, cw * combat.fill_ratio, 5.0), QBrush(bg_bar))
 
     ccw = cw / 4.0
+    c_lbl_y = deck_y + (46.0 if hl_txt else 50.0)
+    c_val_y = deck_y + (66.0 if hl_txt else 70.0)
     for idx, (clbl, cval, ccol) in enumerate(combat.cells):
         mx = cx + idx * ccw
         p.setFont(_sans_font(9, bold=False))
         p.setPen(QColor(_TEXT_MUTED))
-        p.drawText(QRectF(mx, 376.0, ccw, 16.0), Qt.AlignmentFlag.AlignCenter, clbl)
+        p.drawText(QRectF(mx, c_lbl_y, ccw, 16.0), Qt.AlignmentFlag.AlignCenter, clbl)
         p.setFont(_mono_font(14, bold=True))
         p.setPen(ccol)
-        p.drawText(QRectF(mx, 396.0, ccw, 22.0), Qt.AlignmentFlag.AlignCenter, cval)
+        p.drawText(QRectF(mx, c_val_y, ccw, 22.0), Qt.AlignmentFlag.AlignCenter, cval)
+
+    if hl_txt:
+        _draw_ai_highlight_strip(p, QRectF(pad, 403.0, aw, 42.0), hl_txt, font_px=10)
 
     # Bottom technical baseline
     patch_txt = (data.dataset_patch or "26.23").strip()

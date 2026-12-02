@@ -120,11 +120,17 @@ def test_lobby_scout_computes_mvp_premade_and_graceful_hidden_fallback() -> None
     assert snap.top_enemy_card.rank_label == "钻一"
     assert snap.degraded_count == 1
 
+    p2_card = next(c for c in snap.my_team if c.puuid == "p2")
+    assert p2_card.aram_games == 0
+    assert p2_card.hex_rating == 0
+    assert p2_card.is_unrated is True
+
     e3_card = next(c for c in snap.enemy_team if c.puuid == "e3")
     assert isinstance(e3_card, PlayerScoutCard)
     assert e3_card.hidden_history is True
-    assert e3_card.hex_rating > 1500  # Fallback still estimates from rank tier
-    assert 1200 <= e3_card.hex_rating <= 4200
+    assert e3_card.hex_rating == 0
+    assert e3_card.is_unrated is True
+    assert e3_card.rank_label == "暂无评分"
 
     # Enemy duo premade detected from shared gameIds
     e1_card = next(c for c in snap.enemy_team if c.puuid == "e1")
@@ -253,7 +259,12 @@ def test_lobby_scout_team_two_auto_detect_loss_streak_and_empty_session(tmp_path
     degraded = scout_lobby_readonly(_AllHiddenLcu(), store=store, pace_s=0.0)  # type: ignore[arg-type]
     assert degraded is not None
     assert degraded.degraded_count == 10
-    assert all(c.hidden_history and c.hex_rating == 1900 and c.rank_label == "未定级" for c in degraded.my_team + degraded.enemy_team)
+    assert all(
+        c.hidden_history and c.hex_rating == 0 and c.is_unrated and c.rank_label == "暂无评分"
+        for c in degraded.my_team + degraded.enemy_team
+    )
+    assert degraded.mvp_card is None
+    assert degraded.top_enemy_card is None
     assert degraded.mvp_lead_gap == 0
 
 
@@ -409,7 +420,22 @@ def test_server_coach_gateway_callout_handles_malformed_and_bool_ratings() -> No
         )
         assert "估分1" not in callout
         assert "战争之影(1)" not in callout
-        assert "暗黑元首" in callout
+        assert callout == ""
+
+        premade_callout = _build_lobby_scout_callout(
+            {
+                "lobby_scout": {
+                    "top_enemy_champion": "暗黑元首",
+                    "top_enemy_rating": bad_val,
+                    "ally_mvp_champion": "战争之影",
+                    "ally_mvp_rating": bad_val,
+                    "enemy_premades": ["2黑(暗黑元首+不祥之刃)"],
+                }
+            }
+        )
+        assert "估分1" not in premade_callout
+        assert "战争之影(1)" not in premade_callout
+        assert "敌方车队:2黑(暗黑元首+不祥之刃)" in premade_callout
 
     # Valid numeric string float degrades cleanly without throwing
     float_str_callout = _build_lobby_scout_callout(

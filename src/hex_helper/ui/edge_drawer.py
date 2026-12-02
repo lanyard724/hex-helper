@@ -40,6 +40,8 @@ from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
+    GRIEVOUS_WOUNDS_ITEMS,
+    SHIELD_BREAK_ITEMS,
     DynamicItemRec,
     MatchupThreatProfile,
     NextBuyPlan,
@@ -263,6 +265,7 @@ class EdgeBuildDrawer(QWidget):
     _AUTO_HEIGHT_CUSHION_PX = 20
     _QWIDGETSIZE_MAX = 16777215
     BRIEF_AUTO_COLLAPSE_MS = 20_000
+    BRIEF_KEEPALIVE_S = 90.0
     QUICK_CONFIRM_HIGH_CONF_MS = 15_000
     QUICK_CONFIRM_LOW_CONF_MS = 35_000
     PLAN_B_RESCAN_COOLDOWN_MS = 1_500
@@ -409,6 +412,9 @@ class EdgeBuildDrawer(QWidget):
         self._opening_brief_data: dict[str, str] = {}
         self._opening_brief_dismissed: bool = False
         self._opening_brief_compacted: bool = False
+        self._opening_brief_shown_mono: float = 0.0
+        self._brief_restore_timer_pending: bool = False
+        self._was_expanded_when_picker_opened: bool = False
         self._brief_auto_collapse_timer = QTimer(self)
         self._brief_auto_collapse_timer.setSingleShot(True)
         self._brief_auto_collapse_timer.setInterval(self.BRIEF_AUTO_COLLAPSE_MS)
@@ -630,6 +636,16 @@ class EdgeBuildDrawer(QWidget):
         )
         self.warn_lbl.hide()
         body_lay.addWidget(self.warn_lbl)
+
+        self.band_fallback_lbl = QLabel("")
+        self.band_fallback_lbl.setWordWrap(True)
+        self.band_fallback_lbl.setStyleSheet(
+            "background-color: rgba(54, 38, 10, 224); color: #FDE68A; "
+            "border: 1px solid #C89B3C; border-left: 2px solid #FDE68A; border-radius: 2px; "
+            "padding: 3px 6px; font-size: 10px; font-weight: bold;"
+        )
+        self.band_fallback_lbl.hide()
+        body_lay.addWidget(self.band_fallback_lbl)
 
         # 1.25. ZERO-NEW-WINDOW COLLAPSIBLE 10-PLAYER LOBBY RADAR CARD (auto-collapses into top_threat_lbl at 90s)
         self.radar_card = QFrame()
@@ -1871,6 +1887,19 @@ class EdgeBuildDrawer(QWidget):
         if clean:
             self.mode_badge_lbl.setToolTip(f"已自动切换至「{clean}」大数据胜率表，对局结束后自动恢复")
 
+    def set_data_band_status(self, band_mode: str, has_high_band: bool) -> None:
+        """Show explicit fallback notice in drawer when high/blended band is selected without top-5% data."""
+        raw = str(band_mode or "all").strip().lower()
+        if raw in ("high", "blended") and not has_high_band:
+            self.band_fallback_lbl.setText("⚠ 当前补丁无前5%统计，已自动回退全量数据")
+            self.band_fallback_lbl.setToolTip(
+                "当前补丁缺少 bands/high 前 5% 高分分段统计，出装/海克斯计算已自动回退至全量数据"
+            )
+            self.band_fallback_lbl.show()
+        else:
+            self.band_fallback_lbl.setText("")
+            self.band_fallback_lbl.hide()
+
     def _rebuild_scaled_dynamic_widgets(self) -> None:
         self._last_roadmap_sig = ()
         self._render_decision_cards()
@@ -2803,6 +2832,9 @@ class EdgeBuildDrawer(QWidget):
             )
         if self._expanded:
             self._schedule_post_layout_height_sync()
+        if self._expanded and self._brief_restore_timer_pending:
+            self._brief_restore_timer_pending = False
+            self._maybe_restart_brief_auto_collapse_timer()
         if self._expanded and self._pending_auto_unseal:
             self._pending_auto_unseal = False
             QTimer.singleShot(120, self._safe_play_ingame_auto_unseal)
@@ -3135,6 +3167,16 @@ class EdgeBuildDrawer(QWidget):
         if self._picker_active != active:
             self._picker_active = active
             self._render_decision_cards()
+            if active:
+                self._was_expanded_when_picker_opened = bool(self._expanded)
+                self._brief_restore_timer_pending = False
+            else:
+                if self._expanded:
+                    self._brief_restore_timer_pending = False
+                    self._maybe_restart_brief_auto_collapse_timer()
+                elif self._was_expanded_when_picker_opened:
+                    self._brief_restore_timer_pending = True
+                self._was_expanded_when_picker_opened = False
             if self._expanded and self.isVisible():
                 self._reposition_right_edge()
 
@@ -3559,10 +3601,24 @@ class EdgeBuildDrawer(QWidget):
         if self._on_select_archetype:
             self._on_select_archetype(str(profile or "").strip().upper())
 
+    def _maybe_restart_brief_auto_collapse_timer(self) -> None:
+        """Restart remaining 90s brief auto-collapse timer when restored within the 90s window."""
+        if (
+            self._expanded
+            and not self._is_full_locked
+            and self._opening_brief_data
+            and not self._opening_brief_dismissed
+            and self._opening_brief_shown_mono > 0.0
+        ):
+            elapsed = max(0.0, time.monotonic() - self._opening_brief_shown_mono)
+            if elapsed < self.BRIEF_KEEPALIVE_S:
+                rem_ms = max(5000, int((self.BRIEF_KEEPALIVE_S - elapsed) * 1000))
+                self._brief_auto_collapse_timer.start(rem_ms)
+
     def _on_brief_auto_collapse_timeout(self) -> None:
         if not self._expanded:
             return
-        if self._is_player_dead or self.underMouse():
+        if self._is_player_dead or self.underMouse() or self._picker_active:
             return
         self.set_expanded(False)
 
@@ -3570,6 +3626,7 @@ class EdgeBuildDrawer(QWidget):
         """Hide the opening 10-player brief card for the remainder of the current match."""
         if self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
+        self._brief_restore_timer_pending = False
         self._opening_brief_dismissed = True
         self.opening_brief_card.hide()
         self._emit_subcard_action("opening_brief", "dismiss", {"visible": False})
@@ -3584,6 +3641,9 @@ class EdgeBuildDrawer(QWidget):
         self._opening_brief_seal_dismissed = False
         self._opening_brief_compacted = False
         self._opening_brief_data = {}
+        self._opening_brief_shown_mono = 0.0
+        self._brief_restore_timer_pending = False
+        self._was_expanded_when_picker_opened = False
         self.opening_brief_title_lbl.setText("◈ 开局 10 人作战简报")
         self.opening_brief_title_lbl.setToolTip("")
         self.opening_brief_card.setToolTip("")
@@ -3635,6 +3695,12 @@ class EdgeBuildDrawer(QWidget):
         return False
 
     @staticmethod
+    def _fmt_rating(card: PlayerScoutCard, *, with_unit: bool = False) -> str:
+        if getattr(card, "is_unrated", False) or card.hex_rating <= 0:
+            return "暂无评分"
+        return f"{card.hex_rating}分" if with_unit else str(card.hex_rating)
+
+    @staticmethod
     def _format_radar_summary(snapshot: LobbyScoutSnapshot) -> str:
         mvp = snapshot.mvp_card
         enemy = snapshot.top_enemy_card
@@ -3646,14 +3712,21 @@ class EdgeBuildDrawer(QWidget):
             )
             if same_player:
                 ally_top = snapshot.my_team[0] if snapshot.my_team else None
-                left = f"RANK 01 敌大腿 {enemy.champion_name} {enemy.hex_rating}{gap}"
-                right = f" · 我方 {ally_top.champion_name} {ally_top.hex_rating}" if ally_top is not None else ""
+                left = f"RANK 01 敌大腿 {enemy.champion_name} {EdgeBuildDrawer._fmt_rating(enemy)}{gap}"
+                right = (
+                    f" · 我方 {ally_top.champion_name} {EdgeBuildDrawer._fmt_rating(ally_top)}"
+                    if ally_top is not None
+                    else ""
+                )
                 return left + right
-            return f"RANK 01 {mvp.champion_name} {mvp.hex_rating}{gap} · 敌大腿 {enemy.champion_name} {enemy.hex_rating}"
+            return (
+                f"RANK 01 {mvp.champion_name} {EdgeBuildDrawer._fmt_rating(mvp)}{gap} "
+                f"· 敌大腿 {enemy.champion_name} {EdgeBuildDrawer._fmt_rating(enemy)}"
+            )
         if mvp is not None:
-            return f"RANK 01 {mvp.champion_name} {mvp.hex_rating}{gap}"
+            return f"RANK 01 {mvp.champion_name} {EdgeBuildDrawer._fmt_rating(mvp)}{gap}"
         if enemy is not None:
-            return f"敌大腿 {enemy.champion_name} {enemy.hex_rating}"
+            return f"敌大腿 {enemy.champion_name} {EdgeBuildDrawer._fmt_rating(enemy)}"
         return ""
 
     def _rebuild_radar_detail_rows(self, snapshot: LobbyScoutSnapshot) -> None:
@@ -3691,7 +3764,7 @@ class EdgeBuildDrawer(QWidget):
                     f"border: none; background: transparent; color: {'#FDE68A' if card.is_mvp_carry else '#E2E8F0'}; "
                     f"font-size: {fs9}px; font-weight: bold;"
                 )
-                meta_parts = [str(card.hex_rating)]
+                meta_parts = [self._fmt_rating(card)]
                 if card.rank_label:
                     meta_parts.append(card.rank_label)
                 if card.aram_games > 0:
@@ -3750,8 +3823,8 @@ class EdgeBuildDrawer(QWidget):
             and (self._match_game_time_s >= 90.0 or self._radar_dismissed)
         ):
             ec = self._lobby_scout.top_enemy_card
-            threat_txt = f"敌大腿:{_clip_text(ec.champion_name, 6)} {ec.hex_rating}"
-            detail_parts = [f"{ec.hex_rating}分"]
+            threat_txt = f"敌大腿:{_clip_text(ec.champion_name, 6)} {self._fmt_rating(ec)}"
+            detail_parts = [self._fmt_rating(ec, with_unit=True)]
             if ec.rank_label:
                 detail_parts.append(ec.rank_label)
             if ec.aram_games > 0:
@@ -3900,6 +3973,8 @@ class EdgeBuildDrawer(QWidget):
             )
         if advice is None:
             self._opening_brief_data = {}
+            self._opening_brief_shown_mono = 0.0
+            self._brief_restore_timer_pending = False
             self.opening_brief_card.hide()
             self._advice_gold_snapshot = None
             self._advice_items_snapshot = ()
@@ -3911,7 +3986,21 @@ class EdgeBuildDrawer(QWidget):
             if self._expanded and self.isVisible():
                 self._schedule_post_layout_height_sync()
             return
-        self._opening_brief_data = normalize_opening_brief(advice.opening_brief)
+        incoming_brief = normalize_opening_brief(advice.opening_brief)
+        if incoming_brief:
+            self._opening_brief_data = incoming_brief
+            self._opening_brief_shown_mono = time.monotonic()
+            self._brief_restore_timer_pending = False
+        else:
+            keep_brief_alive = bool(
+                self._opening_brief_data
+                and not self._opening_brief_dismissed
+                and self._match_game_time_s < self.BRIEF_KEEPALIVE_S
+                and self._opening_brief_shown_mono > 0.0
+                and (time.monotonic() - self._opening_brief_shown_mono) < self.BRIEF_KEEPALIVE_S
+            )
+            if not keep_brief_alive:
+                self._opening_brief_data = {}
         shown_brief = self._render_opening_brief()
         self._advice_gold_snapshot = self._my_gold
         self._advice_items_snapshot = self._my_items
@@ -3921,7 +4010,7 @@ class EdgeBuildDrawer(QWidget):
         self._render_decision_cards()
         self.coach_card.trigger_pulse("#0AC8B9", duration_ms=560)
         self.next_buy_card.trigger_pulse("#C8AA6E", duration_ms=480)
-        if shown_brief:
+        if incoming_brief and shown_brief:
             self.opening_brief_card.trigger_pulse("#0AC8B9", duration_ms=560)
             if allow_auto_expand and not self._expanded and not self._is_full_locked:
                 self.set_expanded(True)
@@ -4673,6 +4762,93 @@ class EdgeBuildDrawer(QWidget):
                     coach_primary = unowned[0]
                     coach_backup = unowned[1] if len(unowned) > 1 else None
 
+        ai_age_s = (
+            (time.monotonic() - self._advice_received_mono)
+            if self._advice_received_mono > 0.0
+            else 0.0
+        )
+        if (
+            coach_primary is not None
+            and ai_age_s >= 90.0
+            and not is_full_build
+            and plan is not None
+            and plan.target is not None
+        ):
+            tid_norm = normalize_item_id(plan.target.item_id)
+            target_cand_id = coach_primary.item_id or self._find_item_id_by_name(coach_primary.name)
+            cand_norm = normalize_item_id(target_cand_id) if target_cand_id else ""
+            if tid_norm and tid_norm != cand_norm:
+                t_info = store.get_item_info(tid_norm) if store is not None else None
+                c_info = store.get_item_info(cand_norm) if (store is not None and cand_norm) else None
+                t_parts = (
+                    tuple(str(x) for x in (getattr(plan.target, "counter_tags", ()) or ()))
+                    + tuple(str(x) for x in (getattr(plan.target, "tags", ()) or ()))
+                    + tuple(str(x) for x in (getattr(plan.target, "reasons", ()) or ()))
+                )
+                c_text = " ".join(
+                    str(x)
+                    for x in (
+                        getattr(coach_primary, "name", ""),
+                        getattr(coach_primary, "priority", ""),
+                        getattr(coach_primary, "reason", ""),
+                    )
+                    if x
+                )
+                t_gw = bool(
+                    (t_info is not None and t_info.has_grievous)
+                    or tid_norm in GRIEVOUS_WOUNDS_ITEMS
+                    or any("重伤" in s for s in t_parts)
+                )
+                c_gw = bool(
+                    (c_info is not None and c_info.has_grievous)
+                    or cand_norm in GRIEVOUS_WOUNDS_ITEMS
+                    or ("重伤" in c_text)
+                )
+                t_sb = bool(
+                    (t_info is not None and t_info.has_shield_break)
+                    or tid_norm in SHIELD_BREAK_ITEMS
+                    or any("破盾" in s for s in t_parts)
+                )
+                c_sb = bool(
+                    (c_info is not None and c_info.has_shield_break)
+                    or cand_norm in SHIELD_BREAK_ITEMS
+                    or ("破盾" in c_text)
+                )
+                t_mr = any("魔抗" in s for s in t_parts)
+                c_mr = bool(
+                    "魔抗" in c_text
+                    or (
+                        c_info is not None
+                        and (
+                            "SpellBlock" in (c_info.tags or ())
+                            or float((c_info.stats or {}).get("FlatSpellBlockMod", 0.0) or 0.0) > 0.0
+                        )
+                    )
+                )
+                t_ar = any("护甲" in s for s in t_parts)
+                c_ar = bool(
+                    "护甲" in c_text
+                    or (
+                        c_info is not None
+                        and (
+                            "Armor" in (c_info.tags or ())
+                            or float((c_info.stats or {}).get("FlatArmorMod", 0.0) or 0.0) > 0.0
+                        )
+                    )
+                )
+                t_counter = any("反制" in s for s in t_parts)
+                c_counter = "反制" in c_text
+                lacks_counter = (
+                    (t_gw and not c_gw)
+                    or (t_sb and not c_sb)
+                    or (t_mr and not c_mr)
+                    or (t_ar and not c_ar)
+                    or (t_counter and not c_counter and not ((t_gw and c_gw) or (t_sb and c_sb)))
+                )
+                if lacks_counter:
+                    coach_primary = None
+                    coach_backup = None
+
         target_id = ""
         target_name = ""
         target_norm = ""
@@ -4711,13 +4887,37 @@ class EdgeBuildDrawer(QWidget):
             target_norm = normalize_item_id(target_id)
             is_full_build_swap = bool(
                 (is_full_build and target_norm not in ELIXIR_IDS)
-                or (swap_rec is not None)
+                or (swap_rec is not None and target_norm not in ELIXIR_IDS)
             )
             eff_cost, eff_aff, eff_gap, live_hint = (
                 compute_item_buy_now(store, target_id, self._my_items, self._my_gold)
-                if (store and target_id)
+                if (store and target_id and store.get_item_info(target_id).gold > 0)
                 else (0, False, 0, "")
             )
+
+            det_swap_txt = ""
+            raw_sell_id = str(getattr(adv, "swap_sell_id", "") or "").strip() if adv is not None else ""
+            if is_full_build_swap and raw_sell_id and store is not None and target_id:
+                sell_id = normalize_item_id(raw_sell_id)
+                if sell_id and item_is_owned(sell_id, self._my_items):
+                    sinfo = store.get_item_info(sell_id)
+                    tinfo = store.get_item_info(target_id)
+                    if sinfo.gold > 0 and tinfo.gold > 0:
+                        sell_name = store.display_item_name(sell_id, sinfo.name)
+                        refund = int(round(sinfo.gold * 0.70))
+                        kept_items = [x for x in self._my_items if normalize_item_id(x) != sell_id]
+                        kept_eff = compute_item_buy_now(store, target_id, kept_items, self._my_gold)[0]
+                        target_price = kept_eff if kept_eff > 0 else int(tinfo.gold)
+                        net_cost = max(0, target_price - refund)
+                        net_gap = max(0, net_cost - int(self._my_gold))
+                        eff_cost = net_cost
+                        eff_aff = net_gap == 0
+                        eff_gap = net_gap
+                        if net_gap <= 0:
+                            det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 可直换（退{refund}G，净需{net_cost}G）"
+                        else:
+                            det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 差 {net_gap}G（退{refund}G，净需{net_cost}G）"
+
             pill_eff_cost, pill_aff, pill_gap = eff_cost, eff_aff, eff_gap
             if is_full_build and target_norm in ELIXIR_IDS:
                 self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_name}")
@@ -4731,29 +4931,40 @@ class EdgeBuildDrawer(QWidget):
             self.next_reason_lbl.setText(_clip_text(coach_primary.reason, reason_limit))
             self.next_reason_lbl.setToolTip(coach_primary.reason)
 
-            # Use Coach buy_now ONLY if freshly matched to current gold/items & primary is still #1;
-            # otherwise recompute at 0ms from live gold so shop advice NEVER lags behind!
-            # Preserve explicit swap wording ("卖"/"换") across gold drift when items are unchanged.
-            coach_buy_has_swap = bool(adv.buy_now and ("卖" in adv.buy_now or "换" in adv.buy_now))
-            preserve_swap_buy_now = bool(
-                is_full_build_swap
-                and not items_changed
-                and coach_buy_has_swap
-                and adv.next_items
-                and coach_primary is adv.next_items[0]
-            )
-            use_coach_buy_now = bool(
-                adv.buy_now
-                and adv.next_items
-                and coach_primary is adv.next_items[0]
-                and (not advice_stale or preserve_swap_buy_now)
-            )
-            buy_txt = adv.buy_now if use_coach_buy_now else (live_hint or f"目标：{target_name}")
+            # Local 0ms compute_item_buy_now is authoritative for non-swap items; fall back to
+            # adv.buy_now only when local component math is unavailable.
+            if not is_full_build_swap:
+                if live_hint:
+                    buy_txt = live_hint
+                elif adv.buy_now and adv.next_items and coach_primary is adv.next_items[0]:
+                    buy_txt = adv.buy_now
+                else:
+                    buy_txt = f"目标：{target_name}"
+            elif det_swap_txt:
+                buy_txt = det_swap_txt
+            else:
+                # Preserve explicit swap wording ("卖"/"换") across gold drift when items are unchanged.
+                coach_buy_has_swap = bool(adv.buy_now and ("卖" in adv.buy_now or "换" in adv.buy_now))
+                preserve_swap_buy_now = bool(
+                    not items_changed
+                    and coach_buy_has_swap
+                    and adv.next_items
+                    and coach_primary is adv.next_items[0]
+                )
+                use_coach_buy_now = bool(
+                    adv.buy_now
+                    and adv.next_items
+                    and coach_primary is adv.next_items[0]
+                    and (not advice_stale or preserve_swap_buy_now)
+                )
+                buy_txt = adv.buy_now if use_coach_buy_now else (live_hint or f"目标：{target_name}")
+
             if store and store.client_locale != "zh_cn" and coach_primary.name and target_name != coach_primary.name:
                 buy_txt = buy_txt.replace(coach_primary.name, target_name)
 
             if (
                 is_full_build_swap
+                and not det_swap_txt
                 and swap_rec is not None
                 and "卖" not in (coach_primary.reason or "")
             ):
@@ -4887,7 +5098,8 @@ class EdgeBuildDrawer(QWidget):
                     else:
                         buy_hint_disp = f"{matched_plan_swap} · {buy_hint_disp}"
             buy_has_swap = bool(bak_swap_text or "卖" in buy_hint_disp or "→换" in buy_hint_disp)
-            buy_limit = eff_buy_chars if (is_full_build_swap or buy_has_swap) else buy_chars
+            buy_is_opening = bool(getattr(plan, "is_opening_buy", False))
+            buy_limit = eff_buy_chars if (is_full_build_swap or buy_has_swap or buy_is_opening) else buy_chars
             self.buy_now_lbl.setText(f"💰 {_clip_text(buy_hint_disp, buy_limit)}")
             self.buy_now_lbl.setToolTip(buy_hint_disp)
         else:

@@ -21,6 +21,7 @@ from hex_helper.scoring.build_synergy import (
     AUGMENT_CRIT_CHANCE_MAP,
     DOUBLE_CRIT_HERO_IDS,
     EXEMPT_HYBRID_CRIT_AUGMENT_IDS,
+    NO_ULT_FORBIDDEN_ITEM_IDS,
     PURE_STAT_CRIT_AUGMENT_ID,
     SENNA_HERO_ID,
     TRYNDAMERE_HERO_ID,
@@ -59,8 +60,42 @@ _META_NON_COMBAT_AXES: frozenset[str] = frozenset({"GAMBLE_HIGHROLL", "MOBILITY_
 INSTANT_PRISMATIC_TRANSMUTE_IDS: frozenset[str] = frozenset({"1238"})
 NO_ULTIMATE_AUGMENT_ID = "1004"
 ULT_CYCLE_AUGMENT_IDS: frozenset[str] = frozenset(
-    {"1011", "1088", "1112", "1194", "1211", "1344", "1349", "2131", "3018", "3055", "3118", "3173"}
+    {"1011", "1088", "1112", "1194", "1211", "1344", "1349", "1413", "2131", "3018", "3055", "3118", "3173"}
 )
+_NO_ULT_ITEM_FALLBACK_NAMES: dict[str, str] = {
+    "6696": "公理圆弧",
+    "3118": "残疫",
+    "3050": "基克的聚合",
+    "2512": "猎魔人弩箭",
+    "3073": "海克斯注力刚壁",
+}
+
+
+def _owned_ult_forbidden_item_names(store: DataStore | None, my_items: Sequence[str]) -> list[str]:
+    """Return display names of owned items that depend on R and become useless under 1004."""
+    names: list[str] = []
+    for raw_iid in my_items:
+        raw_s = str(raw_iid or "").strip()
+        if not raw_s:
+            continue
+        nid = normalize_item_id(raw_s)
+        matched_id = nid if nid in NO_ULT_FORBIDDEN_ITEM_IDS else (raw_s if raw_s in NO_ULT_FORBIDDEN_ITEM_IDS else "")
+        if not matched_id:
+            continue
+        disp = ""
+        if store is not None:
+            cand = store.get_item_info(matched_id).name
+            if cand and not cand.startswith("装备#"):
+                disp = cand
+            elif raw_s != matched_id:
+                cand_raw = store.get_item_info(raw_s).name
+                if cand_raw and not cand_raw.startswith("装备#"):
+                    disp = cand_raw
+        if not disp:
+            disp = _NO_ULT_ITEM_FALLBACK_NAMES.get(matched_id, matched_id)
+        if disp not in names:
+            names.append(disp)
+    return names
 
 
 def _is_ult_cycle_augment(db: AugmentComboDatabase, augment_id: str) -> bool:
@@ -1357,6 +1392,10 @@ def build_combo_plan(
     scored_active.sort(key=lambda x: x[0], reverse=True)
     active_combos = tuple(p for _, _, p in scored_active[:3])
 
+    has_no_ult = NO_ULTIMATE_AUGMENT_ID in owned_set
+    has_ult_cycle = any(_is_ult_cycle_augment(db, oid) for oid in owned_ids)
+    has_ult_item = bool(_owned_ult_forbidden_item_names(store, my_items))
+
     # Gate A: Opening hero signature combos (strictly pool-filtered; dynamic top-eligible fallback)
     opening_combos: list[ActiveComboProgress] = []
     if not owned_set:
@@ -1384,6 +1423,8 @@ def build_combo_plan(
             top_elig = get_top_fn(hid, limit=8) if callable(get_top_fn) else []
             for aid, delta_v, pct_v in top_elig:
                 if not _is_aug_eligible(store, hid, aid):
+                    continue
+                if has_ult_item and aid == NO_ULTIMATE_AUGMENT_ID:
                     continue
                 if aid == PURE_STAT_CRIT_AUGMENT_ID and eff_crit >= 0.75:
                     continue
@@ -1425,8 +1466,6 @@ def build_combo_plan(
 
     # Candidate follow-up augments to chase / save reroll dice for
     best_by_aug: dict[str, ComboFollowUp] = {}
-    has_no_ult = NO_ULTIMATE_AUGMENT_ID in owned_set
-    has_ult_cycle = any(_is_ult_cycle_augment(db, oid) for oid in owned_ids)
 
     def _consider_target(
         aid: str,
@@ -1441,7 +1480,9 @@ def build_combo_plan(
     ) -> None:
         if aid in owned_set:
             return
-        if (has_no_ult and _is_ult_cycle_augment(db, aid)) or (has_ult_cycle and aid == NO_ULTIMATE_AUGMENT_ID):
+        if (has_no_ult and _is_ult_cycle_augment(db, aid)) or (
+            (has_ult_cycle or has_ult_item) and aid == NO_ULTIMATE_AUGMENT_ID
+        ):
             return
         # Gate B: Authoritative pool filter (handles shared follow_ups cleanly)
         if not _is_aug_eligible(store, hid, aid):
@@ -1711,6 +1752,7 @@ def evaluate_picker_combos(
         r for r in db.entries if any(a in owned_set for a in r.core_augments)
     ]
     owned_ult_ids = [oid for oid in owned_ids if _is_ult_cycle_augment(db, oid)]
+    owned_ult_item_names = _owned_ult_forbidden_item_names(store, my_items)
 
     def _eval_base_card_advice(
         slot_index: int,
@@ -1786,6 +1828,19 @@ def evaluate_picker_combos(
                 verdict_label="禁R冲突·废卡",
                 combo_delta=-24.0,
                 reason=f"已选大招系【{'/'.join(ult_names[:2])}】，回归基本功将禁用R技能导致核心失效",
+                combo_name="",
+                gamble=False,
+            )
+        if aid == NO_ULTIMATE_AUGMENT_ID and owned_ult_item_names:
+            return PickerCardComboAdvice(
+                slot_index=slot_index,
+                augment_id=aid,
+                name=nm,
+                rarity=rar,
+                verdict="conflict",
+                verdict_label="禁R冲突·废装",
+                combo_delta=-20.0,
+                reason=f"已出大招触发装【{'/'.join(owned_ult_item_names[:2])}】，回归基本功禁用R技能将导致该装备失效",
                 combo_name="",
                 gamble=False,
             )
@@ -2159,7 +2214,7 @@ def evaluate_picker_combos(
 
     def _is_ult_conflicted(cand_aid: str) -> bool:
         return (has_no_ult and _is_ult_cycle_augment(db, cand_aid)) or (
-            bool(owned_ult_ids) and cand_aid == NO_ULTIMATE_AUGMENT_ID
+            (bool(owned_ult_ids) or bool(owned_ult_item_names)) and cand_aid == NO_ULTIMATE_AUGMENT_ID
         )
 
     reroll_advice = ""

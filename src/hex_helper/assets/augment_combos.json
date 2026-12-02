@@ -1017,10 +1017,10 @@
       "profile": "TANK",
       "core_augments": [
         "1329",
-        "1392",
         "1358"
       ],
       "follow_ups": [
+        "1392",
         "2088",
         "1018",
         "1149",
@@ -1283,7 +1283,7 @@
       "HASTE_LOOP"
     ],
     "1034": [
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1036": [
       "AUTO_ONHIT",
@@ -1339,15 +1339,14 @@
     ],
     "1057": [
       "TANK_HP",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1058": [
       "AUTO_ONHIT",
       "HASTE_LOOP"
     ],
     "1060": [
-      "TANK_HP",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1061": [
       "AP_SPELL"
@@ -1380,7 +1379,7 @@
     ],
     "1074": [
       "TANK_HP",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1076": [
       "SHIELD_HEAL"
@@ -1426,7 +1425,6 @@
     ],
     "1098": [
       "HASTE_LOOP",
-      "SHIELD_HEAL",
       "MOBILITY_DASH"
     ],
     "1103": [
@@ -1561,8 +1559,7 @@
       "GAMBLE_HIGHROLL"
     ],
     "1301": [
-      "SHIELD_HEAL",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "1305": [
       "MOBILITY_DASH"
@@ -1582,8 +1579,8 @@
       "SHIELD_HEAL"
     ],
     "1315": [
-      "SHIELD_HEAL",
-      "MOBILITY_DASH"
+      "MOBILITY_DASH",
+      "UTILITY_SUSTAIN"
     ],
     "1318": [
       "AP_SPELL"
@@ -1651,7 +1648,8 @@
       "TANK_HP"
     ],
     "1347": [
-      "SHIELD_HEAL"
+      "MOBILITY_DASH",
+      "UTILITY_SUSTAIN"
     ],
     "1348": [
       "MOBILITY_DASH"
@@ -1677,8 +1675,7 @@
       "HASTE_LOOP"
     ],
     "1375": [
-      "SHIELD_HEAL",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "1379": [
       "SHIELD_HEAL"
@@ -1702,12 +1699,12 @@
       "AP_SPELL"
     ],
     "1392": [
-      "TANK_HP",
-      "SHIELD_HEAL"
+      "MOBILITY_DASH",
+      "UTILITY_SUSTAIN"
     ],
     "1401": [
-      "SHIELD_HEAL",
-      "TANK_HP"
+      "TANK_HP",
+      "UTILITY_SUSTAIN"
     ],
     "1402": [
       "GAMBLE_HIGHROLL"
@@ -1719,7 +1716,8 @@
       "GAMBLE_HIGHROLL"
     ],
     "1413": [
-      "TANK_HP"
+      "TANK_HP",
+      "ULT_CYCLE"
     ],
     "1415": [
       "BURN_DOT",
@@ -1796,7 +1794,7 @@
     ],
     "2073": [
       "AD_ATTACK",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "2076": [
       "TANK_HP"
@@ -1921,7 +1919,6 @@
       "TANK_HP"
     ],
     "2144": [
-      "SHIELD_HEAL",
       "TANK_HP"
     ],
     "2157": [
@@ -1960,8 +1957,7 @@
       "SHIELD_HEAL"
     ],
     "3051": [
-      "SHIELD_HEAL",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "3052": [
       "AP_SPELL",
@@ -2095,7 +2091,6 @@
       "TANK_HP"
     ],
     "3264": [
-      "SHIELD_HEAL",
       "TANK_HP"
     ],
     "3265": [

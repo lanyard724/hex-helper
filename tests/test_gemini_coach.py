@@ -10,12 +10,12 @@ from types import SimpleNamespace
 
 from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload
 from hex_helper.coach.gemini_coach import (
-    COACH_RESPONSE_SCHEMA,
     GeminiCallStats,
     GeminiCoachClient,
     GeminiCoachWorker,
     build_coach_prompt_payload,
     ground_coach_advice,
+    select_prompt_and_schema,
 )
 from hex_helper.data.provider import DatasetDescriptor, HeroStat, ItemStaticInfo
 from hex_helper.data.static_assets import StaticAssetsManager
@@ -125,7 +125,7 @@ def test_gemini_client_calls_interactions_with_hydrogen_xhigh_and_grounds_items(
     assert call["model"] == "gemini-4-hydrogen"
     assert call["generation_config"] == {"thinking_level": "medium"}
     assert captured_calls[1]["generation_config"] == {"thinking_level": "medium"}
-    assert call["response_format"]["schema"] == COACH_RESPONSE_SCHEMA
+    assert call["response_format"]["schema"] == select_prompt_and_schema("death_enemy_build_changed")[1]
     assert call["store"] is False
 
     # Grounding verification: 3084 already owned -> dropped; 狂徒铠甲 missing item_id -> canonicalized to 3083!

@@ -218,7 +218,8 @@ def test_mundo_heartsteel_beats_niche_survivorship_outliers_and_77_prefix_normal
     ]
     _, recs = optimize_next_items(store, "36", (), 1400.0, [], [], enemies, limit=4)
     ids = [r.item_id for r in recs]
-    assert ids[0] == "3084"  # 心之钢 MUST be #1!
+    # v1.56: Positive-WR mainstream Mundo items (3083 + 3065) outrank negative-WR 3084 (-0.74%) while still beating niche 2525/3109
+    assert ids[0] in ("3083", "3065")
     assert "3083" in ids[:3] and "3065" in ids[:3]
     assert "3109" not in ids[:3] and "2525" not in ids[:2]
 

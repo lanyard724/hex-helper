@@ -32,7 +32,7 @@ _FALLBACK_EXCLUSION_DATA: dict[str, Any] = {
         {"group_id": "immolate", "label_cn": "献祭系", "max_ownable": 1, "enforce_in_plan": True, "items": ["3068", "6660", "6664", "223069"]},
         {"group_id": "spellblade", "label_cn": "耀光咒刃系", "max_ownable": 1, "enforce_in_plan": True, "items": ["2510", "3057", "3078", "3100", "3508", "6662"]},
         {"group_id": "annul", "label_cn": "法术护盾系", "max_ownable": 1, "enforce_in_plan": True, "items": ["3102", "3814", "4632"]},
-        {"group_id": "tear_unstacked", "label_cn": "未叠满女神泪", "max_ownable": 1, "enforce_in_plan": False, "items": ["2526", "3003", "3004", "3070", "3119"]},
+        {"group_id": "tear_unstacked", "label_cn": "未叠满女神泪", "max_ownable": 1, "enforce_in_plan": True, "items": ["2526", "3003", "3004", "3070", "3119"]},
         {"group_id": "tear_pair_archangel", "label_cn": "大天使/炽天使", "max_ownable": 1, "enforce_in_plan": True, "items": ["3003", "3040"]},
         {"group_id": "tear_pair_manamune", "label_cn": "魔宗/魔切", "max_ownable": 1, "enforce_in_plan": True, "items": ["3004", "3042"]},
         {"group_id": "tear_pair_fimbul", "label_cn": "凛冬/末日寒冬", "max_ownable": 1, "enforce_in_plan": True, "items": ["3119", "3121"]},

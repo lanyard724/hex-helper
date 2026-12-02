@@ -168,10 +168,10 @@ def test_dual_modes_climb_vs_fun_uses_ceiling_tags_and_aram_balance() -> None:
     assert res_climb.goal_mode == "climb"
     assert res_fun.goal_mode == "fun"
 
-    # Climb prioritizes filling missing frontline tank over a high-ceiling AD carry
+    # Climb prioritizes filling missing frontline tank over a high-ceiling AD carry (Garen 86 is a non-engage Juggernaut)
     assert res_climb.best_swap is not None
     assert res_climb.best_swap.hero_id == "86"
-    assert res_climb.best_swap.reason == "补前排开团"
+    assert res_climb.best_swap.reason == "补重装前排"
     assert res_climb.best_five is not None and "冲分最优" in res_climb.best_five.tags
 
     # Fun prioritizes curated high-ceiling combo champion ("360" 莎弥拉)

@@ -23,7 +23,12 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
-from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload, utc_now_iso
+from hex_helper.bridge.protocol import (
+    CoachAdvicePayload,
+    CoachRequestPayload,
+    coach_request_lane,
+    utc_now_iso,
+)
 from hex_helper.cloud.client import CloudAdviseStats, CloudCoachError, CloudCoachWorker, CloudGatewayClient
 from hex_helper.cloud.session_store import DpapiSessionStore
 from hex_helper.cloud.updater import UpdateInfo, check_for_update, launch_update_installer, parse_update_info
@@ -38,6 +43,7 @@ from hex_helper.config import (
     resolve_thinking_level,
     save_config,
 )
+from hex_helper.data.aram_balance import get_aram_balance
 from hex_helper.data.aramhex_sync import AramHexSyncer
 from hex_helper.data.hero_signatures import get_hero_signature_db
 from hex_helper.data.provider import DatasetDescriptor
@@ -70,10 +76,16 @@ from hex_helper.scoring.augment_combo import (
     evaluate_picker_combos,
     export_combo_coach_context,
 )
-from hex_helper.scoring.build_synergy import is_transformative_augment, item_is_owned, normalize_item_id
+from hex_helper.scoring.build_synergy import (
+    get_augment_forbidden_item_ids,
+    is_transformative_augment,
+    item_is_owned,
+    normalize_item_id,
+)
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items, summarize_destiny_card_hint
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
+    SLOT1_HARD_LATE_AMPLIFIER_IDS,
     TIER2_BOOT_IDS,
     TRINKET_AND_FREE_ITEM_IDS,
     DynamicItemRec,
@@ -85,6 +97,7 @@ from hex_helper.scoring.matchup_optimizer import (
     build_next_buy_plan,
     canonicalize_item_id,
     compute_item_buy_now,
+    compute_warmog_hp_gap,
     get_hero_build_templates,
     infer_hero_profile,
     infer_unified_hero_profile,
@@ -163,6 +176,43 @@ logger = logging.getLogger(__name__)
 def _normalize_coach_tier(tier: str | None) -> str:
     raw = (tier or "a").strip().lower()
     return raw if raw in ("a", "b", "auto") else "a"
+
+
+def _format_compact_aram_mod(hero_id: str | int | None, only_significant: bool = False) -> str:
+    """Format compact Riot ARAM balance modifier string (e.g. '伤-8% 承+20%'), skipping 0% terms."""
+    hid = str(hero_id or "").strip()
+    if not hid:
+        return ""
+    bal = get_aram_balance(hid)
+    if bal is None:
+        return ""
+    if only_significant:
+        major = (
+            abs(bal.dmg_dealt - 1.0) >= 0.099
+            or abs(bal.dmg_taken - 1.0) >= 0.099
+            or abs(bal.healing - 1.0) >= 0.099
+            or abs(bal.shielding - 1.0) >= 0.099
+            or abs(bal.tenacity - 1.0) >= 0.099
+            or abs(bal.total_as - 1.0) >= 0.099
+            or abs(int(bal.ability_haste)) >= 10
+        )
+        if not major:
+            return ""
+    parts: list[str] = []
+    for label, val in (
+        ("伤", bal.dmg_dealt),
+        ("承", bal.dmg_taken),
+        ("治", bal.healing),
+        ("盾", bal.shielding),
+        ("韧", bal.tenacity),
+        ("攻速", bal.total_as),
+    ):
+        pct = int(round((float(val) - 1.0) * 100))
+        if pct != 0:
+            parts.append(f"{label}{pct:+d}%")
+    if int(bal.ability_haste) != 0:
+        parts.append(f"极{int(bal.ability_haste):+d}")
+    return " ".join(parts)
 
 
 def expected_augment_slots_for_level(level: int) -> int:
@@ -1055,6 +1105,7 @@ class HexHelperController:
     GAME_START_SCOUT_WAIT_MS = 2500
     ICON_VERIFY_DELAY_MS = 850
     ICON_VERIFY_CONF_THRESHOLD = 0.65
+    ICON_VERIFY_NON_CLICK_CONF_THRESHOLD = 0.75
     SMART_PICKER_GATE_DELTA_GAP = 0.012
     SMART_PICKER_GATE_DECISIVE_DELTA = 0.025
     MANUAL_F6_DEDUP_WINDOW_S = 10.0
@@ -1152,6 +1203,16 @@ class HexHelperController:
     _devlab_report_in_flight: bool = False
     _coach_invalidation_mono: float = 0.0
     _coach_request_dispatched_mono: dict[str, float] | None = None
+    _latest_advice: CoachAdvicePayload | None = None
+    _latest_picker_advice: CoachAdvicePayload | None = None
+    _latest_request_id: str = ""
+    _latest_request_trigger: str = ""
+    _latest_opening_req_id: str = ""
+    _latest_picker_req_id: str = ""
+    _latest_midgame_req_id: str = ""
+    _coach_request_lane_map: dict[str, str] | None = None
+    _frozen_pick_source: str = ""
+    _frozen_pick_confidence: float = 0.0
     _deferred_update_info: UpdateInfo | None = None
 
     @property
@@ -1399,8 +1460,13 @@ class HexHelperController:
             )
 
         self._latest_advice: CoachAdvicePayload | None = None
+        self._latest_picker_advice: CoachAdvicePayload | None = None
         self._latest_request_id: str = ""
         self._latest_request_trigger: str = ""
+        self._latest_opening_req_id: str = ""
+        self._latest_picker_req_id: str = ""
+        self._latest_midgame_req_id: str = ""
+        self._coach_request_lane_map: dict[str, str] = {}
         self._coach_invalidation_mono: float = 0.0
         self._coach_request_dispatched_mono: dict[str, float] = {}
         self._last_cards_seen_mono: float = 0.0
@@ -1525,6 +1591,7 @@ class HexHelperController:
             on_geometry_changed=self._on_overlay_geometry_changed,
             on_subcard_action=lambda card, act, meta: self._on_overlay_subcard_action("champ_select", card, act, meta),
         )
+        self.champ_overlay.set_data_band_mode(self._current_data_band_mode())
         if self.cfg.champ_window_pos and len(self.cfg.champ_window_pos) == 2:
             self.champ_overlay.move(int(self.cfg.champ_window_pos[0]), int(self.cfg.champ_window_pos[1]))
 
@@ -3065,12 +3132,24 @@ class HexHelperController:
             self.edge_drawer.populate_catalogs(self.store, self.datasets)
             if hasattr(self.combo_overlay, "set_locale_store"):
                 self.combo_overlay.set_locale_store(self.store)
+            if hasattr(self.champ_overlay, "set_data_band_mode"):
+                self.champ_overlay.set_data_band_mode(cfg.data_band_mode)
             if self._last_cs is not None and self.champ_overlay.isVisible():
-                self.champ_overlay.update_state(self._last_cs, self.store)
+                try:
+                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=cfg.data_band_mode)
+                except TypeError:
+                    self.champ_overlay.update_state(self._last_cs, self.store)
             if self.sm.is_degraded_2999:
                 self._refresh_degraded_sync_bar()
         if band_mode_changed or locale_changed:
             self._last_drawer_refresh_sig = None
+            if hasattr(self.champ_overlay, "set_data_band_mode"):
+                self.champ_overlay.set_data_band_mode(cfg.data_band_mode)
+            if band_mode_changed and self._last_cs is not None and self.champ_overlay.isVisible():
+                try:
+                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=cfg.data_band_mode)
+                except TypeError:
+                    self.champ_overlay.update_state(self._last_cs, self.store)
             if hasattr(self.lookup_window, "_refresh_data_band_hint"):
                 self.lookup_window._refresh_data_band_hint()
             self._refresh_drawer_view()
@@ -3162,9 +3241,15 @@ class HexHelperController:
         latest_id = str(getattr(self, "_latest_request_id", "") or "").strip()
         if latest_id and latest_id not in disp_map:
             disp_map[latest_id] = 0.0
+        for attr in ("_latest_opening_req_id", "_latest_picker_req_id", "_latest_midgame_req_id"):
+            lid = str(getattr(self, attr, "") or "").strip()
+            if lid and lid not in disp_map:
+                disp_map[lid] = 0.0
+            setattr(self, attr, "")
         self._latest_request_id = ""
+        self._latest_picker_advice = None
 
-    def _is_stale_coach_reply(self, request_id: str) -> bool:
+    def _is_stale_coach_reply(self, request_id: str, trigger_reason: str = "") -> bool:
         """Return True if a coach reply/error belongs to an invalidated or superseded request."""
         req_id = str(request_id or "").strip()
         if not req_id:
@@ -3174,7 +3259,29 @@ class HexHelperController:
         disp_mono = disp_map.get(req_id) if isinstance(disp_map, dict) else None
         if disp_mono is not None and inv_mono > 0.0 and float(disp_mono) < inv_mono:
             return True
+
         latest_id = str(getattr(self, "_latest_request_id", "") or "").strip()
+        lane = ""
+        lane_map = getattr(self, "_coach_request_lane_map", None)
+        if isinstance(lane_map, dict):
+            lane = str(lane_map.get(req_id, "") or "").strip()
+        if not lane:
+            req_meta_map = getattr(self, "_last_coach_req_meta", None)
+            meta_trig = (
+                str((req_meta_map.get(req_id) or {}).get("trigger_reason") or "").strip()
+                if isinstance(req_meta_map, dict)
+                else ""
+            )
+            eff_trig = meta_trig or (
+                str(trigger_reason or "").strip() if req_id != latest_id else ""
+            )
+            if eff_trig:
+                lane = coach_request_lane(eff_trig)
+        if lane:
+            lane_latest = str(getattr(self, f"_latest_{lane}_req_id", "") or "").strip()
+            if lane_latest:
+                return req_id != lane_latest
+
         if latest_id and req_id != latest_id:
             return True
         return False
@@ -3551,7 +3658,11 @@ class HexHelperController:
                 if not self.combo_overlay.isVisible():
                     self.combo_overlay.show_overlay()
             if self.sm.state == GameState.CHAMP_SELECT and self._last_cs is not None:
-                self.champ_overlay.update_state(self._last_cs, self.store)
+                band_now = self._current_data_band_mode()
+                try:
+                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=band_now)
+                except TypeError:
+                    self.champ_overlay.update_state(self._last_cs, self.store)
                 if not self.champ_overlay.isVisible():
                     self.champ_overlay.show_overlay()
 
@@ -4391,7 +4502,7 @@ class HexHelperController:
 
     def _on_gemini_advice(self, advice: CoachAdvicePayload, stats: GeminiCallStats) -> None:
         self._on_coach_advice(advice, latency_ms=stats.latency_ms, stats=stats)
-        if self._latest_request_id == advice.request_id:
+        if self._latest_request_id == advice.request_id or not self._is_stale_coach_reply(advice.request_id):
             self.lookup_window.set_test_connection_result(
                 True,
                 f"推演完成：{stats.model} ({stats.thinking_level}) · {stats.latency_ms}ms · tokens={stats.total_tokens} (thought={stats.thought_tokens})",
@@ -4926,10 +5037,17 @@ class HexHelperController:
         self._refresh_diagnostics()
 
     def _extract_coach_recommended_augment_id(self, advice: CoachAdvicePayload) -> str:
+        cards = self.sm.active_cards or self.sm.last_offered_cards
+        pick_slot_raw = getattr(advice, "pick_slot", -1)
+        pick_slot = int(pick_slot_raw) if pick_slot_raw is not None else -1
+        action = str(getattr(advice, "action", "") or "").strip().lower()
+        if pick_slot >= 0 and action != "reroll":
+            for c in cards:
+                if int(c.slot_index) == pick_slot:
+                    return str(c.augment.augment_id)
         tip = str(getattr(advice, "augment_pick_advice", "") or "").strip()
         if not tip:
             return ""
-        cards = self.sm.active_cards or self.sm.last_offered_cards
         best_pos = 10**9
         best_id = ""
         for c in cards:
@@ -4951,7 +5069,12 @@ class HexHelperController:
         devlab_on = bool(getattr(self, "_devlab_active", False))
         req_meta_map = getattr(self, "_last_coach_req_meta", None)
         req_meta = req_meta_map.get(advice.request_id, {}) if isinstance(req_meta_map, dict) else {}
-        trig_reason = str(req_meta.get("trigger_reason") or getattr(self, "_latest_request_trigger", "") or "")
+        meta_trig = str(req_meta.get("trigger_reason") or "").strip()
+        trig_reason = meta_trig or (
+            str(getattr(self, "_latest_request_trigger", "") or "")
+            if (advice.request_id and advice.request_id != getattr(self, "_latest_request_id", ""))
+            else ""
+        )
         grounding_stats = dict(getattr(stats, "grounding_stats", None) or {}) if stats is not None else {}
 
         eff_latency_ms = int(latency_ms or getattr(stats, "latency_ms", 0) or 0)
@@ -4965,13 +5088,13 @@ class HexHelperController:
             eff_model = "agent_bridge"
 
         # Timeline sync guard + late picker close guard: drop superseded or post-close picker replies!
-        is_superseded = self._is_stale_coach_reply(advice.request_id)
+        is_superseded = self._is_stale_coach_reply(advice.request_id, trigger_reason=trig_reason)
         is_late_picker = bool(trig_reason == "augment_picking" and self.sm.state != GameState.AUGMENT_PICKING)
         if is_superseded or is_late_picker:
             logger.info(
                 "Dropping stale coach advice for %s (latest=%s, trigger=%s, state=%s)",
                 advice.request_id,
-                self._latest_request_id,
+                getattr(self, "_latest_request_id", ""),
                 trig_reason,
                 self.sm.state.value,
             )
@@ -4992,6 +5115,65 @@ class HexHelperController:
                 if trig_reason == "augment_picking":
                     stale_payload["arrived_before_pick"] = False
                 self._emit_devlab("coach", "ai_coach_turn_telemetry", stale_payload)
+            return
+
+        # Dedicated picker-lane isolation: NEVER lock/reconcile items or overwrite opening_brief/midgame advice!
+        if trig_reason == "augment_picking":
+            if not getattr(advice, "offered_card_ids", ()) and isinstance(req_meta, dict):
+                meta_cards = tuple(
+                    str(cid).strip()
+                    for cid in (req_meta.get("offered_card_ids") or ())
+                    if str(cid).strip()
+                )
+                if meta_cards:
+                    advice = replace(advice, offered_card_ids=meta_cards)
+            self._latest_picker_advice = advice
+            if devlab_on:
+                rec_aug_id = self._extract_coach_recommended_augment_id(advice)
+                in_picker = self.sm.state == GameState.AUGMENT_PICKING
+                if advice.request_id and advice.request_id == getattr(self, "_active_picker_coach_req_id", ""):
+                    self._active_picker_coach_arrived = in_picker
+                    self._active_picker_coach_aug_advice = rec_aug_id
+                self._emit_devlab(
+                    "coach",
+                    "ai_coach_turn_telemetry",
+                    {
+                        "request_id": str(advice.request_id or ""),
+                        "trigger_reason": trig_reason,
+                        "model": eff_model,
+                        "thinking_level": str(getattr(stats, "thinking_level", "") or ""),
+                        "latency_ms": eff_latency_ms,
+                        "input_tokens": int(getattr(stats, "input_tokens", 0) or 0),
+                        "output_tokens": int(getattr(stats, "output_tokens", 0) or 0),
+                        "thought_tokens": int(getattr(stats, "thought_tokens", 0) or 0),
+                        "total_tokens": int(getattr(stats, "total_tokens", 0) or 0),
+                        "stale_dropped": False,
+                        "local_vs_coach_disagreed": False,
+                        "local_top_item_id": "",
+                        "coach_top_items": [],
+                        "recommended_augment_id": rec_aug_id,
+                        "grounding_stats": grounding_stats,
+                        "arrived_before_pick": in_picker,
+                    },
+                )
+                if self._action_tracker is not None:
+                    self._action_tracker.record_coach_advice(
+                        float(self._current_game_time_s() or 0.0),
+                        request_id=str(advice.request_id or ""),
+                        trigger_reason=trig_reason,
+                        recommended_item_ids=[],
+                        recommended_augment_id=rec_aug_id,
+                        latency_ms=float(eff_latency_ms),
+                    )
+            if hasattr(self.edge_drawer, "set_coach_pending"):
+                self.edge_drawer.set_coach_pending(False)
+            if (
+                self.sm.state == GameState.AUGMENT_PICKING
+                and self.sm.active_cards
+                and not getattr(self, "_overlays_hidden_by_user", False)
+                and not (hasattr(self, "_is_full_locked") and self._is_full_locked())
+            ):
+                self._render_augment_badges(self.sm.active_cards)
             return
 
         # Reconcile Coach's proposed items against our Committed Match Build Plan (strict DDragon complete items only!)
@@ -5027,6 +5209,7 @@ class HexHelperController:
                 selected_augments=self.sm.selected_augments,
                 data_band_mode=band_mode,
             )
+            threat_now = getattr(self, "_last_threat", None)
             if devlab_on:
                 prev_lock = self.sm.locked_next_item
                 new_lock, new_plan, trace = reconcile_match_build_plan_with_trace(
@@ -5041,6 +5224,7 @@ class HexHelperController:
                     transformative_overhaul=is_tx_overhaul,
                     active_profile=active_prof,
                     game_time=gt_now,
+                    threat=threat_now,
                 )
                 if trace.get("overridden") and self._action_tracker is not None:
                     tr_copy = dict(trace)
@@ -5061,6 +5245,7 @@ class HexHelperController:
                     transformative_overhaul=is_tx_overhaul,
                     active_profile=active_prof,
                     game_time=gt_now,
+                    threat=threat_now,
                 )
             last_plan_now = getattr(self, "_last_next_plan", None)
             if last_plan_now is not None and getattr(last_plan_now, "is_full_build", False):
@@ -5171,7 +5356,7 @@ class HexHelperController:
         hero = self.store.get_hero(hid) if hid else None
         self.lookup_window.append_coach_history(
             hero.name if hero else "未锁定",
-            self._latest_request_trigger,
+            trig_reason or getattr(self, "_latest_request_trigger", ""),
             advice,
             latency_ms=latency_ms,
         )
@@ -5612,7 +5797,7 @@ class HexHelperController:
         return switched
 
     def _maybe_auto_switch_first_prismatic(self, cards: tuple[DetectedCard, ...]) -> bool:
-        """During Round 1 (0 selected augments & level < 7 & < 180s), if all 3 detected cards are prismatic, switch to first-prismatic."""
+        """During Round 1 (0 selected augments & level < 7 & < 180s), if >=2 detected cards are all prismatic, switch to first-prismatic."""
         cur_lvl = (
             int(getattr(self._last_live.my_player, "level", 0) or 0)
             if (getattr(self, "_last_live", None) and self._last_live.my_player)
@@ -5623,7 +5808,7 @@ class HexHelperController:
             return False
         if (
             len(self.sm.selected_augments) == 0
-            and len(cards) >= 3
+            and len(cards) >= 2
             and all(c.augment.rarity == "prismatic" for c in cards)
         ):
             self._match_is_first_prismatic = True
@@ -5764,10 +5949,22 @@ class HexHelperController:
     def _on_picker_coach_debounce_timeout(self) -> None:
         if self.sm.state != GameState.AUGMENT_PICKING or not self.sm.active_cards:
             return
+        if getattr(self.sm, "_picker_closed_since", None) is not None:
+            return
+        frozen_slot = getattr(self, "_frozen_pick_slot", None)
+        frozen_src = str(getattr(self, "_frozen_pick_source", "") or "")
+        frozen_conf = float(getattr(self, "_frozen_pick_confidence", 0.0) or 0.0)
+        low_conf_hover_freeze = (
+            frozen_slot is not None
+            and frozen_src != "click"
+            and frozen_conf < self.ICON_VERIFY_NON_CLICK_CONF_THRESHOLD
+        )
+        if frozen_slot is not None and not low_conf_hover_freeze:
+            return
         if (
             getattr(self, "_visual_vanish_mono", None) is not None
-            or getattr(self, "_frozen_pick_slot", None) is not None
-            or getattr(self.sm, "_picker_closed_since", None) is not None
+            and not low_conf_hover_freeze
+            and frozen_src in ("click", "")
         ):
             return
         if not self.cfg.auto_trigger_coach or not self._is_any_coach_online():
@@ -5840,35 +6037,26 @@ class HexHelperController:
             self._last_smart_gate_eval["reason"] = "top1_negative_delta"
             return False, ""
 
-        # Do not call it a clear winner if even #1 is below rarity par (reroll candidate)
-        if bool(getattr(top1_sc, "is_below_rarity_par", False)):
-            self._last_smart_gate_eval["reason"] = "top1_below_rarity_par"
-            return False, ""
-
-        is_decisive_gap = delta_gap >= self.SMART_PICKER_GATE_DELTA_GAP
-        is_decisive_top1 = (
-            top1_sc.delta >= self.SMART_PICKER_GATE_DECISIVE_DELTA
-            and delta_gap >= 0.008
+        last_live = getattr(self, "_last_live", None)
+        my_items = last_live.my_player.item_ids if (last_live and getattr(last_live, "my_player", None)) else ()
+        band_mode = self._current_data_band_mode() if hasattr(self, "_current_data_band_mode") else "all"
+        my_stats = self._current_my_stats() if hasattr(self, "_current_my_stats") else None
+        gt_s = float(self._current_game_time_s() or 0.0) if hasattr(self, "_current_game_time_s") else 0.0
+        my_lvl = (
+            int(getattr(last_live.my_player, "level", 0) or 0)
+            if (last_live and getattr(last_live, "my_player", None))
+            else 0
         )
-        if not is_decisive_gap and not is_decisive_top1:
-            self._last_smart_gate_eval["reason"] = "gap_below_threshold"
-            return False, ""
+        my_gold = float(getattr(last_live, "current_gold", 0.0) or 0.0) if last_live is not None else 0.0
+        pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
+        selected_augs = getattr(self.sm, "selected_augments", ())
 
-        # Check combo verdict contradiction
+        # Evaluate combo verdict & unified ranking so reroll rounds and hex_score gaps inform the gate
         if verdict is None:
-            my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
             offered_ids = tuple(c.augment.augment_id for c in cards)
-            cached_v = self._last_combo_verdict
+            cached_v = getattr(self, "_last_combo_verdict", None)
             if cached_v is not None and tuple(vc.augment_id for vc in cached_v.cards) != offered_ids:
                 cached_v = None
-            band_mode = self._current_data_band_mode()
-            my_lvl = (
-                int(getattr(self._last_live.my_player, "level", 0) or 0)
-                if (getattr(self, "_last_live", None) and self._last_live.my_player)
-                else 0
-            )
-            my_gold = float(getattr(self._last_live, "current_gold", 0.0) or 0.0) if getattr(self, "_last_live", None) else 0.0
-            pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
             if cached_v is not None:
                 verdict = cached_v
             else:
@@ -5876,11 +6064,11 @@ class HexHelperController:
                     verdict = evaluate_picker_combos(
                         store=self.store,
                         hero_id=hid,
-                        selected_augments=self.sm.selected_augments,
+                        selected_augments=selected_augs,
                         my_items=my_items,
                         offered=[(c.slot_index, c.augment) for c in cards],
-                        my_stats=self._current_my_stats(),
-                        game_time_s=float(self._current_game_time_s() or 0.0),
+                        my_stats=my_stats,
+                        game_time_s=gt_s,
                         data_band_mode=band_mode,
                         preferred_profile=pref_prof,
                         my_level=my_lvl,
@@ -5890,13 +6078,73 @@ class HexHelperController:
                     verdict = evaluate_picker_combos(
                         store=self.store,
                         hero_id=hid,
-                        selected_augments=self.sm.selected_augments,
+                        selected_augments=selected_augs,
                         my_items=my_items,
                         offered=[(c.slot_index, c.augment) for c in cards],
-                        my_stats=self._current_my_stats(),
-                        game_time_s=float(self._current_game_time_s() or 0.0),
+                        my_stats=my_stats,
+                        game_time_s=gt_s,
                     )
         combo_by_slot = {vc.slot_index: vc for vc in verdict.cards}
+
+        def _to_augment_score(card: DetectedCard, raw_sc: Any) -> AugmentScore:
+            if isinstance(raw_sc, AugmentScore):
+                return raw_sc
+            d_val = float(getattr(raw_sc, "delta", 0.0) or 0.0)
+            g_val = int(getattr(raw_sc, "games", 0) or 0)
+            t_val = str(getattr(raw_sc, "tier", "") or "").strip() or tier_from_delta(d_val)
+            return AugmentScore(
+                augment_id=str(getattr(raw_sc, "augment_id", "") or card.augment.augment_id),
+                name=str(getattr(raw_sc, "name", "") or card.augment.name),
+                rarity=str(getattr(raw_sc, "rarity", "") or card.augment.rarity),
+                tier=t_val,
+                raw_win_rate=float(getattr(raw_sc, "raw_win_rate", 0.5 + d_val) or (0.5 + d_val)),
+                smoothed_win_rate=float(getattr(raw_sc, "smoothed_win_rate", 0.5 + d_val) or (0.5 + d_val)),
+                delta=d_val,
+                games=g_val,
+                low_sample=bool(getattr(raw_sc, "low_sample", g_val < 300)),
+                percentile=getattr(raw_sc, "percentile", None),
+                z_score=getattr(raw_sc, "z_score", None),
+                is_below_rarity_par=bool(getattr(raw_sc, "is_below_rarity_par", False)),
+            )
+
+        round_idx_gate = effective_augment_round(len(selected_augs), my_lvl)
+        decisions, reroll_banner = rank_picker_cards(
+            [(c.slot_index, _to_augment_score(c, sc)) for c, sc in scored_cards],
+            combo_by_slot=combo_by_slot,
+            game_time_s=gt_s,
+            round_index=round_idx_gate,
+        )
+        if reroll_banner:
+            self._last_smart_gate_eval["reason"] = "reroll_advised"
+            return False, "reroll_advised"
+
+        # Do not call it a clear winner if even #1 is below rarity par (reroll candidate)
+        if bool(getattr(top1_sc, "is_below_rarity_par", False)):
+            self._last_smart_gate_eval["reason"] = "top1_below_rarity_par"
+            return False, ""
+
+        valid_decs = [d for d in decisions if d.base_score.games >= 30]
+        valid_decs.sort(key=lambda d: (d.final_hex_score, d.effective_delta), reverse=True)
+        hex_gap = (
+            round(valid_decs[0].final_hex_score - valid_decs[1].final_hex_score, 1)
+            if len(valid_decs) >= 2
+            else 0.0
+        )
+        self._last_smart_gate_eval["hex_gap"] = hex_gap
+
+        is_decisive_gap = delta_gap >= self.SMART_PICKER_GATE_DELTA_GAP
+        is_decisive_top1 = (
+            top1_sc.delta >= self.SMART_PICKER_GATE_DECISIVE_DELTA
+            and delta_gap >= 0.008
+        )
+        is_decisive_hex = (
+            hex_gap >= 8.0
+            and bool(valid_decs)
+            and valid_decs[0].slot_index == top1_card.slot_index
+        )
+        if not is_decisive_gap and not is_decisive_top1 and not is_decisive_hex:
+            self._last_smart_gate_eval["reason"] = "gap_below_threshold"
+            return False, ""
         top1_combo = combo_by_slot.get(top1_card.slot_index)
         if top1_combo is not None and top1_combo.verdict in ("conflict", "round_decay"):
             self._last_smart_gate_eval["reason"] = "combo_conflict"
@@ -5919,18 +6167,13 @@ class HexHelperController:
             return False, ""
 
         # Check transformative fork (non-S transformative card or build-profile shift vs top1/baseline)
-        band_mode = self._current_data_band_mode()
-        last_live = getattr(self, "_last_live", None)
-        my_items = last_live.my_player.item_ids if (last_live and last_live.my_player) else ()
-        pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
-        selected_augs = getattr(self.sm, "selected_augments", ())
         base_prof = pref_prof or (
             infer_unified_hero_profile(
                 hid,
                 self.store,
                 my_items=my_items,
                 selected_augments=selected_augs,
-                my_stats=self._current_my_stats(),
+                my_stats=my_stats,
                 data_band_mode=band_mode,
             )
             if (hid and self.store.is_loaded)
@@ -6408,7 +6651,100 @@ class HexHelperController:
             "client_version": str(APP_VERSION)[:32],
         }
 
-    def _maybe_submit_match_telemetry(self, won: int = -1) -> bool:
+    def _build_flywheel_item_catalog(self) -> Any:
+        from hex_helper.aram_elo.timeline_items import (
+            CompletedItemCatalog,
+            DEFAULT_COMPLETE_LEGENDARY_IDS,
+            canonicalize_item_id,
+        )
+
+        static = getattr(getattr(self, "store", None), "static", None)
+        static_items = getattr(static, "items", None) if static is not None else None
+        if isinstance(static_items, dict) and static_items:
+            complete_ids = set(DEFAULT_COMPLETE_LEGENDARY_IDS)
+            for raw_id, info in static_items.items():
+                cat = str(getattr(info, "category", "") or "").strip().lower()
+                gold = int(getattr(info, "gold", 0) or 0)
+                if cat == "complete_equipment" or gold >= 2200:
+                    cid = canonicalize_item_id(raw_id)
+                    if cid:
+                        complete_ids.add(cid)
+            return CompletedItemCatalog(complete_ids=frozenset(complete_ids))
+        return CompletedItemCatalog.default()
+
+    def _collect_flywheel_match_payload(
+        self,
+        *,
+        game_id: int,
+        queue_id: int,
+        duration_s: int,
+        eog_snap: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Read-only EOG LCU match + timeline extraction returning strictly zero-PII FlywheelMatchPayload."""
+        if not self.cfg.telemetry_enabled or game_id <= 0:
+            return None
+        try:
+            from hex_helper.aram_elo.protocol import (
+                MAYHEM_VALID_QUEUE_IDS,
+                MIN_VALID_DURATION_S,
+                extract_flywheel_match_from_lcu,
+            )
+        except ImportError:
+            return None
+
+        if duration_s < MIN_VALID_DURATION_S:
+            return None
+        if queue_id > 0 and queue_id not in MAYHEM_VALID_QUEUE_IDS:
+            return None
+
+        lcu = getattr(self, "lcu", None)
+        if lcu is None:
+            return None
+        get_detail = getattr(lcu, "get_match_history_game_detail", None)
+        if not callable(get_detail):
+            return None
+        try:
+            game_detail = get_detail(game_id)
+        except Exception as exc:
+            logger.debug("Flywheel game detail fetch failed (degrading cleanly): %s", exc)
+            return None
+        if not isinstance(game_detail, dict):
+            return None
+
+        timeline: dict[str, Any] | None = None
+        get_timeline = getattr(lcu, "get_match_history_game_timeline", None)
+        if callable(get_timeline):
+            try:
+                tl_raw = get_timeline(game_id)
+                if isinstance(tl_raw, dict):
+                    timeline = tl_raw
+            except Exception as exc:
+                logger.debug("Flywheel timeline fetch failed (degrading cleanly): %s", exc)
+
+        try:
+            catalog = self._build_flywheel_item_catalog()
+            rec, reason = extract_flywheel_match_from_lcu(
+                game_detail,
+                timeline=timeline,
+                eog_snapshot=eog_snap,
+                catalog=catalog,
+            )
+        except Exception as exc:
+            logger.debug("Flywheel match extraction failed (ignored): %s", exc)
+            return None
+        if rec is None:
+            logger.debug("Flywheel match skipped (%s): game_id=%s", reason, game_id)
+            return None
+        return rec.to_telemetry_payload()
+
+    def _maybe_submit_match_telemetry(
+        self,
+        won: int = -1,
+        *,
+        game_id: int = 0,
+        queue_id: int = 0,
+        eog_snap: dict[str, Any] | None = None,
+    ) -> bool:
         """Fire non-blocking daemon thread submitting anonymous post-match telemetry (never raises)."""
         if not self.cfg.telemetry_enabled or self.cloud_client is None:
             return False
@@ -6420,9 +6756,25 @@ class HexHelperController:
             return False
         self._match_telemetry_sent_key = mkey
         client = self.cloud_client
+        snap_copy = dict(eog_snap) if isinstance(eog_snap, dict) else None
+        dur_s = int(record.get("duration_s") or 0)
+        resolved_gid = int(game_id or 0)
+        resolved_qid = int(queue_id or 0)
+        if resolved_qid > 0:
+            record["queue_id"] = resolved_qid
 
         def _worker() -> None:
             try:
+                if resolved_gid > 0:
+                    fw_payload = self._collect_flywheel_match_payload(
+                        game_id=resolved_gid,
+                        queue_id=resolved_qid,
+                        duration_s=dur_s,
+                        eog_snap=snap_copy,
+                    )
+                    if isinstance(fw_payload, dict):
+                        record["queue_id"] = int(fw_payload.get("queue_id") or resolved_qid)
+                        record["flywheel_match"] = fw_payload
                 client.submit_match_telemetry(record)
             except Exception as exc:
                 logger.debug("Match telemetry submit failed (ignored): %s", exc)
@@ -7895,7 +8247,22 @@ class HexHelperController:
                 game_time_s=float(self._match_max_game_time_s),
                 priority="high",
             )
-        self._maybe_submit_match_telemetry(won=resolved_won)
+        fin_game_id = int(
+            getattr(self, "_active_game_id", 0)
+            or (eog_snap.get("game_id") if isinstance(eog_snap, dict) else 0)
+            or 0
+        )
+        fin_queue_id = int(
+            getattr(self, "_active_queue_id", 0)
+            or (eog_snap.get("queue_id") if isinstance(eog_snap, dict) else 0)
+            or 0
+        )
+        self._maybe_submit_match_telemetry(
+            won=resolved_won,
+            game_id=fin_game_id,
+            queue_id=fin_queue_id,
+            eog_snap=eog_snap if isinstance(eog_snap, dict) else None,
+        )
         self._capture_post_match_recap(won=resolved_won, eog_snap=eog_snap)
         if devlab_on:
             self._devlab.end_match(
@@ -8179,10 +8546,19 @@ class HexHelperController:
                 and not self._is_full_locked()
                 and not getattr(self, "_champ_closed_by_user_in_session", False)
             ):
+                band_now = self._current_data_band_mode()
                 try:
-                    self.champ_overlay.update_state(cs, self.store, team_comp_analysis=comp_analysis)
+                    self.champ_overlay.update_state(
+                        cs,
+                        self.store,
+                        team_comp_analysis=comp_analysis,
+                        data_band_mode=band_now,
+                    )
                 except TypeError:
-                    self.champ_overlay.update_state(cs, self.store)
+                    try:
+                        self.champ_overlay.update_state(cs, self.store, team_comp_analysis=comp_analysis)
+                    except TypeError:
+                        self.champ_overlay.update_state(cs, self.store)
                 if not self.cfg.champ_window_pos:
                     lcu_rect = find_lcu_window()
                     if lcu_rect is not None:
@@ -8273,37 +8649,110 @@ class HexHelperController:
             self._picker_slot_refs = refs
             self._picker_ref_band_bbox = (min_l, min_t, max_r, max_b)
 
-    def _handle_fast_picker_vanish(self, ts: float, diffs: dict[int, float]) -> None:
-        """Freeze ClickTracker and cancel dying picker AI requests immediately on 60ms vanish."""
-        if self.sm.state != GameState.AUGMENT_PICKING or not self.sm.active_cards:
-            return
-        if self._visual_vanish_mono is not None:
-            return
-        self._visual_vanish_mono = ts
-        self._last_fast_vanish_diffs = dict(diffs)
-        # WS-3: Immediately cancel picker debounce & dying in-flight augment_picking HTTP call!
-        self._cancel_inflight_picker_coach()
-        note_diffs_fn = getattr(self.click_tracker, "note_fast_vanish_diffs", None)
-        if callable(note_diffs_fn):
-            note_diffs_fn(diffs, vanish_ts=ts)
-        valid_slots = {c.slot_index for c in self.sm.active_cards}
+    def _resolve_click_tracker_selection(
+        self,
+        *,
+        close_ts: float,
+        valid_slots: set[int],
+        game_rect: Any = None,
+        vanish_diffs: dict[int, float] | None = None,
+    ) -> tuple[int | None, str]:
+        """Invoke ClickTracker.resolve_selection with backward-compatible signature fallback."""
+        resolve_fn = getattr(self.click_tracker, "resolve_selection", None)
+        if not callable(resolve_fn):
+            return None, ""
         try:
-            self._frozen_pick_slot, self._frozen_pick_source = self.click_tracker.resolve_selection(
-                close_ts=ts,
+            return resolve_fn(
+                close_ts=close_ts,
                 valid_slots=valid_slots,
                 rerolled_slot=self._last_rerolled_slot,
                 reroll_ts=self._last_reroll_mono,
-                game_rect=getattr(self, "_last_picker_game_rect", None),
-                fast_vanish_diffs=diffs,
+                game_rect=game_rect,
+                fast_vanish_diffs=vanish_diffs,
                 reroll_y_threshold=getattr(self, "_last_picker_reroll_y", None),
             )
         except TypeError:
-            self._frozen_pick_slot, self._frozen_pick_source = self.click_tracker.resolve_selection(
-                close_ts=ts,
+            return resolve_fn(
+                close_ts=close_ts,
                 valid_slots=valid_slots,
                 rerolled_slot=self._last_rerolled_slot,
                 reroll_ts=self._last_reroll_mono,
             )
+
+    def _try_overwrite_non_click_freeze(
+        self,
+        *,
+        close_ts: float,
+        valid_slots: set[int],
+        game_rect: Any = None,
+        vanish_diffs: dict[int, float] | None = None,
+    ) -> tuple[int, str, float] | None:
+        """Return (slot, 'click', conf) when a genuine post-vanish left click supersedes a non-click freeze."""
+        if (
+            isinstance(self.click_tracker, ClickTracker)
+            and getattr(self.click_tracker, "last_clicked_slot", None) is None
+        ):
+            return None
+        cand_slot, cand_src = self._resolve_click_tracker_selection(
+            close_ts=close_ts,
+            valid_slots=valid_slots,
+            game_rect=game_rect,
+            vanish_diffs=vanish_diffs,
+        )
+        if cand_slot not in valid_slots or cand_src != "click":
+            return None
+        click_ts = getattr(self.click_tracker, "last_click_ts", None)
+        reroll_ts = float(getattr(self, "_last_reroll_mono", 0.0) or 0.0)
+        if click_ts is not None and float(click_ts) < reroll_ts:
+            return None
+        conf = float(getattr(self.click_tracker, "last_resolve_confidence", 1.0) or 1.0)
+        return cand_slot, cand_src, conf
+
+    def _handle_fast_picker_vanish(self, ts: float, diffs: dict[int, float]) -> None:
+        """Freeze ClickTracker on 60ms vanish (AI cancellation deferred until confirmed picker close)."""
+        if self.sm.state != GameState.AUGMENT_PICKING or not self.sm.active_cards:
+            return
+        valid_slots = {c.slot_index for c in self.sm.active_cards}
+        note_diffs_fn = getattr(self.click_tracker, "note_fast_vanish_diffs", None)
+        if self._visual_vanish_mono is not None:
+            if self._frozen_pick_slot is not None and self._frozen_pick_source == "click":
+                return
+            overwrite = self._try_overwrite_non_click_freeze(
+                close_ts=ts,
+                valid_slots=valid_slots,
+                game_rect=getattr(self, "_last_picker_game_rect", None),
+                vanish_diffs=diffs,
+            )
+            if overwrite is not None:
+                cand_slot, cand_src, cand_conf = overwrite
+                self._visual_vanish_mono = ts
+                self._last_fast_vanish_diffs = dict(diffs)
+                if callable(note_diffs_fn):
+                    note_diffs_fn(diffs, vanish_ts=ts)
+                self._frozen_pick_slot = cand_slot
+                self._frozen_pick_source = cand_src
+                self._frozen_pick_confidence = cand_conf
+                cname = next(
+                    (c.augment.name for c in self.sm.active_cards if c.slot_index == cand_slot),
+                    str(cand_slot),
+                )
+                logger.info(
+                    "Augment pick overwritten by genuine %s (fast-60ms): slot=%s (%s)",
+                    cand_src,
+                    cand_slot,
+                    cname,
+                )
+            return
+        self._visual_vanish_mono = ts
+        self._last_fast_vanish_diffs = dict(diffs)
+        if callable(note_diffs_fn):
+            note_diffs_fn(diffs, vanish_ts=ts)
+        self._frozen_pick_slot, self._frozen_pick_source = self._resolve_click_tracker_selection(
+            close_ts=ts,
+            valid_slots=valid_slots,
+            game_rect=getattr(self, "_last_picker_game_rect", None),
+            vanish_diffs=diffs,
+        )
         self._frozen_pick_confidence = float(getattr(self.click_tracker, "last_resolve_confidence", 0.0))
         if self._frozen_pick_slot is not None:
             cname = next(
@@ -8854,28 +9303,17 @@ class HexHelperController:
                 prev_slot = self._frozen_pick_slot
                 prev_source = self._frozen_pick_source
                 prev_conf = self._frozen_pick_confidence
+                prev_valid_slots = {c.slot_index for c in old_cards}
+                vanish_diffs = getattr(self, "_last_fast_vanish_diffs", None) or None
                 if prev_slot is None:
-                    prev_valid_slots = {c.slot_index for c in old_cards}
                     fallback_close = max(self._last_cards_seen_mono, now_mono - 0.14) if self._last_cards_seen_mono > 0 else now_mono
                     est_close = self._visual_vanish_mono if self._visual_vanish_mono is not None else fallback_close
-                    vanish_diffs = getattr(self, "_last_fast_vanish_diffs", None) or None
-                    try:
-                        prev_slot, prev_source = self.click_tracker.resolve_selection(
-                            close_ts=est_close,
-                            valid_slots=prev_valid_slots,
-                            rerolled_slot=self._last_rerolled_slot,
-                            reroll_ts=self._last_reroll_mono,
-                            game_rect=game_rect,
-                            fast_vanish_diffs=vanish_diffs,
-                            reroll_y_threshold=getattr(self, "_last_picker_reroll_y", None),
-                        )
-                    except TypeError:
-                        prev_slot, prev_source = self.click_tracker.resolve_selection(
-                            close_ts=est_close,
-                            valid_slots=prev_valid_slots,
-                            rerolled_slot=self._last_rerolled_slot,
-                            reroll_ts=self._last_reroll_mono,
-                        )
+                    prev_slot, prev_source = self._resolve_click_tracker_selection(
+                        close_ts=est_close,
+                        valid_slots=prev_valid_slots,
+                        game_rect=game_rect,
+                        vanish_diffs=vanish_diffs,
+                    )
                     prev_conf = float(getattr(self.click_tracker, "last_resolve_confidence", 0.0))
                     if prev_slot is None:
                         lc_slot = getattr(self.click_tracker, "last_clicked_slot", None)
@@ -8883,6 +9321,15 @@ class HexHelperController:
                             prev_slot = lc_slot
                             prev_source = prev_source or "click"
                             prev_conf = max(prev_conf, 0.85)
+                if prev_slot is None or prev_source != "click":
+                    overwrite = self._try_overwrite_non_click_freeze(
+                        close_ts=now_mono,
+                        valid_slots=prev_valid_slots,
+                        game_rect=game_rect,
+                        vanish_diffs=vanish_diffs,
+                    )
+                    if overwrite is not None:
+                        prev_slot, prev_source, prev_conf = overwrite
                 self.sm._picker_closed_since = now_mono - self.sm.PICKER_CLOSE_DEBOUNCE_S - 0.01
                 close_eff = self.sm.on_picker_result(
                     PickerDetectionResult(
@@ -8945,28 +9392,17 @@ class HexHelperController:
                     self._capture_picker_slot_refs(frame_bgr, game_rect, res.cards)
                 resolved_slot = self.click_tracker.last_clicked_slot
             else:
+                valid_slots = {c.slot_index for c in self.sm.active_cards}
+                fallback_close = max(self._last_cards_seen_mono, now_mono - 0.14) if self._last_cards_seen_mono > 0 else now_mono
+                est_close = self._visual_vanish_mono if self._visual_vanish_mono is not None else fallback_close
+                vanish_diffs = getattr(self, "_last_fast_vanish_diffs", None) or None
                 if self._frozen_pick_slot is None:
-                    valid_slots = {c.slot_index for c in self.sm.active_cards}
-                    fallback_close = max(self._last_cards_seen_mono, now_mono - 0.14) if self._last_cards_seen_mono > 0 else now_mono
-                    est_close = self._visual_vanish_mono if self._visual_vanish_mono is not None else fallback_close
-                    vanish_diffs = getattr(self, "_last_fast_vanish_diffs", None) or None
-                    try:
-                        self._frozen_pick_slot, self._frozen_pick_source = self.click_tracker.resolve_selection(
-                            close_ts=est_close,
-                            valid_slots=valid_slots,
-                            rerolled_slot=self._last_rerolled_slot,
-                            reroll_ts=self._last_reroll_mono,
-                            game_rect=game_rect,
-                            fast_vanish_diffs=vanish_diffs,
-                            reroll_y_threshold=getattr(self, "_last_picker_reroll_y", None),
-                        )
-                    except TypeError:
-                        self._frozen_pick_slot, self._frozen_pick_source = self.click_tracker.resolve_selection(
-                            close_ts=est_close,
-                            valid_slots=valid_slots,
-                            rerolled_slot=self._last_rerolled_slot,
-                            reroll_ts=self._last_reroll_mono,
-                        )
+                    self._frozen_pick_slot, self._frozen_pick_source = self._resolve_click_tracker_selection(
+                        close_ts=est_close,
+                        valid_slots=valid_slots,
+                        game_rect=game_rect,
+                        vanish_diffs=vanish_diffs,
+                    )
                     self._frozen_pick_confidence = float(getattr(self.click_tracker, "last_resolve_confidence", 0.0))
                     if self._frozen_pick_slot is not None:
                         cname = next(
@@ -8975,6 +9411,26 @@ class HexHelperController:
                         )
                         logger.info(
                             "Augment pick frozen via %s (conf=%.2f): slot=%s (%s)",
+                            self._frozen_pick_source,
+                            self._frozen_pick_confidence,
+                            self._frozen_pick_slot,
+                            cname,
+                        )
+                if self._frozen_pick_slot is None or self._frozen_pick_source != "click":
+                    overwrite = self._try_overwrite_non_click_freeze(
+                        close_ts=now_mono,
+                        valid_slots=valid_slots,
+                        game_rect=game_rect,
+                        vanish_diffs=vanish_diffs,
+                    )
+                    if overwrite is not None:
+                        self._frozen_pick_slot, self._frozen_pick_source, self._frozen_pick_confidence = overwrite
+                        cname = next(
+                            (c.augment.name for c in self.sm.active_cards if c.slot_index == self._frozen_pick_slot),
+                            str(self._frozen_pick_slot),
+                        )
+                        logger.info(
+                            "Augment pick overwritten by genuine %s (conf=%.2f): slot=%s (%s)",
                             self._frozen_pick_source,
                             self._frozen_pick_confidence,
                             self._frozen_pick_slot,
@@ -9015,10 +9471,7 @@ class HexHelperController:
                 self.sm.committed_plan,
             )
 
-        # WS-3: On the very first frame _picker_closed_since activates, cancel picker debounce & dying augment_picking HTTP call!
-        if prev_closed_since is None and self.sm._picker_closed_since is not None:
-            self._cancel_inflight_picker_coach()
-
+        # WS-3: Defer picker AI cancellation until _finalize_picker_close_commit confirms picker_closed!
         if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards:
             self._cancel_death_coach_defer("AUGMENT_PICKING opened")
             self._cancel_augment_remove_coach_defer("AUGMENT_PICKING opened")
@@ -9118,6 +9571,7 @@ class HexHelperController:
                 self._frozen_pick_slot = None
                 self._frozen_pick_source = ""
                 self._frozen_pick_confidence = 0.0
+                self._latest_picker_advice = None
                 changed_slots = [
                     c.slot_index
                     for c in self.sm.active_cards
@@ -9517,9 +9971,14 @@ class HexHelperController:
             )
             self.edge_drawer.set_recent_offered([c.augment for c in self.sm.last_offered_cards])
         self._push_recent_unrecorded_augments()
+        verify_thresh = (
+            self.ICON_VERIFY_CONF_THRESHOLD
+            if pick_source == "click"
+            else self.ICON_VERIFY_NON_CLICK_CONF_THRESHOLD
+        )
         if (
             not back_to_back
-            and (resolved_slot is None or pick_conf < self.ICON_VERIFY_CONF_THRESHOLD)
+            and (resolved_slot is None or pick_conf < verify_thresh)
             and self.sm.last_offered_cards
             and not eff.transmute_started
         ):
@@ -9533,6 +9992,7 @@ class HexHelperController:
         self._active_picker_coach_req_id = ""
         self._active_picker_coach_arrived = False
         self._active_picker_coach_aug_advice = ""
+        self._latest_picker_advice = None
         self._last_picker_partial_open = False
         self._last_picker_expected_slots = 0
         self._push_vision_context()
@@ -9751,6 +10211,56 @@ class HexHelperController:
             if (hid and self.store.is_loaded)
             else ""
         )
+        active_card_ids = tuple(str(c.augment.augment_id) for c, _ in scored_cards)
+        picker_adv = getattr(self, "_latest_picker_advice", None)
+        if picker_adv is not None:
+            adv_offered = tuple(
+                str(x) for x in (getattr(picker_adv, "offered_card_ids", ()) or ()) if str(x)
+            )
+            if adv_offered and sorted(adv_offered) != sorted(active_card_ids):
+                self._latest_picker_advice = None
+                picker_adv = None
+        if picker_adv is None:
+            leg_adv = getattr(self, "_latest_advice", None)
+            if leg_adv is not None:
+                leg_offered = tuple(
+                    str(x) for x in (getattr(leg_adv, "offered_card_ids", ()) or ()) if str(x)
+                )
+                if leg_offered and sorted(leg_offered) == sorted(active_card_ids):
+                    picker_adv = leg_adv
+
+        dec_by_slot: dict[int, UnifiedAugmentDecision] = {}
+        local_best_dec: UnifiedAugmentDecision | None = None
+        for (c, _sc), dec in zip(scored_cards, decisions):
+            sl_idx = int(c.slot_index)
+            dec_by_slot[sl_idx] = dec
+            if dec.is_best and local_best_dec is None:
+                local_best_dec = dec
+        local_best_slot = int(local_best_dec.slot_index) if local_best_dec is not None else -1
+        ai_action = (
+            str(getattr(picker_adv, "action", "") or "").strip().lower()
+            if picker_adv is not None
+            else ""
+        )
+        raw_ai_slot = getattr(picker_adv, "pick_slot", -1) if picker_adv is not None else -1
+        try:
+            ai_slot = int(raw_ai_slot) if raw_ai_slot is not None else -1
+        except (TypeError, ValueError):
+            ai_slot = -1
+        ai_dec = dec_by_slot.get(ai_slot) if ai_slot >= 0 else None
+        ai_flip_active = False
+        if (
+            picker_adv is not None
+            and ai_action != "reroll"
+            and ai_slot >= 0
+            and local_best_dec is not None
+            and ai_slot != local_best_slot
+            and ai_dec is not None
+        ):
+            local_best_hex = float(local_best_dec.final_hex_score)
+            ai_hex = float(ai_dec.final_hex_score)
+            ai_flip_active = abs(local_best_hex - ai_hex) <= 4.5
+
         render_items: list[AugmentBadgeRenderItem] = []
         for (c, sc), dec in zip(scored_cards, decisions):
             aid = c.augment.augment_id
@@ -9787,6 +10297,7 @@ class HexHelperController:
                 key_items = [n for n in key_items if n and not n.startswith("装备#")]
                 short_arch = sp.archetype[:10]
                 arch_hint = f"{short_arch} · {'+'.join(n[:4] for n in key_items)}" if key_items else short_arch
+            c_slot = int(c.slot_index)
             render_items.append(
                 AugmentBadgeRenderItem(
                     slot_index=c.slot_index,
@@ -9800,11 +10311,13 @@ class HexHelperController:
                     unified=dec,
                     destiny_hint=d_hint_txt,
                     destiny_warning=d_warn_txt,
+                    ai_recommended=bool(ai_flip_active and c_slot == ai_slot),
+                    ai_downgraded_local_best=bool(ai_flip_active and c_slot == local_best_slot),
                 )
             )
 
         rect = game_rect or find_game_window() or get_primary_screen_rect()
-        tip = self._latest_advice.augment_pick_advice if self._latest_advice else ""
+        tip = str(getattr(picker_adv, "augment_pick_advice", "") or "") if picker_adv is not None else ""
         # Show transparent "saved credits" notice ONLY for active paid/trial users (NEVER for free/0-credit users)
         raw_gate_hint = str(getattr(self, "_last_picker_gate_skipped_hint", "") or "")
         gate_hint = (
@@ -9847,6 +10360,9 @@ class HexHelperController:
         allies = self._last_live.allies if self._last_live else ()
         enemies = self._last_live.enemies if self._last_live else ()
         band_mode = self._current_data_band_mode()
+        ed = getattr(self, "edge_drawer", None)
+        if ed is not None and hasattr(ed, "set_data_band_status"):
+            ed.set_data_band_status(band_mode, bool(self.store.has_high_band()))
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         game_time = float(self._current_game_time_s() or 0.0)
 
@@ -9992,6 +10508,7 @@ class HexHelperController:
                             transformative_overhaul=is_tx_overhaul,
                             active_profile=active_prof,
                             game_time=game_time,
+                            threat=threat,
                         )
                         if trace.get("overridden") and self._action_tracker is not None:
                             tr_copy = dict(trace)
@@ -10012,6 +10529,7 @@ class HexHelperController:
                             transformative_overhaul=is_tx_overhaul,
                             active_profile=active_prof,
                             game_time=game_time,
+                            threat=threat,
                         )
                     self.sm.locked_next_item = new_lock
                     self.sm.committed_plan = new_plan
@@ -10454,13 +10972,40 @@ class HexHelperController:
         hero = self.store.get_hero(hid) if hid else None
         my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
         my_gold = self._last_live.current_gold if self._last_live else 0.0
+        my_stats = self._current_my_stats()
+        gt_s = float(self._current_game_time_s() or 0.0)
+        band_mode = self._current_data_band_mode()
+        pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
+        my_lvl_tc = (
+            int(getattr(self._last_live.my_player, "level", 0) or 0)
+            if (self._last_live and self._last_live.my_player)
+            else 0
+        )
+        round_idx_tc = effective_augment_round(len(self.sm.selected_augments), my_lvl_tc)
+        active_prof_payload = (
+            pref_prof
+            or (self._last_next_plan.active_profile if getattr(self, "_last_next_plan", None) is not None else "")
+            or (
+                infer_unified_hero_profile(
+                    hid,
+                    self.store,
+                    my_items=my_items,
+                    selected_augments=self.sm.selected_augments,
+                    my_stats=my_stats,
+                    data_band_mode=band_mode,
+                )
+                if (hid and self.store.is_loaded)
+                else ""
+            )
+        )
 
         selected_augs = []
         for aid in self.sm.selected_augments:
             aug = self.store.get_augment(aid)
             selected_augs.append({"id": aid, "name": aug.name if aug else aid, "rarity": aug.rarity if aug else ""})
 
-        offered_augs = []
+        active_card_ids = tuple(str(c.augment.augment_id) for c in self.sm.active_cards)
+        scored_cards_tc: list[tuple[DetectedCard, AugmentScore]] = []
         for c in self.sm.active_cards:
             st = self.store.get_hero_augment_stat(hid, c.augment.augment_id) if hid else None
             rdist = self.store.get_hero_rarity_distribution(hid, c.augment.rarity) if hid else None
@@ -10474,20 +11019,112 @@ class HexHelperController:
                 st.low_sample if st else True,
                 rarity_dist=rdist,
             )
-            offered_augs.append(
-                {
-                    "id": c.augment.augment_id,
-                    "name": c.augment.name,
-                    "rarity": c.augment.rarity,
-                    "tier": sc.tier,
-                    "win_rate": round(sc.raw_win_rate, 4),
-                    "delta": round(sc.delta, 4),
-                    "games": sc.games,
-                }
+            scored_cards_tc.append((c, sc))
+
+        cached_picker_verdict = self._last_combo_verdict
+        if (
+            cached_picker_verdict is not None
+            and tuple(vc.augment_id for vc in cached_picker_verdict.cards) != active_card_ids
+        ):
+            cached_picker_verdict = None
+
+        picker_verdict = None
+        picker_decisions: list[UnifiedAugmentDecision] = []
+        picker_reroll_banner = ""
+        if self.sm.active_cards:
+            if cached_picker_verdict is not None:
+                picker_verdict = cached_picker_verdict
+            elif self.store.is_loaded:
+                try:
+                    picker_verdict = evaluate_picker_combos(
+                        store=self.store,
+                        hero_id=hid,
+                        selected_augments=self.sm.selected_augments,
+                        my_items=my_items,
+                        offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
+                        my_stats=my_stats,
+                        game_time_s=gt_s,
+                        data_band_mode=band_mode,
+                        preferred_profile=pref_prof,
+                        my_level=my_lvl_tc,
+                        my_gold=my_gold,
+                        round_index=round_idx_tc,
+                    )
+                except TypeError:
+                    try:
+                        picker_verdict = evaluate_picker_combos(
+                            store=self.store,
+                            hero_id=hid,
+                            selected_augments=self.sm.selected_augments,
+                            my_items=my_items,
+                            offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
+                            my_stats=my_stats,
+                            game_time_s=gt_s,
+                            data_band_mode=band_mode,
+                        )
+                    except TypeError:
+                        picker_verdict = evaluate_picker_combos(
+                            store=self.store,
+                            hero_id=hid,
+                            selected_augments=self.sm.selected_augments,
+                            my_items=my_items,
+                            offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
+                            my_stats=my_stats,
+                            game_time_s=gt_s,
+                        )
+            combo_by_slot_tc = {vc.slot_index: vc for vc in picker_verdict.cards} if picker_verdict is not None else {}
+            picker_decisions, picker_reroll_banner = rank_picker_cards(
+                [(c.slot_index, sc) for c, sc in scored_cards_tc],
+                combo_by_slot=combo_by_slot_tc,
+                game_time_s=gt_s,
+                round_index=round_idx_tc,
             )
+            any_valid_sample_tc = any(sc.games >= 30 for _c, sc in scored_cards_tc)
+            if (
+                not picker_reroll_banner
+                and not any_valid_sample_tc
+                and picker_verdict is not None
+                and getattr(picker_verdict, "reroll_advice", "")
+            ):
+                picker_reroll_banner = str(picker_verdict.reroll_advice)
+
+        sp_db = get_special_augment_db()
+        dec_by_slot_tc = {int(dec.slot_index): dec for dec in picker_decisions}
+        offered_augs = []
+        for idx, (c, sc) in enumerate(scored_cards_tc):
+            dec_tc = dec_by_slot_tc.get(int(c.slot_index))
+            if dec_tc is None and idx < len(picker_decisions):
+                dec_tc = picker_decisions[idx]
+            sp = sp_db.resolve_for_hero(self.store, c.augment.augment_id, hid, band_mode=band_mode)
+            arch_hint = ""
+            if sp is not None:
+                key_items = [self.store.display_item_name(iid) for iid in (sp.force_items or sp.core_items)[:2]]
+                key_items = [n for n in key_items if n and not n.startswith("装备#")]
+                short_arch = sp.archetype[:10]
+                arch_hint = f"{short_arch} · {'+'.join(n[:4] for n in key_items)}" if key_items else short_arch
+            aug_entry: dict[str, Any] = {
+                "id": c.augment.augment_id,
+                "slot": int(c.slot_index),
+                "name": c.augment.name,
+                "rarity": c.augment.rarity,
+                "tier": sc.tier,
+                "win_rate": round(sc.smoothed_win_rate, 4),
+                "smoothed_wr": round(sc.smoothed_win_rate, 4),
+                "delta": round(sc.delta, 4),
+                "games": sc.games,
+            }
+            if dec_tc is not None:
+                aug_entry["hex_score"] = round(float(dec_tc.final_hex_score), 1)
+                if dec_tc.shift_label:
+                    aug_entry["shift_label"] = str(dec_tc.shift_label)
+                aug_entry["is_local_best"] = bool(dec_tc.is_best)
+            if arch_hint:
+                aug_entry["arch_hint"] = arch_hint
+            offered_augs.append(aug_entry)
 
         allies = []
         enemies = []
+        find_hero_fn = getattr(self.store, "find_hero_by_name", None)
         if self._last_live:
             for p in self._last_live.allies:
                 a_entry: dict[str, Any] = {
@@ -10499,6 +11136,10 @@ class HexHelperController:
                     a_entry["spells"] = list(p.summoner_spells)
                 if p.is_dead and p.respawn_timer > 0:
                     a_entry["respawn_s"] = int(round(p.respawn_timer))
+                a_hero = find_hero_fn(p.champion_name) if (callable(find_hero_fn) and p.champion_name) else None
+                a_mod = _format_compact_aram_mod(a_hero.hero_id if a_hero else None, only_significant=True)
+                if a_mod:
+                    a_entry["aram_mod"] = a_mod
                 allies.append(a_entry)
             for p in self._last_live.enemies:
                 e_entry: dict[str, Any] = {
@@ -10510,6 +11151,10 @@ class HexHelperController:
                     e_entry["spells"] = list(p.summoner_spells)
                 if p.is_dead and p.respawn_timer > 0:
                     e_entry["respawn_s"] = int(round(p.respawn_timer))
+                e_hero = find_hero_fn(p.champion_name) if (callable(find_hero_fn) and p.champion_name) else None
+                e_mod = _format_compact_aram_mod(e_hero.hero_id if e_hero else None, only_significant=True)
+                if e_mod:
+                    e_entry["aram_mod"] = e_mod
                 enemies.append(e_entry)
 
         owned_complete_names: list[str] = []
@@ -10528,10 +11173,6 @@ class HexHelperController:
             linfo = self.store.get_item_info(self.sm.locked_next_item)
             locked_item_payload = {"item_id": self.sm.locked_next_item, "name": linfo.name}
 
-        my_stats = self._current_my_stats()
-        gt_s = float(self._current_game_time_s() or 0.0)
-        band_mode = self._current_data_band_mode()
-        pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         ally_profiles, enemy_profiles = self._current_team_profiles(band_mode=band_mode)
         threat_ctx = getattr(self, "_last_threat", None)
         if (
@@ -10588,61 +11229,6 @@ class HexHelperController:
         if reason != "augment_picking" and self.sm.state != GameState.AUGMENT_PICKING:
             self._set_combo_overlay_plan(combo_plan, len(self.sm.selected_augments))
 
-        active_card_ids = tuple(c.augment.augment_id for c in self.sm.active_cards)
-        cached_picker_verdict = self._last_combo_verdict
-        if (
-            cached_picker_verdict is not None
-            and tuple(vc.augment_id for vc in cached_picker_verdict.cards) != active_card_ids
-        ):
-            cached_picker_verdict = None
-        if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards:
-            if cached_picker_verdict is not None:
-                picker_verdict = cached_picker_verdict
-            else:
-                my_lvl_tc = (
-                    int(getattr(self._last_live.my_player, "level", 0) or 0)
-                    if (self._last_live and self._last_live.my_player)
-                    else 0
-                )
-                try:
-                    picker_verdict = evaluate_picker_combos(
-                        store=self.store,
-                        hero_id=hid,
-                        selected_augments=self.sm.selected_augments,
-                        my_items=my_items,
-                        offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
-                        my_stats=my_stats,
-                        game_time_s=gt_s,
-                        data_band_mode=band_mode,
-                        preferred_profile=pref_prof,
-                        my_level=my_lvl_tc,
-                        my_gold=my_gold,
-                    )
-                except TypeError:
-                    try:
-                        picker_verdict = evaluate_picker_combos(
-                            store=self.store,
-                            hero_id=hid,
-                            selected_augments=self.sm.selected_augments,
-                            my_items=my_items,
-                            offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
-                            my_stats=my_stats,
-                            game_time_s=gt_s,
-                            data_band_mode=band_mode,
-                        )
-                    except TypeError:
-                        picker_verdict = evaluate_picker_combos(
-                            store=self.store,
-                            hero_id=hid,
-                            selected_augments=self.sm.selected_augments,
-                            my_items=my_items,
-                            offered=[(c.slot_index, c.augment) for c in self.sm.active_cards],
-                            my_stats=my_stats,
-                            game_time_s=gt_s,
-                        )
-        else:
-            picker_verdict = None
-
         my_hero_dict: dict[str, Any] = {
             "hero_id": hid or "",
             "name": hero.name if hero else "未锁定",
@@ -10650,7 +11236,11 @@ class HexHelperController:
             "gold": int(my_gold),
             "is_dead": bool(self._last_live and self._last_live.my_player and self._last_live.my_player.is_dead),
             "items": [self.store.get_item_info(i).name for i in my_items],
+            "match_mode": str(getattr(self.store, "active_match_mode", "") or "").strip() or "normal",
         }
+        my_aram_mod = _format_compact_aram_mod(hid, only_significant=False)
+        if my_aram_mod:
+            my_hero_dict["aram_mod"] = my_aram_mod
         eff_crit = estimate_effective_crit_chance(
             self.store,
             hid,
@@ -10694,22 +11284,6 @@ class HexHelperController:
             committed_plan_payload["recommended_boots"] = (
                 f"{self._last_next_plan.recommended_boots_name}({self._last_next_plan.recommended_boots_reason})"
             )
-        active_prof_payload = (
-            pref_prof
-            or (self._last_next_plan.active_profile if getattr(self, "_last_next_plan", None) is not None else "")
-            or (
-                infer_unified_hero_profile(
-                    hid,
-                    self.store,
-                    my_items=my_items,
-                    selected_augments=self.sm.selected_augments,
-                    my_stats=my_stats,
-                    data_band_mode=band_mode,
-                )
-                if (hid and self.store.is_loaded)
-                else ""
-            )
-        )
         if active_prof_payload:
             committed_plan_payload["selected_archetype"] = active_prof_payload
         if hid and self.store.is_loaded:
@@ -10723,9 +11297,41 @@ class HexHelperController:
             if sa is not None:
                 committed_plan_payload["full_build_swap_analysis"] = self._serialize_full_build_swap_analysis(sa)
 
+        local_hard_guards: dict[str, Any] = {}
+        if len(owned_complete_names) == 0:
+            local_hard_guards["forbid_slot1"] = sorted(SLOT1_HARD_LATE_AMPLIFIER_IDS)
+        if hid and self.store.is_loaded:
+            warmog_gap = compute_warmog_hp_gap(
+                self.store,
+                hid,
+                active_prof_payload,
+                pref_prof,
+                my_items,
+                self.sm.selected_augments,
+                self._last_live.allies if self._last_live else (),
+                my_player=self._last_live.my_player if self._last_live else None,
+                data_band_mode=band_mode,
+            )
+            if warmog_gap > 0:
+                local_hard_guards["warmog_hp_gap"] = int(warmog_gap)
+        forb_aug_items = get_augment_forbidden_item_ids(
+            self.store,
+            self.sm.selected_augments,
+            hid,
+            band_mode=band_mode,
+            profile=active_prof_payload,
+        )
+        if forb_aug_items:
+            local_hard_guards["forbid_augment_items"] = sorted(str(x) for x in forb_aug_items)
+        if local_hard_guards:
+            committed_plan_payload["local_hard_guards"] = local_hard_guards
+
         local_engine_items_payload = self._build_local_engine_top_items_payload(
             my_items, my_gold, active_prof_payload
         )
+        combo_ctx_payload = export_combo_coach_context(combo_plan, picker_verdict)
+        if reason == "augment_picking":
+            combo_ctx_payload["local_reroll_advise"] = bool(picker_reroll_banner)
         patch_disp = format_display_patch(self.store.descriptor.patch) if self.store.descriptor else "未知"
         req = CoachRequestPayload(
             request_id=f"hex-{uuid.uuid4().hex[:10]}",
@@ -10740,9 +11346,9 @@ class HexHelperController:
             threat_summary=list(threat_ctx.summary_tags) if threat_ctx else [],
             local_engine_top_items=local_engine_items_payload,
             committed_build_plan=committed_plan_payload,
-            special_augment_builds=get_special_augment_db().export_coach_context(
+            special_augment_builds=sp_db.export_coach_context(
                 self.store,
-                [*self.sm.selected_augments, *(c.augment.augment_id for c in self.sm.active_cards)],
+                list(self.sm.selected_augments),
                 hero_id=hid,
                 band_mode=band_mode,
                 profile=active_prof_payload,
@@ -10753,26 +11359,44 @@ class HexHelperController:
                 if (hid and (sig := get_hero_signature_db().get(hid, hero.name if hero else "")) is not None)
                 else {}
             ),
-            augment_combo_context=export_combo_coach_context(combo_plan, picker_verdict),
+            augment_combo_context=combo_ctx_payload,
             lobby_scout=self._lobby_scout.to_coach_context() if self._lobby_scout is not None else {},
         )
+        meta_map = getattr(self, "_last_coach_req_meta", None)
+        if not isinstance(meta_map, dict):
+            meta_map = {}
+            self._last_coach_req_meta = meta_map
+        meta_entry: dict[str, Any] = {
+            "trigger_reason": reason,
+            "offered_card_ids": active_card_ids if reason == "augment_picking" else (),
+        }
         if devlab_on:
-            meta_map = getattr(self, "_last_coach_req_meta", None)
-            if isinstance(meta_map, dict):
-                local_top_id = (
-                    str(local_engine_items_payload[0]["item_id"])
-                    if local_engine_items_payload
-                    else (str(self._last_dyn_recs[0].item_id) if self._last_dyn_recs else "")
-                )
-                meta_map[req.request_id] = {
-                    "trigger_reason": reason,
-                    "local_top_item_id": local_top_id,
-                    "dispatched_mono": time.monotonic(),
-                }
-                while len(meta_map) > 16:
-                    oldest_k = next(iter(meta_map))
-                    meta_map.pop(oldest_k, None)
+            local_top_id = (
+                str(local_engine_items_payload[0]["item_id"])
+                if local_engine_items_payload
+                else (str(self._last_dyn_recs[0].item_id) if self._last_dyn_recs else "")
+            )
+            meta_entry["local_top_item_id"] = local_top_id
+            meta_entry["dispatched_mono"] = time.monotonic()
+        meta_map[req.request_id] = meta_entry
+        while len(meta_map) > 64:
+            meta_map.pop(next(iter(meta_map)), None)
+
         def _register_dispatched_id() -> None:
+            lane = coach_request_lane(reason)
+            lane_map = getattr(self, "_coach_request_lane_map", None)
+            if not isinstance(lane_map, dict):
+                lane_map = {}
+                self._coach_request_lane_map = lane_map
+            lane_map[req.request_id] = lane
+            while len(lane_map) > 64:
+                lane_map.pop(next(iter(lane_map)), None)
+            if lane == "opening":
+                self._latest_opening_req_id = req.request_id
+            elif lane == "picker":
+                self._latest_picker_req_id = req.request_id
+            elif lane == "midgame":
+                self._latest_midgame_req_id = req.request_id
             self._latest_request_id = req.request_id
             self._latest_request_trigger = reason
             disp_map = getattr(self, "_coach_request_dispatched_mono", None)

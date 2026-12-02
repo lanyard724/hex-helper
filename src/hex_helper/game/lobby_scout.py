@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+import hashlib
 import logging
 import math
 import time
 from typing import TYPE_CHECKING, Any
+
+from hex_helper.aram_elo.protocol import hash_puuid
 
 if TYPE_CHECKING:
     from hex_helper.data.store import DataStore
@@ -15,10 +18,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ARAM_SCOUT_QUEUE_IDS: frozenset[int] = frozenset({2400, 2401, 2402, 450})
-ARAM_SCOUT_GAME_MODES: frozenset[str] = frozenset({"ARAM", "KIWI", "MAYHEM"})
+ARAM_SCOUT_QUEUE_IDS: frozenset[int] = frozenset({2400, 2401, 2402})
+ARAM_SCOUT_GAME_MODES: frozenset[str] = frozenset({"KIWI", "MAYHEM"})
 
-DEFAULT_UNRANKED_RATING = 1900
+DEFAULT_UNRANKED_RATING = 0
+UNRATED_LABEL = "暂无评分"
 MIN_HEX_RATING = 1200
 MAX_HEX_RATING = 4200
 
@@ -106,10 +110,36 @@ class PlayerScoutCard:
     premade_group: str
     hidden_history: bool
     is_mvp_carry: bool = False
+    is_unrated: bool = False
 
 
-def _card_rank_key(card: PlayerScoutCard) -> tuple[int, float, int, float]:
-    return (card.hex_rating, card.aram_wr, card.aram_games, card.kda)
+def _is_rated_card(card: PlayerScoutCard) -> bool:
+    return (not card.is_unrated) and card.hex_rating > 0
+
+
+def _same_scout_card(a: PlayerScoutCard, b: PlayerScoutCard | None) -> bool:
+    if b is None:
+        return False
+    if a is b:
+        return True
+    if a.puuid and b.puuid:
+        return a.puuid == b.puuid
+    return (a.team, a.champion_id, a.champion_name, a.hex_rating) == (
+        b.team,
+        b.champion_id,
+        b.champion_name,
+        b.hex_rating,
+    )
+
+
+def _card_rank_key(card: PlayerScoutCard) -> tuple[int, int, float, int, float]:
+    return (
+        0 if (card.is_unrated or card.hex_rating <= 0) else 1,
+        card.hex_rating,
+        card.aram_wr,
+        card.aram_games,
+        card.kda,
+    )
 
 
 def _format_enemy_tag(card: PlayerScoutCard) -> str:
@@ -141,11 +171,16 @@ class LobbyScoutSnapshot:
 
     def to_coach_context(self) -> dict[str, Any]:
         """Export compact tactical lobby context strictly stripped of raw PUUIDs and summoner names."""
-        top_enemy = self.top_enemy_card
-        if top_enemy is None and self.enemy_team:
-            top_enemy = max(self.enemy_team, key=_card_rank_key)
+        rated_enemies = [c for c in self.enemy_team if _is_rated_card(c)]
+        rated_allies = [c for c in self.my_team if _is_rated_card(c)]
 
-        ally_mvp = max(self.my_team, key=_card_rank_key) if self.my_team else None
+        top_enemy = self.top_enemy_card
+        if top_enemy is not None and not _is_rated_card(top_enemy):
+            top_enemy = None
+        if top_enemy is None and rated_enemies:
+            top_enemy = max(rated_enemies, key=_card_rank_key)
+
+        ally_mvp = max(rated_allies, key=_card_rank_key) if rated_allies else None
 
         enemy_groups: dict[str, list[str]] = defaultdict(list)
         for card in self.enemy_team:
@@ -158,14 +193,40 @@ class LobbyScoutSnapshot:
             if len(members) >= 2:
                 enemy_premades.append(f"{len(members)}黑({'+'.join(members)})")
 
-        return {
+        unrated_enemy_count = sum(1 for c in self.enemy_team if not _is_rated_card(c))
+        if rated_allies and rated_enemies:
+            avg_my = sum(c.hex_rating for c in rated_allies) / len(rated_allies)
+            avg_enemy = sum(c.hex_rating for c in rated_enemies) / len(rated_enemies)
+            team_elo_gap = int(round(avg_my - avg_enemy))
+        else:
+            team_elo_gap = 0
+
+        weak_candidates = [
+            c for c in rated_enemies
+            if c.aram_games >= 3 or "连败" in c.streak_tag
+        ]
+        enemy_weak_link = ""
+        if weak_candidates:
+            weakest = min(weak_candidates, key=_card_rank_key)
+            if not _same_scout_card(weakest, top_enemy):
+                champ_disp = weakest.champion_name or (f"英雄#{weakest.champion_id}" if weakest.champion_id else "")
+                if champ_disp:
+                    streak_part = f",{weakest.streak_tag}" if weakest.streak_tag else ""
+                    enemy_weak_link = f"{champ_disp}({weakest.hex_rating}{streak_part})"
+
+        ctx: dict[str, Any] = {
             "top_enemy_champion": top_enemy.champion_name if top_enemy is not None else "",
             "top_enemy_rating": int(top_enemy.hex_rating) if top_enemy is not None else 0,
             "top_enemy_tag": _format_enemy_tag(top_enemy) if top_enemy is not None else "",
             "enemy_premades": enemy_premades,
             "ally_mvp_champion": ally_mvp.champion_name if ally_mvp is not None else "",
             "ally_mvp_rating": int(ally_mvp.hex_rating) if ally_mvp is not None else 0,
+            "unrated_enemy_count": unrated_enemy_count,
+            "team_elo_gap": team_elo_gap,
         }
+        if enemy_weak_link:
+            ctx["enemy_weak_link"] = enemy_weak_link
+        return ctx
 
 
 def _extract_ranked_entry(ranked_stats: dict[str, Any] | None) -> tuple[str, str]:
@@ -300,6 +361,8 @@ def _analyze_match_history(
             game_ids.add(gid_int)
 
         qid_int = _safe_int(game.get("queueId"), 0)
+        if qid_int == 450:
+            continue
         mode_str = str(game.get("gameMode") or "").strip().upper()
         if qid_int not in ARAM_SCOUT_QUEUE_IDS and mode_str not in ARAM_SCOUT_GAME_MODES:
             continue
@@ -452,11 +515,42 @@ def _assign_team_premades(
     return updated_cards, groups
 
 
+def _lookup_elo_entry(
+    elo_lookup: dict[str, dict[str, Any]] | None,
+    puuid: str,
+) -> tuple[bool, int]:
+    """Resolve optional pre-fetched server HexElo entry by raw puuid or sha256 puuid_hash."""
+    if not isinstance(elo_lookup, dict) or not elo_lookup or not puuid:
+        return False, 0
+    clean = puuid.strip()
+    if not clean:
+        return False, 0
+    candidates: list[str] = [clean, clean.lower()]
+    try:
+        candidates.append(hash_puuid(clean))
+    except ValueError:
+        pass
+    raw_sha = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+    candidates.append(raw_sha)
+    candidates.append(raw_sha[:32])
+    for key in candidates:
+        entry = elo_lookup.get(key)
+        if not isinstance(entry, dict):
+            continue
+        rated_flag = entry.get("rated") if "rated" in entry else entry.get("is_rated")
+        rating_raw = entry.get("rating") if "rating" in entry else entry.get("display_rating")
+        rating_val = _safe_int(rating_raw, 0)
+        if bool(rated_flag) and rating_val > 0:
+            return True, rating_val
+    return False, 0
+
+
 def scout_lobby_readonly(
     lcu: LcuClient,
     store: DataStore | None,
     my_puuid: str = "",
     pace_s: float = 0.08,
+    elo_lookup: dict[str, dict[str, Any]] | None = None,
 ) -> LobbyScoutSnapshot | None:
     """Scout all 10 lobby players using strictly read-only LCU GET calls with graceful degradation."""
     try:
@@ -536,7 +630,20 @@ def scout_lobby_readonly(
             if not hidden_history:
                 hidden_history = True
                 degraded_count += 1
-        hex_rating = _estimate_hex_rating(base_rating, aram_wr, aram_games, kda)
+
+        elo_rated, elo_rating = _lookup_elo_entry(elo_lookup, puuid)
+        if elo_rated:
+            hex_rating = int(elo_rating)
+            is_unrated = False
+        elif aram_games <= 0:
+            hex_rating = DEFAULT_UNRANKED_RATING
+            is_unrated = True
+            if hidden_history or rank_label == "未定级":
+                rank_label = UNRATED_LABEL
+        else:
+            eff_base = base_rating if base_rating > 0 else 2000
+            hex_rating = _estimate_hex_rating(eff_base, aram_wr, aram_games, kda)
+            is_unrated = False
 
         card = PlayerScoutCard(
             puuid=puuid,
@@ -553,6 +660,7 @@ def scout_lobby_readonly(
             premade_group="",
             hidden_history=hidden_history,
             is_mvp_carry=False,
+            is_unrated=is_unrated,
         )
         return card, game_ids
 
@@ -593,20 +701,21 @@ def scout_lobby_readonly(
     ] + [("enemy", idx, c) for idx, c in enumerate(enemy_sorted)]
     combined_ranked = sorted(combined, key=lambda item: _card_rank_key(item[2]), reverse=True)
 
+    rated_all = [item for item in combined_ranked if _is_rated_card(item[2])]
     mvp_card: PlayerScoutCard | None = None
     mvp_lead_gap = 0
-    if combined_ranked:
-        mvp_side, mvp_idx, mvp_raw = combined_ranked[0]
+    if rated_all:
+        mvp_side, mvp_idx, mvp_raw = rated_all[0]
         marked_mvp = replace(mvp_raw, is_mvp_carry=True)
         if mvp_side == "my":
             my_sorted[mvp_idx] = marked_mvp
         else:
             enemy_sorted[mvp_idx] = marked_mvp
         mvp_card = marked_mvp
-        if len(combined_ranked) >= 2:
-            mvp_lead_gap = max(0, marked_mvp.hex_rating - combined_ranked[1][2].hex_rating)
+        if len(rated_all) >= 2:
+            mvp_lead_gap = max(0, marked_mvp.hex_rating - rated_all[1][2].hex_rating)
 
-    top_enemy_card = enemy_sorted[0] if enemy_sorted else None
+    top_enemy_card = next((c for c in enemy_sorted if _is_rated_card(c)), None)
 
     premade_notes_list: list[str] = []
     for grp in enemy_premades:
