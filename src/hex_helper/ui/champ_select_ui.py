@@ -32,6 +32,7 @@ from hex_helper.scoring.team_comp import (
     classify_hero_role,
 )
 from hex_helper.scoring.tier import score_hero_tier
+from hex_helper.ui.data_band_status import resolve_champ_select_band_header
 from hex_helper.ui.resizable_overlay import FramelessResizeController, HextechCornerGrip
 from hex_helper.ui.theme import BASE_OVERLAY_QSS, HEXTECH_MENU_QSS, load_app_pixmap, tier_badge_qss
 from hex_helper.ui.win32_window import (
@@ -958,32 +959,15 @@ class ChampSelectOverlay(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-        has_high_fn = getattr(store, "has_high_band", None)
-        has_high = (
-            bool(has_high_fn())
-            if callable(has_high_fn)
-            else bool(store.descriptor and getattr(store.descriptor, "bands", False))
-        )
         ver_prefix = ""
         if store.descriptor:
             disp = format_display_patch(store.descriptor.patch)
             mode_tag = "首次必棱彩" if store.descriptor.mode == "first-prismatic" else "常规"
             ver_prefix = f"{disp.split('（')[0]} · {mode_tag}"
-        if eff_band in ("high", "blended") and not has_high:
-            fb_txt = f"{ver_prefix} · 无前5%统计已回退全量" if ver_prefix else "无前5%统计已回退全量"
-            self.patch_lbl.setText(fb_txt)
-            self.patch_lbl.setStyleSheet("color: #FDE68A; font-size: 10px; font-weight: bold;")
-            self.patch_lbl.setToolTip("当前补丁暂无高分前 5% 分段统计，已自动回退使用全量对局数据")
-        elif eff_band in ("high", "blended") and has_high:
-            band_cn = "高分5%" if eff_band == "high" else "均衡高分"
-            hi_txt = f"{ver_prefix} · {band_cn}" if ver_prefix else band_cn
-            self.patch_lbl.setText(hi_txt)
-            self.patch_lbl.setStyleSheet("color: #0AC8B9; font-size: 11px; font-weight: bold;")
-            self.patch_lbl.setToolTip("当前选人胜率与推荐基于高分分段统计")
-        else:
-            self.patch_lbl.setText(ver_prefix)
-            self.patch_lbl.setStyleSheet("color: #C8AA6E; font-size: 11px;")
-            self.patch_lbl.setToolTip("")
+        hdr_txt, hdr_css, hdr_tip = resolve_champ_select_band_header(ver_prefix, eff_band, store)
+        self.patch_lbl.setText(hdr_txt)
+        self.patch_lbl.setStyleSheet(hdr_css)
+        self.patch_lbl.setToolTip(hdr_tip)
 
         ally_ids = list(dict.fromkeys(([state.my_hero_id] if state.my_hero_id else []) + list(state.team_hero_ids)))
         ally_set = set(ally_ids)

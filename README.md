@@ -6,7 +6,7 @@
 
 **为《英雄联盟》海克斯大乱斗打造的纯只读 Windows 桌面悬浮窗助手**
 
-[![Version](https://img.shields.io/badge/Version-v1.5.6-C89B3C?style=flat-square)](https://github.com/lanyard724/hex-helper/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v1.5.8-C89B3C?style=flat-square)](https://github.com/lanyard724/hex-helper/releases/latest)
 [![Patch](https://img.shields.io/badge/LOL%20CN-26.23-0AC8B9?style=flat-square)](https://priswebtool.site)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-091428?style=flat-square)](https://priswebtool.site)
 [![License](https://img.shields.io/badge/License-MIT-785A28?style=flat-square)](LICENSE)
@@ -47,6 +47,8 @@
 - **启动自动静默热更新（v1.5.5）**：大乱斗平衡热修、装备互斥规则与符文池会随版本高频变动，打开客户端检测到新版本后默认自动拉取约 13 MB 增量包并校验更新，无需逐次手动确认；若正处于对局中会自动延后至本局结束后执行，不打断团战。
 - **识卡与稳定性加固（v1.5.5）**：修复热键/按钮重复触发崩溃与部分英雄战局恢复问题，加固长名折行符文（如逃跑计划、全凭身法）与形近字识别准确率。
 - **回归基本功与眼泪防错推 · 三轨参谋升级（v1.5.6）**：`1004 回归基本功` 全链路屏蔽公理圆弧等 5 件大招装并保留朔极之矛与迅刃；未满眼泪最多留 1 件，`1056 由心及物` 按 AD/AP/坦克分流；解锁 2 至 5 格敌方阵容动态插队并修正神圣雪球误降权；AI 参谋拆分选卡/开局/中盘三轨并保留开局简报 90 秒、散件本地实时核算、10 人备战席与局末高光 AI 点评；新增真点击优先覆盖悬停误冻、同屏多槽去重、首轮 2 张棱彩切库及注册用户协议。
+- **白名单安全卸载 · 92 套特流引擎与 6 套战报卡（v1.5.7）**：重写卸载脚本为白名单精确清理并自动修复旧版残留脚本，安装向导默认追加 `\\HexHelper` 子目录并禁止裸装磁盘根目录；特化流派库扩至 92 套并优先兑现前三件质变核心、屏蔽共散件幻影分；赛后战报卡升级 6 套横/竖屏超采样模板、皮肤自适应调色、8 项自定义开关及近 20 场海克斯大乱斗战绩回溯。
+- **飞轮样本透明升级与高分分段拆态提示（v1.5.8）**：赛后匿名数据改进仅汇总脱敏终局出装、基础战斗表现（KDA/伤害/经济）、对局模式与局前强度先验（零明文 PII），客户端内置 `v1.5.8-202612`《用户服务协议》与老用户一次性知情提示条（支持一键关闭上报）；主界面、右侧抽屉与选人浮窗精细区分「全高分 Top5% / 仅高分海克斯 · 出装全量 / 全量数据」。
 
 | 01 干员档案双栏 · 科加斯 | 02 宽银幕头图海报 · 暗星 莫德凯撒 |
 | :---: | :---: |

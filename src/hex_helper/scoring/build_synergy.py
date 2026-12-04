@@ -274,9 +274,7 @@ def evaluate_augment_synergies(
             if lbl not in labels:
                 labels.append(lbl)
         else:
-            tag_hit = bool(entry.required_tags and (item_tags & set(entry.required_tags)))
-            stat_hit = bool(entry.stat_keys and any(item.stats.get(k, 0.0) > 0 for k in entry.stat_keys))
-            if tag_hit or stat_hit:
+            if entry.item_meets_stat_or_tag_synergy(item, norm_id):
                 bonus += round(entry.boost * 0.55, 2)
                 lbl = f"流派适配 · {entry.name}"
                 if lbl not in labels:

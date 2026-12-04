@@ -15,6 +15,7 @@ from hex_helper.data.store import SIX_DIGIT_ITEM_ALIASES, _MAYHEM_ITEM_PREFIXES
 logger = logging.getLogger(__name__)
 
 BUNDLED_DB_PATH = Path(__file__).resolve().parents[1] / "assets" / "special_augment_builds.json"
+SUPPORT_TANK_AURA_ITEM_IDS: frozenset[str] = frozenset({"2524", "3050", "3109", "3190"})
 _SUPPORT_STARTER_HINT_IDS: frozenset[str] = frozenset(
     {"6617", "2526", "2530", "6621", "3107", "3504", "6616"}
 )
@@ -46,6 +47,53 @@ class SpecialAugmentBuild:
     force_item_gate: tuple[tuple[str, Any], ...] = ()
     profile_overrides: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...] = ()
     forbid_items: tuple[str, ...] = ()
+    min_stat_thresholds: tuple[tuple[str, float], ...] = ()
+    exclude_support_aura: bool = False
+
+    @property
+    def min_stat_thresholds_dict(self) -> dict[str, float]:
+        return dict(self.min_stat_thresholds)
+
+    def item_meets_stat_or_tag_synergy(self, item: Any, norm_id: str) -> bool:
+        """Evaluate non-core stat/tag synergy with optional stat thresholds & support-aura exclusion."""
+        norm = str(norm_id or "").strip()
+        core_set = {SIX_DIGIT_ITEM_ALIASES.get(str(x), str(x)) for x in self.core_items}
+        force_set = {SIX_DIGIT_ITEM_ALIASES.get(str(x), str(x)) for x in self.force_items}
+        if (
+            self.exclude_support_aura
+            and norm in SUPPORT_TANK_AURA_ITEM_IDS
+            and norm not in core_set
+            and norm not in force_set
+        ):
+            return False
+
+        item_stats = getattr(item, "stats", None) or {}
+        item_tags = set(getattr(item, "tags", None) or ())
+        if self.min_stat_thresholds:
+            if item_stats:
+                if any(
+                    float(item_stats.get(k, 0.0) or 0.0) >= float(thresh)
+                    for k, thresh in self.min_stat_thresholds
+                ):
+                    return True
+                if (
+                    self.augment_id == "1181"
+                    and float(item_stats.get("FlatHPPoolMod", 0.0) or 0.0) >= 300.0
+                    and float(item_stats.get("PercentAttackSpeedMod", 0.0) or 0.0) >= 0.15
+                ):
+                    return True
+                return False
+            return (
+                bool(self.required_tags and (item_tags & set(self.required_tags)))
+                and norm not in SUPPORT_TANK_AURA_ITEM_IDS
+                and norm != "3075"
+            )
+
+        tag_hit = bool(self.required_tags and (item_tags & set(self.required_tags)))
+        stat_hit = bool(
+            self.stat_keys and any(float(item_stats.get(k, 0.0) or 0.0) > 0 for k in self.stat_keys)
+        )
+        return tag_hit or stat_hit
 
     @property
     def force_item_gate_dict(self) -> dict[str, Any]:
@@ -180,9 +228,15 @@ class SpecialAugmentBuild:
         for tuple_key in ("core_items", "force_items", "forbid_items", "required_tags", "stat_keys", "penalize_tags"):
             if tuple_key in patch and isinstance(patch[tuple_key], (list, tuple)):
                 updates[tuple_key] = tuple(str(x).strip() for x in patch[tuple_key] if str(x).strip())
-        for bool_key in ("allow_off_profile", "transformative"):
+        for bool_key in ("allow_off_profile", "transformative", "exclude_support_aura"):
             if bool_key in patch:
                 updates[bool_key] = bool(patch[bool_key])
+        if "min_stat_thresholds" in patch:
+            raw_t = patch["min_stat_thresholds"]
+            if isinstance(raw_t, dict):
+                updates["min_stat_thresholds"] = tuple((str(k), float(v)) for k, v in raw_t.items())
+            elif isinstance(raw_t, (list, tuple)):
+                updates["min_stat_thresholds"] = tuple((str(k), float(v)) for k, v in raw_t)
         for str_key in ("shifts_profile", "avoid_note", "playstyle_tip", "archetype"):
             if str_key in patch:
                 updates[str_key] = str(patch[str_key])
@@ -347,9 +401,15 @@ def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
                 for ok, ov in prof_v.items():
                     if isinstance(ov, list):
                         items_pairs.append((str(ok), tuple(str(x) for x in ov)))
+                    elif isinstance(ov, dict):
+                        items_pairs.append((str(ok), tuple((str(dk), float(dv)) for dk, dv in ov.items())))
                     else:
                         items_pairs.append((str(ok), ov))
                 override_pairs.append((pk, tuple(items_pairs)))
+    raw_thresholds = raw.get("min_stat_thresholds")
+    thresh_pairs: tuple[tuple[str, float], ...] = ()
+    if isinstance(raw_thresholds, dict) and raw_thresholds:
+        thresh_pairs = tuple((str(tk), float(tv)) for tk, tv in raw_thresholds.items())
     return SpecialAugmentBuild(
         augment_id=str(raw.get("id", "")),
         name=str(raw.get("name", "")),
@@ -371,6 +431,8 @@ def _parse_entry(raw: dict[str, Any]) -> SpecialAugmentBuild:
         force_item_gate=tuple(gate_pairs),
         profile_overrides=tuple(override_pairs),
         forbid_items=tuple(str(i).strip() for i in (raw.get("forbid_items") or []) if str(i).strip()),
+        min_stat_thresholds=thresh_pairs,
+        exclude_support_aura=bool(raw.get("exclude_support_aura", False)),
     )
 
 

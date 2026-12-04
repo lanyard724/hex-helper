@@ -40,6 +40,7 @@ hiddenimports = [
     "hex_helper.config",
     "hex_helper.game.lol_locator",
     "hex_helper.setup.preflight",
+    "hex_helper.setup.uninstall_guard",
 ]
 
 winrt_datas, winrt_bins, winrt_hidden = collect_all("winrt")

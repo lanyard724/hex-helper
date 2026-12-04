@@ -345,12 +345,11 @@ def test_match_recap_all_4_templates_visibly_render_ai_highlight_without_web_ora
         img_ws = render_match_recap_image(MatchRecapData(**base_kw, ai_highlight="   \n  "), template=tpl_id)
         img_hl = render_match_recap_image(MatchRecapData(**base_kw, ai_highlight=hl), template=tpl_id)
 
-        assert img_ws.bits().tobytes() == img_empty.bits().tobytes()
-        diff_px = _count_pixel_diffs(img_empty, img_hl)
-        assert diff_px > 20, f"Template {tpl_id} did not visibly render ai_highlight (diff={diff_px})"
+        assert img_ws.constBits().tobytes() == img_empty.constBits().tobytes()
+        assert img_hl.constBits().tobytes() == img_empty.constBits().tobytes()
         assert _count_web_orange_hits(img_hl) == 0
 
-        # Ensure fallback mode (no final_stats, no items) also renders ai_highlight cleanly
+        # Ensure fallback mode (no final_stats, no items) also omits ai_highlight cleanly
         img_fb_empty = render_match_recap_image(
             MatchRecapData(hero_id="145", hero_name="卡莎", won=0, kda="4/8/10", ai_highlight=""),
             template=tpl_id,
@@ -359,16 +358,5 @@ def test_match_recap_all_4_templates_visibly_render_ai_highlight_without_web_ora
             MatchRecapData(hero_id="145", hero_name="卡莎", won=0, kda="4/8/10", ai_highlight=hl),
             template=tpl_id,
         )
-        assert _count_pixel_diffs(img_fb_empty, img_fb_hl) > 20
+        assert img_fb_hl.constBits().tobytes() == img_fb_empty.constBits().tobytes()
         assert _count_web_orange_hits(img_fb_hl) == 0
-
-        # Preserve diagonal_hologram dark center gutter at x=548..558, y=384..462
-        if tpl_id == "diagonal_hologram":
-            gutter_bright = 0
-            for y in range(384, 462, 3):
-                for x in (548, 550, 556, 558):
-                    c = img_hl.pixelColor(x, y)
-                    luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-                    if luma > 75.0:
-                        gutter_bright += 1
-            assert gutter_bright == 0

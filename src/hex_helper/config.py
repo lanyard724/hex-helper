@@ -54,8 +54,79 @@ class HotkeyConfig:
 COACH_MODES = ("auto", "gemini", "antigravity", "cloud", "off")
 COACH_TIERS = ("a", "b", "auto")
 DATA_BAND_MODES = ("all", "blended", "high")
-RECAP_TEMPLATES = ("endfield_split", "cinematic_banner", "diagonal_hologram", "editorial_glass")
+RECAP_TEMPLATES = (
+    "l02_endfield_slash",
+    "l03_kinetic_blade",
+    "l04_cinema_spotlight",
+    "p02_fullbleed_poster",
+    "p03_magazine_cover",
+    "p04_atelier_monograph",
+    "endfield_split",
+    "cinematic_banner",
+    "diagonal_hologram",
+    "editorial_glass",
+)
 DEFAULT_RECAP_TEMPLATE = "editorial_glass"
+
+
+@dataclass(frozen=True)
+class RecapVisibilityOptions:
+    """User-customizable visibility toggles, player ID override, and supersampling scale for recap cards."""
+
+    show_player_name: bool = True
+    show_result: bool = True
+    show_rating: bool = True
+    show_skin_name: bool = True
+    show_combo_tag: bool = True
+    show_stats: bool = True
+    show_combat_data: bool = True
+    show_match_meta: bool = True
+    player_name_override: str = ""
+    render_scale: int = 2
+
+    def effective_player_name(self, fallback_name: str = "") -> str:
+        """Return display player ID respecting show_player_name and manual override."""
+        if not self.show_player_name:
+            return ""
+        override = (self.player_name_override or "").strip()
+        if override:
+            return override
+        return (fallback_name or "").strip()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "show_player_name": bool(self.show_player_name),
+            "show_result": bool(self.show_result),
+            "show_rating": bool(self.show_rating),
+            "show_skin_name": bool(self.show_skin_name),
+            "show_combo_tag": bool(self.show_combo_tag),
+            "show_stats": bool(self.show_stats),
+            "show_combat_data": bool(self.show_combat_data),
+            "show_match_meta": bool(self.show_match_meta),
+            "player_name_override": str(self.player_name_override or "").strip(),
+            "render_scale": 3 if int(self.render_scale or 2) == 3 else 2,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> RecapVisibilityOptions:
+        if not isinstance(raw, dict):
+            return cls()
+        try:
+            scale_raw = int(raw.get("render_scale", 2) or 2)
+        except (TypeError, ValueError):
+            scale_raw = 2
+        return cls(
+            show_player_name=bool(raw.get("show_player_name", True)),
+            show_result=bool(raw.get("show_result", True)),
+            show_rating=bool(raw.get("show_rating", True)),
+            show_skin_name=bool(raw.get("show_skin_name", True)),
+            show_combo_tag=bool(raw.get("show_combo_tag", True)),
+            show_stats=bool(raw.get("show_stats", True)),
+            show_combat_data=bool(raw.get("show_combat_data", True)),
+            show_match_meta=bool(raw.get("show_match_meta", True)),
+            player_name_override=str(raw.get("player_name_override") or "").strip(),
+            render_scale=3 if scale_raw == 3 else 2,
+        )
 GEMINI_MODELS = (
     "gemini-4-hydrogen",
     "gemini-4-argon",
@@ -232,6 +303,7 @@ class AppConfig:
     champ_select_goal_mode: str = "climb"  # "climb" | "fun"
     lobby_scout_enabled: bool = True
     recap_template: str = DEFAULT_RECAP_TEMPLATE
+    recap_visibility: RecapVisibilityOptions = field(default_factory=RecapVisibilityOptions)
     unsealed_user_ids: list[str] = field(default_factory=list)
     acknowledged_notices: list[str] = field(default_factory=list)
     seal_snooze_until: int = 0
@@ -329,6 +401,7 @@ class AppConfig:
         cfg.lobby_scout_enabled = bool(cfg.lobby_scout_enabled)
         recap_tpl = str(cfg.recap_template or DEFAULT_RECAP_TEMPLATE).strip().lower()
         cfg.recap_template = recap_tpl if recap_tpl in RECAP_TEMPLATES else DEFAULT_RECAP_TEMPLATE
+        cfg.recap_visibility = RecapVisibilityOptions.from_dict(raw.get("recap_visibility"))
         cfg.telemetry_enabled = bool(cfg.telemetry_enabled)
         cfg.devlab_enabled = bool(cfg.devlab_enabled)
         cfg.devlab_roi_snapshots = bool(cfg.devlab_roi_snapshots)

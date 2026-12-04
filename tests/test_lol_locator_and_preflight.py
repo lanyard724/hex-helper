@@ -21,7 +21,7 @@ def test_edition_constants_and_dynamic_env_toggle(monkeypatch: pytest.MonkeyPatc
     import re
     from hex_helper import edition
 
-    assert re.fullmatch(r"\d+\.\d+\.\d+", edition.APP_VERSION)
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", edition.APP_VERSION)
     assert edition.APP_NAME == "HexHelper"
     assert edition._COMPILED_EDITION == "dev"
     assert isinstance(edition.EDITION, str)

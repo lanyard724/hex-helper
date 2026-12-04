@@ -24,6 +24,87 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ALLOWED_ARCHIVE_SUFFIXES = frozenset({".exe", ".zip"})
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+SAFE_APPLY_UPDATE_MARKER = "REM HEX_SAFE_APPLY_UPDATE_V2"
+
+HARDENED_APPLY_UPDATE_BAT = r"""@echo off
+setlocal EnableExtensions
+chcp 65001 >nul
+REM HEX_SAFE_APPLY_UPDATE_V2
+
+set "TARGET_PID=%~1"
+set "STAGE_DIR=%~2"
+set "APP_DIR=%~3"
+
+if "%STAGE_DIR%"=="" exit /b 2
+if "%APP_DIR%"=="" exit /b 2
+if "%STAGE_DIR:~-1%"=="\" if not "%STAGE_DIR:~3%"=="" set "STAGE_DIR=%STAGE_DIR:~0,-1%"
+if "%APP_DIR:~-1%"=="\" if not "%APP_DIR:~3%"=="" set "APP_DIR=%APP_DIR:~0,-1%"
+
+if "%STAGE_DIR:~-1%"==":" exit /b 4
+if "%STAGE_DIR:~-1%"=="\" if "%STAGE_DIR:~3%"=="" exit /b 4
+if not "%STAGE_DIR:~0,2%"=="\\" goto stage_unc_ok
+for /f "tokens=1,2,3 delims=\" %%A in ("%STAGE_DIR%") do if "%%C"=="" exit /b 4
+:stage_unc_ok
+if /I "%STAGE_DIR%"=="%APP_DIR%" exit /b 4
+if /I "%STAGE_DIR%"=="%SystemRoot%" exit /b 4
+if /I "%STAGE_DIR%"=="%USERPROFILE%" exit /b 4
+if /I "%STAGE_DIR%"=="%ProgramFiles%" exit /b 4
+if defined ProgramFiles(x86) if /I "%STAGE_DIR%"=="%ProgramFiles(x86)%" exit /b 4
+if /I "%STAGE_DIR%"=="%LOCALAPPDATA%" exit /b 4
+if /I "%STAGE_DIR%"=="%APPDATA%" exit /b 4
+if /I "%STAGE_DIR%"=="%TEMP%" exit /b 4
+if /I "%STAGE_DIR%"=="%TMP%" exit /b 4
+if /I "%STAGE_DIR%"=="%PUBLIC%" exit /b 4
+
+if not exist "%STAGE_DIR%" exit /b 3
+
+cd /d "%TEMP%"
+
+if "%TARGET_PID%"=="" goto wait_done
+if "%TARGET_PID%"=="0" goto wait_done
+set /a WAIT_COUNT=0
+
+:wait_loop
+tasklist /FI "PID eq %TARGET_PID%" /NH /FO CSV 2>nul | findstr /L /C:",\"%TARGET_PID%\"," >nul
+if errorlevel 1 goto wait_done
+set /a WAIT_COUNT+=1
+if %WAIT_COUNT% GEQ 30 (
+    taskkill /F /PID %TARGET_PID% >nul 2>&1
+    ping 127.0.0.1 -n 2 >nul
+    goto wait_done
+)
+ping 127.0.0.1 -n 2 >nul
+goto wait_loop
+
+:wait_done
+set "APP_ROBO_DST=%APP_DIR%"
+set "APP_PREFIX=%APP_DIR%\"
+if "%APP_DIR:~-1%"=="\" set "APP_ROBO_DST=%APP_DIR%."
+if "%APP_DIR:~-1%"=="\" set "APP_PREFIX=%APP_DIR%"
+
+if not exist "%APP_ROBO_DST%" mkdir "%APP_ROBO_DST%" >nul 2>&1
+
+robocopy "%STAGE_DIR%" "%APP_ROBO_DST%" /E /XD _internal /XF .hex_update_stage_marker /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+set "RC=%ERRORLEVEL%"
+if %RC% GEQ 8 goto cleanup_fail
+
+if not exist "%STAGE_DIR%\_internal" goto skip_internal
+robocopy "%STAGE_DIR%\_internal" "%APP_PREFIX%_internal" /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+set "RC=%ERRORLEVEL%"
+if %RC% GEQ 8 goto cleanup_fail
+
+:skip_internal
+if exist "%APP_PREFIX%HexHelper.exe" (
+    start "" /D "%APP_ROBO_DST%" "%APP_PREFIX%HexHelper.exe"
+)
+
+rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+(goto) 2>nul & del /F /Q "%~f0" >nul 2>&1 & cmd /c exit /b 0
+
+:cleanup_fail
+rmdir /S /Q "%STAGE_DIR%" >nul 2>&1
+(goto) 2>nul & del /F /Q "%~f0" >nul 2>&1 & cmd /c exit /b %RC%
+"""
 
 
 class UpdateError(RuntimeError):
@@ -346,6 +427,20 @@ def _unwrap_single_root_if_needed(staging_dir: Path) -> None:
         wrapper.rmdir()
 
 
+def _format_bat_dir_arg(path: Path) -> str:
+    raw = str(path).strip()
+    if len(raw) == 2 and raw[0].isalpha() and raw[1] == ":":
+        return f"{raw}\\"
+    resolved = str(Path(raw).resolve())
+    norm = os.path.normpath(resolved)
+    if len(norm) <= 3 and norm.endswith("\\"):
+        return norm
+    stripped = norm.rstrip("\\/")
+    if len(stripped) == 2 and stripped[0].isalpha() and stripped[1] == ":":
+        return f"{stripped}\\"
+    return stripped or norm
+
+
 def launch_update_installer(artifact_path: Path, app_dir: Path, current_pid: int) -> None:
     """Launch verified .exe installer silently or hand off .zip payload to %TEMP% apply_update.bat."""
     art = Path(artifact_path).resolve()
@@ -374,7 +469,12 @@ def launch_update_installer(artifact_path: Path, app_dir: Path, current_pid: int
         try:
             _safe_extract_zip(art, staging_dir)
             _unwrap_single_root_if_needed(staging_dir)
-            src_bat = _find_apply_update_script(target_dir)
+            (staging_dir / ".hex_update_stage_marker").write_text("hex-update-stage\n", encoding="utf-8")
+            src_bat: Path | None = None
+            try:
+                src_bat = _find_apply_update_script(target_dir)
+            except FileNotFoundError:
+                src_bat = None
 
             fd, bat_name = tempfile.mkstemp(
                 dir=tempfile.gettempdir(),
@@ -383,10 +483,21 @@ def launch_update_installer(artifact_path: Path, app_dir: Path, current_pid: int
             )
             os.close(fd)
             temp_bat_path = Path(bat_name).resolve()
-            shutil.copyfile(src_bat, temp_bat_path)
+            bat_text = HARDENED_APPLY_UPDATE_BAT
+            if src_bat is not None:
+                try:
+                    candidate_text = src_bat.read_text(encoding="utf-8", errors="replace")
+                    if SAFE_APPLY_UPDATE_MARKER in candidate_text:
+                        bat_text = candidate_text
+                except OSError:
+                    pass
+            crlf_bytes = (
+                bat_text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n").encode("utf-8")
+            )
+            temp_bat_path.write_bytes(crlf_bytes)
 
-            stage_arg = str(staging_dir).rstrip("\\/")
-            app_arg = str(target_dir).rstrip("\\/")
+            stage_arg = _format_bat_dir_arg(staging_dir)
+            app_arg = _format_bat_dir_arg(target_dir)
             subprocess.Popen(
                 ["cmd.exe", "/c", "call", str(temp_bat_path), str(int(current_pid)), stage_arg, app_arg],
                 cwd=tempfile.gettempdir(),

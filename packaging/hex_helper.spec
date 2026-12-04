@@ -52,9 +52,12 @@ hiddenimports = [
     "hex_helper.cloud.client",
     "hex_helper.cloud.updater",
     "hex_helper.ui.account_dialogs",
+    "hex_helper.ui.data_band_status",
+    "hex_helper.ui.legacy_telemetry_notice",
     "hex_helper.ui.hex_seal_overlay",
     "hex_helper.ui.hotkey_settings",
     "hex_helper.setup.preflight",
+    "hex_helper.setup.uninstall_guard",
     "hex_helper.ui.setup_wizard",
     "hex_helper.ui.resizable_overlay",
     "hex_helper.vision.augment_icon_matcher",
@@ -64,6 +67,12 @@ hiddenimports = [
     "hex_helper.aram_elo",
     "hex_helper.aram_elo.engine",
     "hex_helper.aram_elo.protocol",
+    "hex_helper.aram_elo.rating_lab",
+    "hex_helper.data.recap_models",
+    "hex_helper.data.recap_history",
+    "hex_helper.ui.recap_palette",
+    "hex_helper.ui.recap_templates_new",
+    "hex_helper.ui.recap_dialog",
 ]
 
 winrt_datas, winrt_bins, winrt_hidden = collect_all("winrt")

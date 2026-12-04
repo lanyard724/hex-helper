@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -58,20 +59,38 @@ SEAL_GOLD_IGNITE = "#C8AA6E"
 SEAL_GOLD_FLASH = "#F0E6D2"
 SEAL_AMBER_LOW = "#FDE68A"
 
-ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
+def resolve_assets_dir() -> Path:
+    """Resolve package assets directory across source tree and PyInstaller frozen _MEIPASS bundles."""
+    src_candidate = Path(__file__).resolve().parents[1] / "assets"
+    if src_candidate.is_dir():
+        return src_candidate
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        frozen_candidate = Path(str(meipass)) / "hex_helper" / "assets"
+        if frozen_candidate.is_dir():
+            return frozen_candidate
+    return src_candidate
+
+
+ASSETS_DIR = resolve_assets_dir()
 _FONTS_INITIALIZED = False
+_LOADED_FONT_PATHS: set[str] = set()
 _DISPLAY_FAMILY = "Noto Serif SC"
 
 
 def init_hextech_fonts() -> None:
-    """Register bundled Cinzel sculpted serif alongside local Noto Serif SC & Noto Sans SC."""
+    """Register bundled Cinzel/Barlow/Chakra display fonts idempotently across source & frozen bundles."""
     global _FONTS_INITIALIZED, _DISPLAY_FAMILY
     if _FONTS_INITIALIZED:
         return
     _FONTS_INITIALIZED = True
-    fonts_dir = ASSETS_DIR / "fonts"
-    if fonts_dir.exists():
+    fonts_dir = resolve_assets_dir() / "fonts"
+    if fonts_dir.is_dir():
         for fp in sorted(fonts_dir.glob("*.ttf")) + sorted(fonts_dir.glob("*.otf")):
+            key = str(fp.resolve())
+            if key in _LOADED_FONT_PATHS:
+                continue
+            _LOADED_FONT_PATHS.add(key)
             fid = QFontDatabase.addApplicationFont(str(fp))
             if fid >= 0:
                 fams = QFontDatabase.applicationFontFamilies(fid)

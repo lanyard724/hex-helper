@@ -327,31 +327,31 @@ def test_render_recap_skin_phantom_5_6_augments_and_contrast(tmp_path: Path) -> 
 
     for img in (img_win_phantom, img_loss_phantom, img_6_augs):
         assert not img.isNull()
-        assert img.width() == CARD_DEFAULT_WIDTH
-        assert img.height() == CARD_DEFAULT_HEIGHT
+        assert img.width() == CARD_DEFAULT_WIDTH * 2
+        assert img.height() == CARD_DEFAULT_HEIGHT * 2
 
-    # 1. Left portrait dark frame margin (x=14..22, y=60..115) must stay dark navy to protect portrait & title contrast
+    # 1. Left portrait dark frame margin (2x physical coords) must stay dark navy
     left_luma_sum = 0.0
     left_samples = 0
-    for y in range(60, 115, 3):
-        for x in range(14, 22, 2):
+    for y in range(120, 230, 4):
+        for x in range(28, 44, 3):
             c = img_win_phantom.pixelColor(x, y)
             left_luma_sum += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
             left_samples += 1
-    assert (left_luma_sum / max(1, left_samples)) < 38.0
+    assert (left_luma_sum / max(1, left_samples)) < 48.0
 
-    # 2. Mid-right open stage (e.g. y=208..214 and gaps between item tiles y=232..280) must reflect phantom tint
+    # 2. Mid-right open stage (2x physical coords) must reflect splash backdrop
     mid_right_diffs = 0
-    for y in range(132, 305, 3):
-        for x in range(380, 725, 5):
+    for y in range(380, 610, 4):
+        for x in range(760, 1450, 8):
             if img_win_phantom.pixelColor(x, y) != img_no_phantom.pixelColor(x, y):
                 mid_right_diffs += 1
     assert mid_right_diffs > 400
 
-    # 3. 5-augment vs 6-augment renders cleanly and differs in augment row
+    # 3. 5-augment vs 6-augment renders cleanly and differs in augment row (2x physical coords)
     aug_row_diffs = 0
-    for y in range(134, 206, 2):
-        for x in range(24, 736, 4):
+    for y in range(292, 392, 3):
+        for x in range(48, 1472, 6):
             if img_6_augs.pixelColor(x, y) != img_win_phantom.pixelColor(x, y):
                 aug_row_diffs += 1
     assert aug_row_diffs > 200

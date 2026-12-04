@@ -324,6 +324,9 @@ class _ModeSnapshot:
     role_item_priors: dict[tuple[str, str], float]
     tear_merged: bool = True
     has_high_band: bool = False
+    has_high_augments: bool = False
+    has_high_items: bool = False
+    high_band_split_loaded: bool = False
     high_heroes: dict[str, HeroStat] = field(default_factory=dict)
     high_hero_augments: dict[str, dict[str, HeroAugmentStat]] = field(default_factory=dict)
     high_item_recs: dict[str, dict[str, ItemRecStat]] = field(default_factory=dict)
@@ -354,6 +357,9 @@ class DataStore:
 
         # Optional native bands/high tables for active mode
         self._has_high_band: bool = False
+        self._has_high_augments: bool = False
+        self._has_high_items: bool = False
+        self._high_band_split_loaded: bool = False
         self._high_heroes: dict[str, HeroStat] = {}
         self._high_hero_augments: dict[str, dict[str, HeroAugmentStat]] = {}
         self._high_item_recs: dict[str, dict[str, ItemRecStat]] = {}
@@ -626,7 +632,9 @@ class DataStore:
                 _read_json_safe(high_dir / "hero_item_recommendations.json"),
                 _read_json_safe(high_dir / "hero_items_raw.json"),
             )
-        has_high_band = bool(high_item_recs or high_core_builds or high_hero_augments or high_destiny)
+        has_high_augments = bool(high_hero_augments or high_heroes)
+        has_high_items = bool(high_item_recs or high_core_builds or high_destiny)
+        has_high_band = bool(has_high_augments or has_high_items)
 
         # Precompute canonical per-hero item stats for mainstream global bias & hierarchical role priors
         global_weighted_num: dict[str, float] = {}
@@ -724,6 +732,9 @@ class DataStore:
             role_item_priors=role_item_priors,
             tear_merged=True,
             has_high_band=has_high_band,
+            has_high_augments=has_high_augments,
+            has_high_items=has_high_items,
+            high_band_split_loaded=True,
             high_heroes=high_heroes,
             high_hero_augments=high_hero_augments,
             high_item_recs=high_item_recs,
@@ -746,6 +757,9 @@ class DataStore:
         self._item_recs = snap.item_recs
         self._item_meta_raw = snap.item_meta_raw
         self._has_high_band = snap.has_high_band
+        self._has_high_augments = snap.has_high_augments
+        self._has_high_items = snap.has_high_items
+        self._high_band_split_loaded = snap.high_band_split_loaded
         self._high_heroes = snap.high_heroes
         self._high_hero_augments = snap.high_hero_augments
         self._high_item_recs = snap.high_item_recs
@@ -845,6 +859,30 @@ class DataStore:
                 return self._has_high_band
             snap = self._mode_snapshots.get(str(mode).strip())
             return bool(snap.has_high_band) if snap is not None else False
+
+    def has_high_augments(self, mode: str | None = None) -> bool:
+        """Return True if native bands/high hero or augment stats are loaded for the active (or specified) mode."""
+        with self._lock:
+            if mode is None:
+                if self._high_band_split_loaded:
+                    return self._has_high_augments
+                return self._has_high_band
+            snap = self._mode_snapshots.get(str(mode).strip())
+            if snap is None:
+                return False
+            return bool(snap.has_high_augments if snap.high_band_split_loaded else snap.has_high_band)
+
+    def has_high_items(self, mode: str | None = None) -> bool:
+        """Return True if native bands/high item or core-build stats are loaded for the active (or specified) mode."""
+        with self._lock:
+            if mode is None:
+                if self._high_band_split_loaded:
+                    return self._has_high_items
+                return self._has_high_band
+            snap = self._mode_snapshots.get(str(mode).strip())
+            if snap is None:
+                return False
+            return bool(snap.has_high_items if snap.high_band_split_loaded else snap.has_high_band)
 
     def _resolve_high_weight_locked(
         self,

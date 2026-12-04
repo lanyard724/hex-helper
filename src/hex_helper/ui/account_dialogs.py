@@ -199,14 +199,9 @@ def _render_qr_payload_pixmap(payload: str, size: int = 196) -> QPixmap | None:
     return None
 
 
-USER_AGREEMENT_VERSION = "v1.5.6-202612"
-_USER_AGREEMENT_FALLBACK = (
-    "HexHelper 用户服务协议（v1.5.6-202612）\n\n"
-    "1. 纯只读辅助：仅使用本地 LCU 公开只读接口，绝不注入内存或修改封包，与 Riot 及腾讯无官方关联。\n"
-    "2. 匿名数据改进：仅海克斯大乱斗（2400/2401/2402）满 300 秒正常对局汇总脱敏统计，零明文 PII，设置可随时关闭。\n"
-    "3. 主动反馈边界：不在后台静默回传本地日志，仅主动提交问题反馈时附带必要诊断信息。\n"
-    "4. 计费与风控：本地查表与基础推荐永久免费，云端 AI 消耗账户积分，严禁脚本刷号或恶意探测。\n"
-    "5. 免责声明：推荐路线与海斗分均为统计模型参考，不构成胜率担保。"
+from hex_helper.ui.legacy_telemetry_notice import (
+    USER_AGREEMENT_FALLBACK as _USER_AGREEMENT_FALLBACK,
+    USER_AGREEMENT_VERSION,
 )
 
 
@@ -220,7 +215,7 @@ def load_user_agreement_text() -> str:
         try:
             if candidate.is_file():
                 text = candidate.read_text(encoding="utf-8").strip()
-                if text:
+                if text and USER_AGREEMENT_VERSION in text:
                     return text
         except OSError:
             continue
@@ -1075,10 +1070,12 @@ class RechargeDialog(QDialog):
         current_balance: float | None = None,
         in_game: bool = False,
         is_first_recharge: bool = False,
+        on_feedback_click: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._client = cloud_client
         self._on_paid = on_paid
+        self._on_feedback_click = on_feedback_click
         self._invoker = UiBridgeInvoker()
         self._tier = _normalize_tier(tier)
         self._in_game = bool(in_game)
@@ -1150,8 +1147,8 @@ class RechargeDialog(QDialog):
         self._notify_cooldown_timer.timeout.connect(self._on_notify_cooldown_tick)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(16, 10, 16, 10)
+        root.setSpacing(6)
 
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(10)
@@ -1176,9 +1173,21 @@ class RechargeDialog(QDialog):
         self.pricing_lbl.setWordWrap(True)
         self.pricing_lbl.setStyleSheet(
             "background-color: rgba(10, 28, 44, 195); border: 1px solid #0397AB; "
-            "border-radius: 2px; padding: 5px 10px; color: #0AC8B9; font-size: 11px;"
+            "border-radius: 2px; padding: 4px 10px; color: #0AC8B9; font-size: 11px;"
         )
         root.addWidget(self.pricing_lbl)
+
+        self.delay_notice_lbl = QLabel(
+            "温馨提示：因目前技术问题，充值可能有一定延迟；如出现未到账等情况，"
+            "可直接到 Q 群（主界面底部「玩家交流群」）或点击「问题反馈」联系核验补发。"
+        )
+        self.delay_notice_lbl.setWordWrap(True)
+        self.delay_notice_lbl.setStyleSheet(
+            "background-color: rgba(42, 30, 10, 175); border: 1px solid #785A28; "
+            "border-left: 3px solid #C8AA6E; border-radius: 2px; padding: 4px 10px; "
+            "color: #FDE68A; font-size: 11px;"
+        )
+        root.addWidget(self.delay_notice_lbl)
 
         # Dual-column body: Left = package & payment channel selector; Right = active QR card (keeps dialog height <=500px!)
         body_row = QHBoxLayout()
@@ -1303,6 +1312,12 @@ class RechargeDialog(QDialog):
         root.addWidget(self.status_lbl)
 
         foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.feedback_btn = HextechActionButton("问题反馈", variant="cyan", height=28)
+        self.feedback_btn.setToolTip("如遇充值延迟或未到账等情况，点击打开问题反馈联系核验补发")
+        self.feedback_btn.clicked.connect(self._on_feedback_clicked)
+        self.feedback_btn.setVisible(callable(self._on_feedback_click))
+        foot.addWidget(self.feedback_btn)
         foot.addStretch(1)
         self.close_btn = HextechActionButton("关闭", variant="gold", height=28)
         self.close_btn.clicked.connect(self.accept)
@@ -1677,6 +1692,13 @@ class RechargeDialog(QDialog):
         self.refresh_order_btn.setEnabled(True)
         self._set_status(f"⚠ {msg}", "#FDE68A")
         self._poll_tick()
+
+    def _on_feedback_clicked(self) -> None:
+        if self._closed or not callable(self._on_feedback_click):
+            return
+        if self._auto_close_timer.isActive():
+            self._auto_close_timer.stop()
+        self._on_feedback_click()
 
     def _on_paid_ceremony_clicked(self) -> None:
         self._auto_close_timer.stop()

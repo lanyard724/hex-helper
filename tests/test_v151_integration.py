@@ -562,13 +562,27 @@ def test_c3_data_band_mode_settings_save_and_live_refresh(
         assert ctrl.cfg.data_band_mode == "blended"
         assert seen_band_modes[-1] == "blended"
 
-        # When switched to a dataset without bands/high (16.23/normal), UI shows fallback label cleanly
+        # Verify live_1623_store reflects actual split high-band status (e.g. high augments only)
         ctrl.store = live_1623_store
         ctrl.sm._store = live_1623_store
         ctrl.lookup_window.bind_store(live_1623_store)
-        assert ctrl.lookup_window.data_band_hint_lbl.text() == "当前版本全量数据"
+        if live_1623_store.has_high_augments() and live_1623_store.has_high_items():
+            expected_1623_hint = "✓ 支持高分 Top5%"
+        elif live_1623_store.has_high_augments():
+            expected_1623_hint = "仅高分海克斯 · 出装全量"
+        else:
+            expected_1623_hint = "当前版本全量数据"
+        assert ctrl.lookup_window.data_band_hint_lbl.text() == expected_1623_hint
         ctrl._refresh_drawer_view()
         assert seen_band_modes[-1] == "blended"
+
+        # Pure all-rank store without high augments or high items always shows full-rank fallback label
+        pure_all_store = DataStore(StaticAssetsManager(tmp_path / "static_pure_all", fetcher=lambda _u: b"{}"))
+        pure_all_store.descriptor = DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "", False)
+        ctrl.store = pure_all_store
+        ctrl.sm._store = pure_all_store
+        ctrl.lookup_window.bind_store(pure_all_store)
+        assert ctrl.lookup_window.data_band_hint_lbl.text() == "当前版本全量数据"
     finally:
         _cleanup_controller(ctrl, qapp)
 

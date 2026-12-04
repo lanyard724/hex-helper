@@ -44,6 +44,11 @@ from hex_helper.setup.preflight import (  # noqa: E402
     extract_bundled_seed_cache,
     trigger_install_zh_ocr_pack,
 )
+from hex_helper.setup.uninstall_guard import (  # noqa: E402
+    normalize_user_chosen_install_dir,
+    validate_install_dir,
+    write_safe_uninstall_script,
+)
 
 _UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HexHelper"
 _CREATE_NO_WINDOW = 0x08000000
@@ -125,26 +130,12 @@ def _write_uninstall_script(
     start_menu_dir: Path | None = None,
     remove_registry: bool = True,
 ) -> Path:
-    install_str = str(install_dir)
-    if '"' in install_str or "\r" in install_str or "\n" in install_str:
-        raise ValueError(f"安装路径包含非法字符: {install_str!r}")
-    uninstall_cmd = install_dir / "uninstall_hexhelper.cmd"
-    target_desktop_lnk = desktop_lnk if desktop_lnk is not None else (_get_desktop_dir() / f"{APP_NAME}.lnk")
-    target_sm_dir = start_menu_dir if start_menu_dir is not None else _get_start_menu_dir()
-    lines = [
-        "@echo off",
-        "chcp 65001 >nul",
-        'cd /d "%TEMP%"',
-        f'set "HEX_UNINST_DIR={install_str}"',
-        "taskkill /F /IM HexHelper.exe >nul 2>&1",
-        f'if exist "{target_desktop_lnk}" del /F /Q "{target_desktop_lnk}" >nul 2>&1',
-        f'if exist "{target_sm_dir}" rmdir /S /Q "{target_sm_dir}" >nul 2>&1',
-    ]
-    if remove_registry:
-        lines.append(f'reg delete "HKCU\\{_UNINSTALL_REG_KEY}" /f >nul 2>&1')
-    lines.append('start /min "" cmd /c "ping 127.0.0.1 -n 2 >nul & rmdir /S /Q "%%HEX_UNINST_DIR%%""')
-    uninstall_cmd.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
-    return uninstall_cmd
+    return write_safe_uninstall_script(
+        install_dir,
+        desktop_lnk=desktop_lnk,
+        start_menu_dir=start_menu_dir,
+        remove_registry=remove_registry,
+    )
 
 
 def _register_uninstall_entry(
@@ -181,14 +172,16 @@ def perform_install(
     if not payload_zip.is_file():
         raise FileNotFoundError(f"未找到内置安装包载荷: {payload_zip}")
 
+    resolved_install_dir = validate_install_dir(install_dir)
+
     def report(pct: int, text: str) -> None:
         if progress_cb is not None:
             progress_cb(pct, text)
 
     report(5, "准备安装目录...")
-    install_dir.mkdir(parents=True, exist_ok=True)
+    resolved_install_dir.mkdir(parents=True, exist_ok=True)
 
-    # Terminate any existing HexHelper.exe in target directory before overwriting
+    # Terminate any existing HexHelper.exe before overwriting
     if os.name == "nt":
         try:
             subprocess.run(
@@ -200,13 +193,15 @@ def perform_install(
         except Exception:
             pass
 
-    resolved_install_dir = install_dir.resolve()
     total_bytes = 0
     with zipfile.ZipFile(payload_zip, "r") as zf:
         members = zf.infolist()
         total = max(1, len(members))
         for idx, info in enumerate(members):
-            target = (install_dir / info.filename).resolve()
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise ValueError(f"压缩包包含非法符号链接: {info.filename}")
+            target = (resolved_install_dir / info.filename).resolve()
             if not target.is_relative_to(resolved_install_dir):
                 raise ValueError(f"非法压缩包路径: {info.filename}")
             if info.is_dir():
@@ -220,13 +215,13 @@ def perform_install(
                 pct = 10 + int(65 * ((idx + 1) / total))
                 report(pct, f"正在解压程序文件 ({idx + 1}/{total})...")
 
-    exe_path = install_dir / "HexHelper.exe"
+    exe_path = resolved_install_dir / "HexHelper.exe"
     if not exe_path.is_file():
         raise FileNotFoundError(f"解压后未找到主程序: {exe_path}")
 
     report(80, "释放 26.23 离线数据种子并写入配置...")
     data_dir = get_app_data_dir()
-    bundled_seed = install_dir / "_internal" / "bundled_seed"
+    bundled_seed = resolved_install_dir / "_internal" / "bundled_seed"
     if bundled_seed.is_dir():
         extract_bundled_seed_cache(data_dir, seed_dir_override=bundled_seed)
 
@@ -236,14 +231,14 @@ def perform_install(
         cfg.lockfile_path = lockfile_path.strip()
     save_config(cfg, cfg_path)
 
-    uninstall_cmd = _write_uninstall_script(install_dir)
+    uninstall_cmd = _write_uninstall_script(resolved_install_dir)
 
     if create_desktop_shortcut:
         report(88, "创建桌面快捷方式...")
         _create_windows_shortcut(
             _get_desktop_dir() / f"{APP_NAME}.lnk",
             exe_path,
-            working_dir=install_dir,
+            working_dir=resolved_install_dir,
             icon_path=exe_path,
             description="HexHelper - 海克斯大乱斗智能助手",
         )
@@ -254,21 +249,21 @@ def perform_install(
         _create_windows_shortcut(
             sm_dir / f"{APP_NAME}.lnk",
             exe_path,
-            working_dir=install_dir,
+            working_dir=resolved_install_dir,
             icon_path=exe_path,
             description="HexHelper - 海克斯大乱斗智能助手",
         )
         _create_windows_shortcut(
             sm_dir / f"卸载 {APP_NAME}.lnk",
             uninstall_cmd,
-            working_dir=install_dir.parent,
+            working_dir=Path(os.environ.get("TEMP") or resolved_install_dir.parent),
             icon_path=exe_path,
             description=f"卸载 {APP_NAME}",
         )
 
     if register_uninstall:
         report(96, "注册 Windows 卸载信息...")
-        _register_uninstall_entry(install_dir, exe_path, uninstall_cmd, total_bytes)
+        _register_uninstall_entry(resolved_install_dir, exe_path, uninstall_cmd, total_bytes)
 
     report(100, "安装完成！")
     return exe_path
@@ -640,7 +635,8 @@ class HexInstallerApp:
     def _browse_install_dir(self) -> None:
         chosen = filedialog.askdirectory(title="选择 HexHelper 安装目录")
         if chosen:
-            self.install_dir_var.set(str(Path(chosen)))
+            normalized = normalize_user_chosen_install_dir(Path(chosen), app_name=APP_NAME)
+            self.install_dir_var.set(str(normalized))
 
     def _on_fix_ocr(self) -> None:
         ok, msg = trigger_install_zh_ocr_pack()
@@ -649,7 +645,22 @@ class HexInstallerApp:
             self._run_env_scan()
 
     def _start_install(self) -> None:
-        target_dir = Path(self.install_dir_var.get().strip() or str(_default_install_dir()))
+        raw_install = self.install_dir_var.get().strip() or str(_default_install_dir())
+        target_dir = Path(raw_install)
+        try:
+            target_dir = validate_install_dir(target_dir)
+        except ValueError as exc:
+            suggested = normalize_user_chosen_install_dir(target_dir, app_name=APP_NAME)
+            try:
+                suggested = validate_install_dir(suggested)
+            except ValueError:
+                suggested = _default_install_dir()
+            self.install_dir_var.set(str(suggested))
+            messagebox.showwarning(
+                "安装路径已自动调整",
+                f"{exc}\n\n已自动为您调整为安全目录：\n{suggested}\n\n请确认后再次点击「立即安装 HexHelper」。",
+            )
+            return
         lol_input = self.lol_dir_var.get().strip()
         if lol_input:
             info = validate_lol_install_dir(Path(lol_input), source="manual")
@@ -731,20 +742,30 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.silent:
-        install_dir = Path(args.install_dir) if args.install_dir else _default_install_dir()
-        lol_info: LolInstallInfo | None = detect_primary_lol_install(allow_disk_scan=True)
-        lockfile = str(lol_info.lockfile_path) if lol_info is not None else ""
-        exe_path = perform_install(
-            payload_zip=_get_resource_root() / "HexHelper_payload.zip",
-            install_dir=install_dir,
-            lockfile_path=lockfile,
-            create_desktop_shortcut=not args.no_shortcuts,
-            create_start_menu=not args.no_shortcuts,
-            register_uninstall=not args.no_shortcuts,
-        )
-        if not args.no_launch:
-            subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent), creationflags=_DETACHED_PROCESS)
-        return 0
+        try:
+            install_dir = Path(args.install_dir) if args.install_dir else _default_install_dir()
+            validate_install_dir(install_dir)
+            lol_info: LolInstallInfo | None = detect_primary_lol_install(allow_disk_scan=True)
+            lockfile = str(lol_info.lockfile_path) if lol_info is not None else ""
+            exe_path = perform_install(
+                payload_zip=_get_resource_root() / "HexHelper_payload.zip",
+                install_dir=install_dir,
+                lockfile_path=lockfile,
+                create_desktop_shortcut=not args.no_shortcuts,
+                create_start_menu=not args.no_shortcuts,
+                register_uninstall=not args.no_shortcuts,
+            )
+            if not args.no_launch:
+                subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent), creationflags=_DETACHED_PROCESS)
+            return 0
+        except Exception as exc:
+            if sys.stderr is not None:
+                try:
+                    sys.stderr.write(f"[HexHelper Setup --silent error] {exc}\n")
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            return 2
 
     app = HexInstallerApp()
     return app.run()

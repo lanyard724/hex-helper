@@ -85,6 +85,12 @@ from hex_helper.ui.account_dialogs import (
     is_paid_community_unlocked,
     resolve_community_qq_group,
 )
+from hex_helper.ui.data_band_status import resolve_lookup_band_hint
+from hex_helper.ui.legacy_telemetry_notice import (
+    LEGACY_TELEMETRY_NOTICE_ID,
+    LegacyTelemetryNoticeBar,
+    should_show_legacy_telemetry_notice,
+)
 from hex_helper.ui.hex_seal_overlay import (
     CoreEnergyState,
     CoreLifecycleSnapshot,
@@ -344,6 +350,7 @@ class LookupWindow(QWidget):
         on_check_update: Callable[[], None] | None = None,
         on_rescan_lol: Callable[[], None] | None = None,
         on_open_recap: Callable[[], None] | None = None,
+        on_open_recap_settings: Callable[[], None] | None = None,
         on_core_action: Callable[[str], None] | None = None,
         on_unseal_complete: Callable[[], None] | None = None,
         on_dismiss_newbie_banner: Callable[[], None] | None = None,
@@ -357,6 +364,8 @@ class LookupWindow(QWidget):
         on_search_settled: Callable[[int, int, str], None] | None = None,
         on_tab_changed: Callable[[int, str], None] | None = None,
         on_settings_changed: Callable[[dict[str, Any]], None] | None = None,
+        on_ack_telemetry_notice: Callable[[], None] | None = None,
+        on_opt_out_telemetry: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         init_hextech_fonts()
@@ -378,6 +387,7 @@ class LookupWindow(QWidget):
         self._on_check_update = on_check_update
         self._on_rescan_lol = on_rescan_lol
         self._on_open_recap = on_open_recap
+        self._on_open_recap_settings = on_open_recap_settings
         self._on_core_action = on_core_action
         self._on_unseal_complete = on_unseal_complete
         self._on_dismiss_newbie_banner = on_dismiss_newbie_banner
@@ -389,6 +399,8 @@ class LookupWindow(QWidget):
         self._on_search_settled = on_search_settled
         self._on_tab_changed = on_tab_changed
         self._on_settings_changed = on_settings_changed
+        self._on_ack_telemetry_notice = on_ack_telemetry_notice
+        self._on_opt_out_telemetry = on_opt_out_telemetry
         self._search_settle_timer: QTimer | None = None
         self._pending_search_payload: tuple[int, int, str] | None = None
         self._last_hero_search_query: str = ""
@@ -405,6 +417,7 @@ class LookupWindow(QWidget):
         self.seal_shelf_wrap: QWidget | None = None
         self.seal_active_bar: QFrame | None = None
         self.newbie_welcome_bar: QFrame | None = None
+        self.legacy_telemetry_notice_bar: LegacyTelemetryNoticeBar | None = None
         self._domino_unseal_in_progress: bool = False
         self._recap_available: bool = False
         self._recap_summary: str = ""
@@ -609,12 +622,32 @@ class LookupWindow(QWidget):
         self.recap_btn.clicked.connect(self._handle_recap_clicked)
         self.set_recap_available(False)
 
+        self.recap_settings_btn = QPushButton("⚙")
+        self.recap_settings_btn.setFixedSize(24, 24)
+        self.recap_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recap_settings_btn.setToolTip("自定义战报卡显示项与清晰度")
+        self.recap_settings_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(10, 22, 38, 220); border: 1px solid #785A28; "
+            "border-radius: 2px; padding: 0px; color: #C8AA6E; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { border-color: #0AC8B9; color: #F0E6D2; background-color: rgba(12, 34, 52, 236); }"
+            "QPushButton:pressed { background-color: rgba(8, 24, 40, 245); border-color: #F0E6D2; }"
+        )
+        self.recap_settings_btn.clicked.connect(self._handle_recap_settings_clicked)
+
+        recap_group = QWidget(subbar)
+        recap_group.setStyleSheet("background: transparent; border: none;")
+        rg_lay = QHBoxLayout(recap_group)
+        rg_lay.setContentsMargins(0, 0, 0, 0)
+        rg_lay.setSpacing(3)
+        rg_lay.addWidget(self.recap_btn)
+        rg_lay.addWidget(self.recap_settings_btn)
+
         sb.addWidget(self.mode_normal_btn)
         sb.addWidget(self.mode_prism_btn)
         sb.addWidget(self.mode_high_btn)
         sb.addStretch(1)
         sb.addWidget(self.status_lbl)
-        sb.addWidget(self.recap_btn)
+        sb.addWidget(recap_group)
         root.addWidget(subbar)
 
         # === 3. Main Stacked Pages ===
@@ -830,6 +863,16 @@ class LookupWindow(QWidget):
             nb.setVisible(not self._cfg.newbie_banner_dismissed)
             self.newbie_welcome_bar = nb
             outer_lay.addWidget(nb)
+
+        tel_notice = LegacyTelemetryNoticeBar(
+            self,
+            on_open_agreement=self._open_user_agreement_dialog,
+            on_opt_out=self._handle_opt_out_telemetry_notice,
+            on_acknowledge=self._handle_ack_telemetry_notice,
+        )
+        tel_notice.setVisible(should_show_legacy_telemetry_notice(self._cfg))
+        self.legacy_telemetry_notice_bar = tel_notice
+        outer_lay.addWidget(tel_notice)
 
         self.hero_browser_body = QWidget()
         self.hero_browser_body.setStyleSheet("background: transparent;")
@@ -1591,6 +1634,12 @@ class LookupWindow(QWidget):
         if self._recap_available and self._on_open_recap is not None:
             self._on_open_recap()
 
+    def _handle_recap_settings_clicked(self) -> None:
+        if self._on_open_recap_settings is not None:
+            self._on_open_recap_settings()
+        elif self._recap_available and self._on_open_recap is not None:
+            self._on_open_recap()
+
     def set_recap_available(self, available: bool, summary: str = "") -> None:
         """Toggle the top bar post-match Hextech recap card button state & tooltip."""
         self._recap_available = bool(available)
@@ -1679,6 +1728,38 @@ class LookupWindow(QWidget):
             self.newbie_welcome_bar.hide()
         if self._on_dismiss_newbie_banner is not None:
             self._on_dismiss_newbie_banner()
+
+    def _record_acknowledged_notice(self, notice_id: str) -> None:
+        notices = list(getattr(self._cfg, "acknowledged_notices", None) or ())
+        if notice_id not in notices:
+            notices.append(notice_id)
+        self._cfg.acknowledged_notices = notices
+
+    def _handle_ack_telemetry_notice(self) -> None:
+        self._record_acknowledged_notice(LEGACY_TELEMETRY_NOTICE_ID)
+        if self._on_ack_telemetry_notice is not None:
+            self._on_ack_telemetry_notice()
+
+    def _handle_opt_out_telemetry_notice(self) -> None:
+        self._cfg.telemetry_enabled = False
+        self._record_acknowledged_notice(LEGACY_TELEMETRY_NOTICE_ID)
+        if hasattr(self, "telemetry_chk") and self.telemetry_chk is not None:
+            was_blocked = self.telemetry_chk.blockSignals(True)
+            try:
+                self.telemetry_chk.setChecked(False)
+            finally:
+                self.telemetry_chk.blockSignals(was_blocked)
+        if self._on_opt_out_telemetry is not None:
+            self._on_opt_out_telemetry()
+
+    def refresh_legacy_telemetry_notice(self, wallet: dict[str, Any] | None = None) -> None:
+        if isinstance(wallet, dict):
+            self._account_wallet = dict(wallet)
+        effective_wallet = wallet if wallet is not None else getattr(self, "_account_wallet", None)
+        if self.legacy_telemetry_notice_bar is not None:
+            self.legacy_telemetry_notice_bar.setVisible(
+                should_show_legacy_telemetry_notice(self._cfg, effective_wallet)
+            )
 
     def open_seal_sandbox(self) -> None:
         dlg = HextechSealSandboxDialog(parent=self)
@@ -2050,6 +2131,7 @@ class LookupWindow(QWidget):
             return
         self._account_username = username
         self._account_wallet = dict(wallet) if isinstance(wallet, dict) else None
+        self.refresh_legacy_telemetry_notice(self._account_wallet)
         self._update_available = bool(update_available)
         self.set_coach_tier(tier)
 
@@ -2372,7 +2454,8 @@ class LookupWindow(QWidget):
         self.smart_picker_gate_chk.setChecked(self._cfg.smart_picker_ai_gate)
         self.telemetry_chk = QCheckBox("匿名对局数据改进")
         self.telemetry_chk.setToolTip(
-            "赛后匿名上报英雄、海克斯组合与推荐采纳率统计（不含任何账号隐私或聊天记录），帮助持续优化推荐准确度"
+            "赛后仅汇总脱敏英雄、海克斯、终局出装与购买顺序、基础战斗表现（KDA/伤害/经济）、"
+            "对局模式、脱敏对局强度先验摘要与胜负统计（零明文 PII），可随时在此关闭"
         )
         self.telemetry_chk.setChecked(self._cfg.telemetry_enabled)
         self.screen_recording_chk = QCheckBox("录屏/截屏中显示游戏内悬浮窗")
@@ -2718,6 +2801,7 @@ class LookupWindow(QWidget):
         if self._commercial or self.test_gemini_btn is None or self.gemini_conn_status_lbl is None:
             return
         cfg = self._collect_cfg_from_ui()
+        self.refresh_legacy_telemetry_notice()
         if self._on_save_settings:
             self._on_save_settings(cfg)
         self.test_gemini_btn.setEnabled(False)
@@ -2874,25 +2958,12 @@ class LookupWindow(QWidget):
     def _refresh_data_band_hint(self) -> None:
         if not hasattr(self, "data_band_hint_lbl") or self.data_band_hint_lbl is None:
             return
-        has_high = False
-        if self._store is not None:
-            has_fn = getattr(self._store, "has_high_band", None)
-            if callable(has_fn):
-                has_high = bool(has_fn())
-            elif self._store.descriptor is not None:
-                has_high = bool(self._store.descriptor.bands)
-        if has_high:
-            self.data_band_hint_lbl.setText("✓ 支持高分 Top5%")
-            self.data_band_hint_lbl.setStyleSheet(
-                "border: none; background: transparent; color: #0AC8B9; font-size: 10px;"
-            )
-            self.data_band_hint_lbl.setToolTip("当前数据集已载入 bands/high 高分样本，可按需切换均衡或高分模式")
-        else:
-            self.data_band_hint_lbl.setText("当前版本全量数据")
-            self.data_band_hint_lbl.setStyleSheet(
-                "border: none; background: transparent; color: #A09B8C; font-size: 10px;"
-            )
-            self.data_band_hint_lbl.setToolTip("当前数据集未提供 bands/high 高分分段，计算时自动使用全量数据")
+        text, color, tooltip = resolve_lookup_band_hint(self._store)
+        self.data_band_hint_lbl.setText(text)
+        self.data_band_hint_lbl.setStyleSheet(
+            f"border: none; background: transparent; color: {color}; font-size: 10px;"
+        )
+        self.data_band_hint_lbl.setToolTip(tooltip)
 
     def bind_store(self, store: DataStore) -> None:
         self._store = store
@@ -3351,6 +3422,7 @@ class LookupWindow(QWidget):
     def _save_clicked(self) -> None:
         before = self._safe_settings_snapshot() if self._on_settings_changed is not None else None
         cfg = self._collect_cfg_from_ui()
+        self.refresh_legacy_telemetry_notice()
         if self._on_save_settings:
             self._on_save_settings(cfg)
         if before is not None and self._on_settings_changed is not None:

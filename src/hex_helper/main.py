@@ -160,6 +160,13 @@ def main(argv: list[str] | None = None) -> int:
 
     _setup_logging()
     logger = logging.getLogger(__name__)
+    try:
+        from hex_helper.setup.uninstall_guard import heal_legacy_uninstall_script
+
+        if heal_legacy_uninstall_script():
+            logger.warning("Self-healed legacy uninstall_hexhelper.cmd to safe whitelist-only uninstaller")
+    except Exception:
+        logger.warning("Failed checking/healing legacy uninstall_hexhelper.cmd", exc_info=True)
     mutex = _acquire_single_instance_mutex()
     if mutex is None:
         logger.info("HexHelper is already running; skipping duplicate launch.")

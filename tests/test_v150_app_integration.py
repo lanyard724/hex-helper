@@ -129,10 +129,10 @@ def _cleanup_controller(ctrl: HexHelperController, qapp: QApplication) -> None:
 
 
 def test_v150_formal_version_alignment() -> None:
-    assert edition_mod.APP_VERSION == "1.5.6"
-    assert hex_helper.__version__ == "1.5.6"
+    assert edition_mod.APP_VERSION == "1.5.8"
+    assert hex_helper.__version__ == "1.5.8"
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.6"' in pyproject
+    assert 'version = "1.5.8"' in pyproject
 
 
 def test_v150_pre_death_warmup_90s_cooldown_and_state_sig_dedup(tmp_path: Path) -> None:

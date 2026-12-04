@@ -82,6 +82,41 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else default
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return default
+        try:
+            fval = float(text)
+        except ValueError:
+            return default
+        return fval if math.isfinite(fval) else default
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return default
+    return fval if math.isfinite(fval) else default
+
+
+def _clamp_int(val: Any, lo: int, hi: int, default: int = 0) -> int:
+    return max(lo, min(hi, _safe_int(val, default)))
+
+
+def _clamp_float(val: Any, lo: float, hi: float, default: float = 0.0) -> float:
+    return max(lo, min(hi, _safe_float(val, default)))
+
+
+def _normalize_dataset_mode(dataset_mode: str | None) -> str:
+    clean = str(dataset_mode or "").strip().lower()
+    return "first-prismatic" if clean == "first-prismatic" else "normal"
+
+
 def hash_puuid(raw_puuid: str, *, salt: str = DEFAULT_PUUID_HASH_SALT) -> str:
     """Compute a deterministic irreversible salted SHA-256 hex digest (zero raw PII)."""
     clean = str(raw_puuid or "").strip().lower()
@@ -172,6 +207,237 @@ class FlywheelPlayerRecord:
 
 
 @dataclass(frozen=True)
+class LobbyPlayerPrior:
+    """Zero-PII pre-game strength prior for one lobby participant."""
+
+    puuid_hash: str
+    rank_prior: int = 0
+    aram_wr: float = 0.0
+    aram_games: int = 0
+    kda: float = 0.0
+    hidden_history: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "puuid_hash", str(self.puuid_hash or "").strip().lower())
+        object.__setattr__(self, "rank_prior", _clamp_int(self.rank_prior, 0, 5000))
+        object.__setattr__(self, "aram_wr", _clamp_float(self.aram_wr, 0.0, 1.0))
+        object.__setattr__(self, "aram_games", _clamp_int(self.aram_games, 0, 100))
+        object.__setattr__(self, "kda", _clamp_float(self.kda, 0.0, 100.0))
+        object.__setattr__(self, "hidden_history", bool(self.hidden_history))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "puuid_hash": self.puuid_hash,
+            "rank_prior": int(self.rank_prior),
+            "aram_wr": float(self.aram_wr),
+            "aram_games": int(self.aram_games),
+            "kda": float(self.kda),
+            "hidden_history": bool(self.hidden_history),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LobbyPlayerPrior:
+        return cls(
+            puuid_hash=str(data.get("puuid_hash") or "").strip().lower(),
+            rank_prior=_clamp_int(data.get("rank_prior"), 0, 5000),
+            aram_wr=_clamp_float(data.get("aram_wr"), 0.0, 1.0),
+            aram_games=_clamp_int(data.get("aram_games"), 0, 100),
+            kda=_clamp_float(data.get("kda"), 0.0, 100.0),
+            hidden_history=bool(data.get("hidden_history", False)),
+        )
+
+
+@dataclass(frozen=True)
+class LobbyPriorSummary:
+    """Aggregate zero-PII pre-game lobby strength prior summary."""
+
+    scouted_count: int = 0
+    rated_count: int = 0
+    hidden_count: int = 0
+    high_wr_player_count: int = 0
+    high_rank_player_count: int = 0
+    apex_rank_player_count: int = 0
+    mean_aram_wr: float = 0.0
+    mean_aram_games: float = 0.0
+    mean_rank_prior: float = 0.0
+    mean_scout_rating: float = 0.0
+    team100_mean_scout_rating: float = 0.0
+    team200_mean_scout_rating: float = 0.0
+    per_player_priors: tuple[LobbyPlayerPrior, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scouted_count", _clamp_int(self.scouted_count, 0, 10))
+        object.__setattr__(self, "rated_count", _clamp_int(self.rated_count, 0, 10))
+        object.__setattr__(self, "hidden_count", _clamp_int(self.hidden_count, 0, 10))
+        object.__setattr__(self, "high_wr_player_count", _clamp_int(self.high_wr_player_count, 0, 10))
+        object.__setattr__(self, "high_rank_player_count", _clamp_int(self.high_rank_player_count, 0, 10))
+        object.__setattr__(self, "apex_rank_player_count", _clamp_int(self.apex_rank_player_count, 0, 10))
+        object.__setattr__(self, "mean_aram_wr", _clamp_float(self.mean_aram_wr, 0.0, 1.0))
+        object.__setattr__(self, "mean_aram_games", _clamp_float(self.mean_aram_games, 0.0, 100.0))
+        object.__setattr__(self, "mean_rank_prior", _clamp_float(self.mean_rank_prior, 0.0, 5000.0))
+        object.__setattr__(self, "mean_scout_rating", _clamp_float(self.mean_scout_rating, 0.0, 5000.0))
+        object.__setattr__(self, "team100_mean_scout_rating", _clamp_float(self.team100_mean_scout_rating, 0.0, 5000.0))
+        object.__setattr__(self, "team200_mean_scout_rating", _clamp_float(self.team200_mean_scout_rating, 0.0, 5000.0))
+        normalized_priors: list[LobbyPlayerPrior] = []
+        for entry in self.per_player_priors or ():
+            if isinstance(entry, LobbyPlayerPrior):
+                normalized_priors.append(entry)
+            elif isinstance(entry, Mapping):
+                normalized_priors.append(LobbyPlayerPrior.from_dict(entry))
+            if len(normalized_priors) >= 10:
+                break
+        object.__setattr__(self, "per_player_priors", tuple(normalized_priors))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scouted_count": int(self.scouted_count),
+            "rated_count": int(self.rated_count),
+            "hidden_count": int(self.hidden_count),
+            "high_wr_player_count": int(self.high_wr_player_count),
+            "high_rank_player_count": int(self.high_rank_player_count),
+            "apex_rank_player_count": int(self.apex_rank_player_count),
+            "mean_aram_wr": float(self.mean_aram_wr),
+            "mean_aram_games": float(self.mean_aram_games),
+            "mean_rank_prior": float(self.mean_rank_prior),
+            "mean_scout_rating": float(self.mean_scout_rating),
+            "team100_mean_scout_rating": float(self.team100_mean_scout_rating),
+            "team200_mean_scout_rating": float(self.team200_mean_scout_rating),
+            "per_player_priors": [p.to_dict() for p in self.per_player_priors[:10]],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LobbyPriorSummary:
+        raw_priors = data.get("per_player_priors")
+        if not isinstance(raw_priors, (list, tuple)):
+            raw_priors = ()
+        priors = tuple(
+            LobbyPlayerPrior.from_dict(p)
+            for p in raw_priors
+            if isinstance(p, Mapping)
+        )[:10]
+        return cls(
+            scouted_count=_clamp_int(data.get("scouted_count"), 0, 10),
+            rated_count=_clamp_int(data.get("rated_count"), 0, 10),
+            hidden_count=_clamp_int(data.get("hidden_count"), 0, 10),
+            high_wr_player_count=_clamp_int(data.get("high_wr_player_count"), 0, 10),
+            high_rank_player_count=_clamp_int(data.get("high_rank_player_count"), 0, 10),
+            apex_rank_player_count=_clamp_int(data.get("apex_rank_player_count"), 0, 10),
+            mean_aram_wr=_clamp_float(data.get("mean_aram_wr"), 0.0, 1.0),
+            mean_aram_games=_clamp_float(data.get("mean_aram_games"), 0.0, 100.0),
+            mean_rank_prior=_clamp_float(data.get("mean_rank_prior"), 0.0, 5000.0),
+            mean_scout_rating=_clamp_float(data.get("mean_scout_rating"), 0.0, 5000.0),
+            team100_mean_scout_rating=_clamp_float(data.get("team100_mean_scout_rating"), 0.0, 5000.0),
+            team200_mean_scout_rating=_clamp_float(data.get("team200_mean_scout_rating"), 0.0, 5000.0),
+            per_player_priors=priors,
+        )
+
+
+def build_lobby_prior_from_scout(
+    snapshot: Any,
+    *,
+    salt: str = DEFAULT_PUUID_HASH_SALT,
+) -> LobbyPriorSummary | None:
+    """Extract a zero-PII aggregate and per-player pre-game strength prior from a LobbyScout snapshot."""
+    if snapshot is None:
+        return None
+    my_team = tuple(getattr(snapshot, "my_team", ()) or ())
+    enemy_team = tuple(getattr(snapshot, "enemy_team", ()) or ())
+    cards = list(my_team) + list(enemy_team)
+    if not cards:
+        return None
+
+    rated_count = 0
+    hidden_count = 0
+    high_wr_player_count = 0
+    high_rank_player_count = 0
+    apex_rank_player_count = 0
+
+    wr_values: list[float] = []
+    games_values: list[int] = []
+    rank_prior_values: list[int] = []
+    rated_scores: list[float] = []
+    team100_scores: list[float] = []
+    team200_scores: list[float] = []
+
+    seen_hashes: set[str] = set()
+    per_player_priors: list[LobbyPlayerPrior] = []
+
+    for card in cards:
+        if card is None:
+            continue
+        team_str = str(getattr(card, "team", "") or "").strip().upper()
+        team_id = 200 if team_str == "CHAOS" else 100
+
+        hex_rating = _clamp_float(getattr(card, "hex_rating", 0), 0.0, 5000.0)
+        is_unrated = bool(getattr(card, "is_unrated", False))
+        is_rated = (not is_unrated) and hex_rating > 0.0
+
+        rank_prior = _clamp_int(getattr(card, "rank_prior", 0), 0, 5000)
+        aram_wr_raw = _clamp_float(getattr(card, "aram_wr", 0.0), 0.0, 1.0)
+        aram_wr = round(aram_wr_raw, 4)
+        aram_games = _clamp_int(getattr(card, "aram_games", 0), 0, 100)
+        kda = round(_clamp_float(getattr(card, "kda", 0.0), 0.0, 100.0), 2)
+        hidden_history = bool(getattr(card, "hidden_history", False))
+
+        if is_rated:
+            rated_count += 1
+            rated_scores.append(hex_rating)
+            if team_id == 200:
+                team200_scores.append(hex_rating)
+            else:
+                team100_scores.append(hex_rating)
+        if hidden_history:
+            hidden_count += 1
+        if aram_games >= 5 and aram_wr_raw >= 0.58:
+            high_wr_player_count += 1
+        if rank_prior >= 2850:
+            high_rank_player_count += 1
+        if rank_prior >= 3250:
+            apex_rank_player_count += 1
+
+        if aram_games > 0:
+            wr_values.append(aram_wr)
+        games_values.append(aram_games)
+        if rank_prior > 0:
+            rank_prior_values.append(rank_prior)
+
+        raw_puuid = str(getattr(card, "puuid", "") or "").strip()
+        if raw_puuid:
+            puuid_hash = hash_puuid(raw_puuid, salt=salt)
+            if puuid_hash not in seen_hashes and len(per_player_priors) < 10:
+                seen_hashes.add(puuid_hash)
+                per_player_priors.append(
+                    LobbyPlayerPrior(
+                        puuid_hash=puuid_hash,
+                        rank_prior=rank_prior,
+                        aram_wr=aram_wr,
+                        aram_games=aram_games,
+                        kda=kda,
+                        hidden_history=hidden_history,
+                    )
+                )
+
+    if not games_values:
+        return None
+
+    return LobbyPriorSummary(
+        scouted_count=min(10, len(games_values)),
+        rated_count=min(10, rated_count),
+        hidden_count=min(10, hidden_count),
+        high_wr_player_count=min(10, high_wr_player_count),
+        high_rank_player_count=min(10, high_rank_player_count),
+        apex_rank_player_count=min(10, apex_rank_player_count),
+        mean_aram_wr=round(sum(wr_values) / len(wr_values), 4) if wr_values else 0.0,
+        mean_aram_games=round(sum(games_values) / len(games_values), 2),
+        mean_rank_prior=round(sum(rank_prior_values) / len(rank_prior_values), 2) if rank_prior_values else 0.0,
+        mean_scout_rating=round(sum(rated_scores) / len(rated_scores), 2) if rated_scores else 0.0,
+        team100_mean_scout_rating=round(sum(team100_scores) / len(team100_scores), 2) if team100_scores else 0.0,
+        team200_mean_scout_rating=round(sum(team200_scores) / len(team200_scores), 2) if team200_scores else 0.0,
+        per_player_priors=tuple(per_player_priors),
+    )
+
+
+@dataclass(frozen=True)
 class FlywheelMatchRecord:
     """Zero-PII 10-player match record shared by M3 telemetry upload and M4 seed crawler/Elo engine."""
 
@@ -184,6 +450,8 @@ class FlywheelMatchRecord:
     played_at_ms: int = 0
     early_surrender: bool = False
     timeline_available: bool = False
+    dataset_mode: str = "normal"
+    lobby_prior: LobbyPriorSummary | None = None
 
     @property
     def winning_team_id(self) -> int:
@@ -194,15 +462,19 @@ class FlywheelMatchRecord:
 
     def to_telemetry_payload(self) -> dict[str, Any]:
         """Serialize strictly to the M3/M4 server FlywheelMatchPayload wire contract (zero PII)."""
-        return {
+        payload: dict[str, Any] = {
             "match_key": self.match_key,
             "queue_id": int(self.queue_id),
             "duration_s": int(self.duration_s),
             "early_surrender": bool(self.early_surrender),
             "dataset_patch": self.dataset_patch,
+            "dataset_mode": _normalize_dataset_mode(self.dataset_mode),
             "played_at_ms": int(self.played_at_ms),
             "participants": [p.to_dict() for p in self.players],
         }
+        if self.lobby_prior is not None:
+            payload["lobby_prior"] = self.lobby_prior.to_dict()
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.to_telemetry_payload()
@@ -220,6 +492,12 @@ class FlywheelMatchRecord:
             for p in raw_players
             if isinstance(p, Mapping)
         )
+        raw_prior = data.get("lobby_prior")
+        lobby_prior = (
+            LobbyPriorSummary.from_dict(raw_prior)
+            if isinstance(raw_prior, Mapping)
+            else None
+        )
         return cls(
             match_key=str(data.get("match_key") or "").strip(),
             game_id=max(0, _safe_int(data.get("game_id"), 0)),
@@ -230,6 +508,8 @@ class FlywheelMatchRecord:
             played_at_ms=max(0, _safe_int(data.get("played_at_ms"), 0)),
             early_surrender=bool(data.get("early_surrender", False)),
             timeline_available=bool(data.get("timeline_available", any(bool(p.slot1_2_3_items) for p in players))),
+            dataset_mode=_normalize_dataset_mode(data.get("dataset_mode")),
+            lobby_prior=lobby_prior,
         )
 
 
@@ -354,6 +634,8 @@ def extract_flywheel_match_from_lcu(
     catalog: CompletedItemCatalog | None = None,
     salt: str = DEFAULT_PUUID_HASH_SALT,
     platform_id: str = "",
+    dataset_mode: str = "normal",
+    lobby_prior: LobbyPriorSummary | None = None,
 ) -> tuple[FlywheelMatchRecord | None, str]:
     """Convert raw read-only LCU /games/{id} + /game-timelines/{id} payloads into a validated Zero-PII record.
 
@@ -477,6 +759,11 @@ def extract_flywheel_match_from_lcu(
     if 0 < played_at_ms < 10_000_000_000:
         played_at_ms *= 1000
 
+    resolved_prior = (
+        lobby_prior
+        if isinstance(lobby_prior, LobbyPriorSummary)
+        else (LobbyPriorSummary.from_dict(lobby_prior) if isinstance(lobby_prior, Mapping) else None)
+    )
     record = FlywheelMatchRecord(
         match_key=build_match_key(game_id, platform_id=resolved_platform, queue_id=queue_id),
         game_id=game_id,
@@ -487,6 +774,8 @@ def extract_flywheel_match_from_lcu(
         played_at_ms=played_at_ms,
         early_surrender=False,
         timeline_available=bool(slot_seqs),
+        dataset_mode=_normalize_dataset_mode(dataset_mode),
+        lobby_prior=resolved_prior,
     )
     ok, reason = validate_flywheel_match(record)
     if not ok:

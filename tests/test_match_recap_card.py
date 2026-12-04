@@ -9,20 +9,20 @@ import pytest
 from PySide6.QtGui import QColor, QGuiApplication, QImage
 from PySide6.QtWidgets import QApplication, QFileDialog
 
+from hex_helper.config import RecapVisibilityOptions, get_app_data_dir
 from hex_helper.ui.match_recap_card import (
     CARD_DEFAULT_HEIGHT,
     CARD_DEFAULT_WIDTH,
+    RECAP_TEMPLATE_ORDER,
+    RECAP_TEMPLATES,
     MatchRecapData,
     MatchRecapDialog,
     _wrap_text_max_lines,
     copy_recap_to_clipboard,
+    get_recap_template_spec,
     render_match_recap_image,
 )
-
-LOCAL_ICON_CACHE = Path(r"C:\Users\Administrator\AppData\Local\HexHelper\cache\icons")
-VISUAL_PROOF_PATH = Path(
-    r"C:\Users\Administrator\.gemini\antigravity\brain\c6d79029-fe63-4195-8605-30bd8143d2a5\audit_visual\match_recap_card_demo.png"
-)
+from hex_helper.ui.recap_palette import _extract_skin_palette, ensure_recap_fonts_loaded
 
 
 def _qt_app() -> QApplication:
@@ -30,12 +30,12 @@ def _qt_app() -> QApplication:
 
 
 def _local_hero_icon(hero_id: str) -> str:
-    p = LOCAL_ICON_CACHE / "champion" / f"{hero_id}.png"
+    p = get_app_data_dir() / "cache" / "icons" / "champion" / f"{hero_id}.png"
     return str(p) if p.is_file() else ""
 
 
 def _local_item_icon(item_id: str) -> str:
-    p = LOCAL_ICON_CACHE / "item" / f"{item_id}.png"
+    p = get_app_data_dir() / "cache" / "icons" / "item" / f"{item_id}.png"
     return str(p) if p.is_file() else ""
 
 
@@ -127,14 +127,15 @@ def test_match_recap_data_is_frozen_and_has_expected_defaults():
         d.won = 1  # type: ignore[misc]
 
 
-def test_render_full_win_card_and_save_visual_proof():
+def test_render_full_win_card_and_save_visual_proof(tmp_path: Path):
     _qt_app()
     data = _build_full_win_data()
     img = render_match_recap_image(data)
 
     assert not img.isNull()
-    assert img.width() == CARD_DEFAULT_WIDTH
-    assert img.height() == CARD_DEFAULT_HEIGHT
+    assert img.width() == CARD_DEFAULT_WIDTH * 2
+    assert img.height() == CARD_DEFAULT_HEIGHT * 2
+    assert img.devicePixelRatio() == 2.0
 
     stats = _sample_pixel_stats(img)
     assert stats["unique_buckets"] >= 45
@@ -143,12 +144,11 @@ def test_render_full_win_card_and_save_visual_proof():
     assert stats["prism_hits"] > 5
     assert stats["web_orange_hits"] == 0
 
-    # Save real rendered visual proof PNG for inspection
-    VISUAL_PROOF_PATH.parent.mkdir(parents=True, exist_ok=True)
-    saved = img.save(str(VISUAL_PROOF_PATH), "PNG")
+    proof_png = tmp_path / "match_recap_card_demo.png"
+    saved = img.save(str(proof_png), "PNG")
     assert saved is True
-    assert VISUAL_PROOF_PATH.is_file()
-    assert VISUAL_PROOF_PATH.stat().st_size > 15_000
+    assert proof_png.is_file()
+    assert proof_png.stat().st_size > 15_000
 
 
 def test_render_loss_and_unknown_status_cards_differ_visually():
@@ -178,16 +178,16 @@ def test_render_loss_and_unknown_status_cards_differ_visually():
 
     for img in (win_img, loss_img, unk_img):
         assert not img.isNull()
-        assert img.size().width() == CARD_DEFAULT_WIDTH
-        assert img.size().height() == CARD_DEFAULT_HEIGHT
+        assert img.size().width() == CARD_DEFAULT_WIDTH * 2
+        assert img.size().height() == CARD_DEFAULT_HEIGHT * 2
         st = _sample_pixel_stats(img)
         assert st["unique_buckets"] >= 35
         assert st["web_orange_hits"] == 0
 
-    # Top-left badge region must visibly differ between win (gold) and loss (cyan)
+    # Top-left badge region (2x physical coords) must visibly differ between win (gold) and loss (crimson)
     diff_pixels = 0
-    for y in range(18, 44, 2):
-        for x in range(26, 170, 3):
+    for y in range(36, 88, 3):
+        for x in range(52, 340, 4):
             if win_img.pixelColor(x, y) != loss_img.pixelColor(x, y):
                 diff_pixels += 1
     assert diff_pixels > 40
@@ -271,8 +271,8 @@ def test_copy_recap_to_clipboard_helper():
     assert cb is not None
     cb_img = cb.image()
     assert not cb_img.isNull()
-    assert cb_img.width() == CARD_DEFAULT_WIDTH
-    assert cb_img.height() == CARD_DEFAULT_HEIGHT
+    assert cb_img.width() == CARD_DEFAULT_WIDTH * 2
+    assert cb_img.height() == CARD_DEFAULT_HEIGHT * 2
 
 
 def test_match_recap_dialog_preview_copy_and_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -281,8 +281,8 @@ def test_match_recap_dialog_preview_copy_and_save(tmp_path: Path, monkeypatch: p
     dlg = MatchRecapDialog(data)
     app.processEvents()
 
-    assert dlg.card_image.width() == CARD_DEFAULT_WIDTH
-    assert dlg.card_image.height() == CARD_DEFAULT_HEIGHT
+    assert dlg.card_image.width() == CARD_DEFAULT_WIDTH * 2
+    assert dlg.card_image.height() == CARD_DEFAULT_HEIGHT * 2
     assert not dlg.preview_label.pixmap().isNull()
     assert dlg.copy_btn.text() == "📋 一键复制战报图"
     assert dlg.save_btn.text() == "💾 保存图片"
@@ -295,7 +295,7 @@ def test_match_recap_dialog_preview_copy_and_save(tmp_path: Path, monkeypatch: p
     assert dlg.copy_btn.text() == "✓ 已复制，去群里 Ctrl+V 粘贴！"
     cb_img = QGuiApplication.clipboard().image()
     assert not cb_img.isNull()
-    assert cb_img.width() == CARD_DEFAULT_WIDTH
+    assert cb_img.width() == CARD_DEFAULT_WIDTH * 2
 
     # Trigger save button via monkeypatched QFileDialog (headless safe)
     out_png = tmp_path / "HexHelper_卡莎_战报.png"
@@ -311,12 +311,13 @@ def test_match_recap_dialog_preview_copy_and_save(tmp_path: Path, monkeypatch: p
     assert out_png.stat().st_size > 15_000
     reloaded = QImage(str(out_png))
     assert not reloaded.isNull()
-    assert reloaded.width() == CARD_DEFAULT_WIDTH
-    assert reloaded.height() == CARD_DEFAULT_HEIGHT
+    assert reloaded.width() == CARD_DEFAULT_WIDTH * 2
+    assert reloaded.height() == CARD_DEFAULT_HEIGHT * 2
 
-    # Guard against forbidden Web Tactile orange in source file
-    src_text = Path(__file__).resolve().parents[1] / "src" / "hex_helper" / "ui" / "match_recap_card.py"
-    assert "#FF5A1F" not in src_text.read_text(encoding="utf-8").upper()
+    # Guard against forbidden Web Tactile orange across recap UI modules
+    ui_dir = Path(__file__).resolve().parents[1] / "src" / "hex_helper" / "ui"
+    for fname in ("match_recap_card.py", "recap_dialog.py", "recap_palette.py", "recap_templates_new.py"):
+        assert "#FF5A1F" not in (ui_dir / fname).read_text(encoding="utf-8").upper()
 
     dlg.close()
     app.processEvents()
@@ -542,9 +543,9 @@ def test_v2_card_renders_final_stats_eog_telemetry_augment_icons_and_no_ai_highl
         MatchRecapData(**base_kw, ai_highlight="旧版 AI 副驾高光文案绝不应绘制到 v2 战报图上！")
     )
 
-    assert img_without_ai.width() == 760 and img_without_ai.height() == 480
-    # P2-5 P0-3: non-empty ai_highlight renders Hextech strip with zero web-orange pixels
-    assert img_without_ai.bits().tobytes() != img_with_ai.bits().tobytes()
+    assert img_without_ai.width() == 1520 and img_without_ai.height() == 960
+    # v1.5.7: ai_highlight field is kept for telemetry, never drawn on any recap card
+    assert img_without_ai.constBits().tobytes() == img_with_ai.constBits().tobytes()
     assert _sample_pixel_stats(img_with_ai)["web_orange_hits"] == 0
 
     src_text = (Path(__file__).resolve().parents[1] / "src" / "hex_helper" / "ui" / "match_recap_card.py").read_text(
@@ -555,7 +556,7 @@ def test_v2_card_renders_final_stats_eog_telemetry_augment_icons_and_no_ai_highl
 
     # Verify augment icon regions actually reflect loaded local PNG pixels (differs from no-icon render)
     img_no_aug_icons = render_match_recap_image(MatchRecapData(**{**base_kw, "augment_icon_paths": ()}))
-    assert img_without_ai.bits().tobytes() != img_no_aug_icons.bits().tobytes()
+    assert img_without_ai.constBits().tobytes() != img_no_aug_icons.constBits().tobytes()
 
     # Verify telemetry dashboard region differs when stats + EOG data are populated vs empty
     img_no_stats = render_match_recap_image(
@@ -571,10 +572,107 @@ def test_v2_card_renders_final_stats_eog_telemetry_augment_icons_and_no_ai_highl
             }
         )
     )
-    assert img_without_ai.bits().tobytes() != img_no_stats.bits().tobytes()
+    assert img_without_ai.constBits().tobytes() != img_no_stats.constBits().tobytes()
 
     st = _sample_pixel_stats(img_without_ai)
     assert st["unique_buckets"] >= 50
     assert st["gold_hits"] > 40
     assert st["cyan_hits"] > 20
     assert st["web_orange_hits"] == 0
+
+
+def test_dark_monochrome_and_bright_skin_palette_and_bundled_fonts(tmp_path: Path) -> None:
+    from PySide6.QtGui import QFont, QFontInfo
+    from hex_helper.ui.recap_palette import sport_display_font
+
+    _qt_app()
+    loaded = ensure_recap_fonts_loaded()
+    assert loaded.get("barlow", "").lower() == "barlow condensed"
+    assert loaded.get("chakra", "").lower() == "chakra petch"
+    fi = QFontInfo(sport_display_font(48, weight=QFont.Weight.Black, italic=True))
+    assert fi.family().lower() == "barlow condensed"
+
+    black_img = QImage(64, 36, QImage.Format.Format_ARGB32)
+    black_img.fill(QColor("#0B0D10"))
+    pal_dark = _extract_skin_palette(black_img, won=1)
+    assert pal_dark.is_monochrome_fallback is True
+    assert pal_dark.accent != QColor("#FFFFFF")
+    assert pal_dark.accent_contrast_on_bg >= 4.5
+    assert pal_dark.ink_contrast_on_bg >= 4.5
+
+    white_img = QImage(128, 72, QImage.Format.Format_ARGB32)
+    white_img.fill(QColor("#F7F5EE"))
+    pal_bright = _extract_skin_palette(white_img, won=0)
+    assert pal_bright.is_bright_skin is True
+    assert pal_bright.ink_contrast_on_bg >= 4.5
+
+    white_splash = tmp_path / "white_splash.png"
+    assert white_img.scaled(640, 360).save(str(white_splash), "PNG")
+    bright_data = MatchRecapData(
+        hero_id="145", hero_name="卡莎", won=0, kda="12/4/15",
+        rating_grade="S+", match_score=13.4, mvp_badge="SVP",
+        skin_center_path=str(white_splash),
+    )
+    for tid in ("l02_endfield_slash", "l03_kinetic_blade", "l04_cinema_spotlight", "p02_fullbleed_poster"):
+        rendered = render_match_recap_image(bright_data, template=tid)
+        tr_c = rendered.pixelColor(rendered.width() - 80, 90)
+        tr_luma = 0.299 * tr_c.red() + 0.587 * tr_c.green() + 0.114 * tr_c.blue()
+        assert tr_luma < 185.0, f"{tid} top-right remained too bright ({tr_luma})"
+
+
+def test_visibility_toggles_reflow_and_3x_supersampling() -> None:
+    _qt_app()
+    base = MatchRecapData(
+        hero_id="145",
+        hero_name="卡莎",
+        hero_alias="KaiSa",
+        player_name="原召唤师#CN1",
+        won=1,
+        kda="20/3/15",
+        duration_s=1050,
+        team_kills="50:32",
+        skin_id=145015,
+        skin_name="K/DA ALL OUT",
+        combo_title="双刀特效爆发",
+        combo_completed=True,
+        damage_dealt=62000,
+        damage_share=0.35,
+        damage_taken=22000,
+        gold_earned=19200,
+        final_stats={"ad": 490, "ap": 280, "ah": 110, "as": 2.65},
+        augments=(("双刀流", "gold"), ("炼狱契约", "prismatic")),
+        item_entries=(("鬼索的狂暴之刃", ""),),
+    )
+
+    for tid in RECAP_TEMPLATE_ORDER:
+        spec = get_recap_template_spec(tid)
+        img2 = render_match_recap_image(base, template=tid)
+        img3 = render_match_recap_image(base, template=tid, pixel_scale=3)
+        assert (img3.width(), img3.height()) == (spec.logical_width * 3, spec.logical_height * 3)
+        assert img3.devicePixelRatio() == 3.0
+
+        # Override player ID must alter pixels vs default player_name
+        img_override = render_match_recap_image(
+            base,
+            template=tid,
+            visibility=RecapVisibilityOptions(player_name_override="阿岚专属ID"),
+        )
+        assert img_override.constBits().tobytes() != img2.constBits().tobytes()
+
+        # Every toggle disabling an element visibly reflows / changes the rendered image
+        for field_name in (
+            "show_player_name",
+            "show_result",
+            "show_rating",
+            "show_skin_name",
+            "show_combo_tag",
+            "show_stats",
+            "show_combat_data",
+            "show_match_meta",
+        ):
+            toggled = render_match_recap_image(
+                base,
+                template=tid,
+                visibility=RecapVisibilityOptions(**{field_name: False}),
+            )
+            assert toggled.constBits().tobytes() != img2.constBits().tobytes(), (tid, field_name)

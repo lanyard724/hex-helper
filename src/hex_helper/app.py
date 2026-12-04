@@ -23,6 +23,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
+from hex_helper.aram_elo.protocol import MAYHEM_VALID_QUEUE_IDS
 from hex_helper.bridge.protocol import (
     CoachAdvicePayload,
     CoachRequestPayload,
@@ -36,6 +37,7 @@ from hex_helper.config import (
     DATA_BAND_MODES,
     AppConfig,
     NormalizedRect,
+    RecapVisibilityOptions,
     format_display_patch,
     get_app_data_dir,
     load_config,
@@ -47,6 +49,7 @@ from hex_helper.data.aram_balance import get_aram_balance
 from hex_helper.data.aramhex_sync import AramHexSyncer
 from hex_helper.data.hero_signatures import get_hero_signature_db
 from hex_helper.data.provider import DatasetDescriptor
+from hex_helper.data.recap_history import RecapHistoryStore
 from hex_helper.data.locale_pack import (
     CLIENT_LOCALE_LABELS,
     desired_ocr_language_tag,
@@ -126,6 +129,7 @@ from hex_helper.ui.lookup_window import LookupWindow
 from hex_helper.ui.match_recap_card import (
     MatchRecapData,
     MatchRecapDialog,
+    RecapVisibilitySettingsDialog,
     compute_match_rating,
     normalize_final_stats,
     normalize_recap_template,
@@ -1179,6 +1183,9 @@ class HexHelperController:
     _active_queue_id: int = 0
     _match_is_non_mayhem: bool = False
     _match_game_mode: str = ""
+    _match_last_player_name: str = ""
+    _active_recap_entry_id: str = ""
+    _recap_history: RecapHistoryStore | None = None
     _champ_closed_by_user_in_session: bool = False
     _last_capture_backend: str = ""
     _last_capture_black: bool = False
@@ -1518,8 +1525,11 @@ class HexHelperController:
         self._last_kda: str = ""
         self._last_team_kills: str = ""
         self._best_ai_highlight: str = ""
+        self._match_last_player_name: str = ""
         self._last_recap_data: MatchRecapData | None = None
+        self._active_recap_entry_id: str = ""
         self._active_recap_dialog: MatchRecapDialog | None = None
+        self._recap_history: RecapHistoryStore = RecapHistoryStore()
         self._recap_icon_fetching: set[tuple[str, str]] = set()
         self._cached_non_overlay_hwnds: tuple[int, ...] = ()
         self._match_session_seq: int = 0
@@ -1652,6 +1662,7 @@ class HexHelperController:
             on_switch_tier=self._on_switch_tier,
             on_check_update=self._on_check_update_clicked,
             on_open_recap=self._open_last_match_recap,
+            on_open_recap_settings=self._open_recap_settings,
             on_core_action=self._handle_core_action,
             on_unseal_complete=self._on_lobby_unseal_complete,
             on_dismiss_newbie_banner=self._on_dismiss_newbie_banner,
@@ -1664,6 +1675,8 @@ class HexHelperController:
             on_search_settled=(self._on_lookup_search_settled if self._devlab_active else None),
             on_tab_changed=(self._on_lookup_tab_changed if self._devlab_active else None),
             on_settings_changed=(self._on_lookup_settings_changed if self._devlab_active else None),
+            on_ack_telemetry_notice=self._on_ack_telemetry_notice,
+            on_opt_out_telemetry=self._on_opt_out_telemetry,
         )
         self.calibrator = CalibrationOverlay(
             initial_title_roi=self.cfg.title_band_roi,
@@ -1683,6 +1696,7 @@ class HexHelperController:
 
         # Instant boot from cached dataset (extract bundled seed first if needed)
         self._load_cached_on_startup()
+        self._restore_recap_from_local_history()
         if self._vision_worker is not None:
             self._push_vision_context()
             self._vision_worker.start()
@@ -2676,6 +2690,12 @@ class HexHelperController:
         }
 
     def open_feedback_dialog(self) -> None:
+        active_modal = QApplication.activeModalWidget()
+        modal_parent = (
+            active_modal
+            if isinstance(active_modal, QDialog) and active_modal.isVisible()
+            else self._modal_dialog_parent()
+        )
         username = (
             self.cloud_client.current_username
             if (self.cloud_client is not None and self.cloud_client.is_logged_in)
@@ -2699,9 +2719,12 @@ class HexHelperController:
             dataset_patch=self.store.descriptor.patch if self.store.descriptor else "",
             dataset_mode=self.store.active_match_mode if self.store.descriptor else "",
             username=username,
-            parent=self._modal_dialog_parent(),
+            parent=modal_parent,
         )
         dlg.exec()
+        if isinstance(active_modal, QDialog) and active_modal.isVisible():
+            active_modal.raise_()
+            active_modal.activateWindow()
 
     def open_community_group_dialog(self) -> None:
         if not self._commercial:
@@ -3733,6 +3756,10 @@ class HexHelperController:
         self._refresh_coach_online_ui()
         self._sync_overlays_for_cutoff_change()
         self._refresh_diagnostics()
+        if getattr(self, "lookup_window", None) is not None and hasattr(
+            self.lookup_window, "refresh_legacy_telemetry_notice"
+        ):
+            self.lookup_window.refresh_legacy_telemetry_notice(w)
         if w:
             self._schedule_milestone_gift_notice(w)
 
@@ -4219,6 +4246,25 @@ class HexHelperController:
         self.cfg.newbie_banner_dismissed = True
         save_config(self.cfg)
 
+    def _on_ack_telemetry_notice(self) -> None:
+        from hex_helper.ui.legacy_telemetry_notice import LEGACY_TELEMETRY_NOTICE_ID
+
+        notices = list(getattr(self.cfg, "acknowledged_notices", None) or ())
+        if LEGACY_TELEMETRY_NOTICE_ID not in notices:
+            notices.append(LEGACY_TELEMETRY_NOTICE_ID)
+        self.cfg.acknowledged_notices = notices
+        save_config(self.cfg)
+
+    def _on_opt_out_telemetry(self) -> None:
+        from hex_helper.ui.legacy_telemetry_notice import LEGACY_TELEMETRY_NOTICE_ID
+
+        self.cfg.telemetry_enabled = False
+        notices = list(getattr(self.cfg, "acknowledged_notices", None) or ())
+        if LEGACY_TELEMETRY_NOTICE_ID not in notices:
+            notices.append(LEGACY_TELEMETRY_NOTICE_ID)
+        self.cfg.acknowledged_notices = notices
+        save_config(self.cfg)
+
     def _on_opening_brief_seal_dismissed(self) -> None:
         self.cfg.opening_brief_seal_dismissed_count = int(self.cfg.opening_brief_seal_dismissed_count or 0) + 1
         save_config(self.cfg)
@@ -4334,6 +4380,7 @@ class HexHelperController:
             current_balance=bal,
             in_game=in_game,
             is_first_recharge=is_first,
+            on_feedback_click=self.open_feedback_dialog,
         )
         dlg.exec()
         if dlg.unseal_requested and not in_game and self._pending_lobby_unseal:
@@ -5752,6 +5799,12 @@ class HexHelperController:
         self._last_kda = ""
         self._last_team_kills = ""
         self._best_ai_highlight = ""
+        self._match_last_player_name = ""
+        if getattr(self, "lcu", None) is not None:
+            try:
+                self.lcu._last_eog_player_name = ""
+            except Exception:
+                pass
         self._active_game_id = 0
         self._active_queue_id = 0
         self._match_is_non_mayhem = False
@@ -6616,6 +6669,9 @@ class HexHelperController:
         hero_name = (hero.name if hero else self._match_last_hero_name) or ""
         patch_str = self.store.descriptor.patch if self.store.descriptor else ""
         mode_str = self.store.active_match_mode or (self.store.descriptor.mode if self.store.descriptor else "normal")
+        is_first_prismatic = bool(self._match_is_first_prismatic or mode_str == "first-prismatic")
+        if is_first_prismatic:
+            mode_str = "first-prismatic"
 
         active_det = self.detector
         if active_det is None and getattr(self, "_vision_worker", None) is not None:
@@ -6639,7 +6695,9 @@ class HexHelperController:
             "hero_name": str(hero_name)[:64],
             "dataset_patch": str(patch_str)[:32],
             "dataset_mode": str(mode_str)[:32],
-            "is_first_prismatic": bool(self._match_is_first_prismatic or mode_str == "first-prismatic"),
+            "is_first_prismatic": is_first_prismatic,
+            "data_band_mode": self._current_data_band_mode(),
+            "overlay_version": "",
             "selected_augments": [str(a) for a in self.sm.selected_augments[:12]],
             "ocr_missed_cards": min(100, max(0, ocr_missed)),
             "user_swapped_count": min(100, max(0, int(self.user_swapped_this_match))),
@@ -6679,6 +6737,8 @@ class HexHelperController:
         queue_id: int,
         duration_s: int,
         eog_snap: dict[str, Any] | None = None,
+        dataset_mode: str = "normal",
+        lobby_prior: Any = None,
     ) -> dict[str, Any] | None:
         """Read-only EOG LCU match + timeline extraction returning strictly zero-PII FlywheelMatchPayload."""
         if not self.cfg.telemetry_enabled or game_id <= 0:
@@ -6728,6 +6788,8 @@ class HexHelperController:
                 timeline=timeline,
                 eog_snapshot=eog_snap,
                 catalog=catalog,
+                dataset_mode=dataset_mode,
+                lobby_prior=lobby_prior,
             )
         except Exception as exc:
             logger.debug("Flywheel match extraction failed (ignored): %s", exc)
@@ -6762,6 +6824,17 @@ class HexHelperController:
         resolved_qid = int(queue_id or 0)
         if resolved_qid > 0:
             record["queue_id"] = resolved_qid
+        resolved_mode = str(record.get("dataset_mode") or "normal")
+        lobby_prior_snap = None
+        raw_scout = getattr(self, "_lobby_scout", None)
+        if raw_scout is not None:
+            try:
+                from hex_helper.aram_elo.protocol import build_lobby_prior_from_scout
+
+                lobby_prior_snap = build_lobby_prior_from_scout(raw_scout)
+            except Exception as exc:
+                logger.debug("Flywheel lobby prior build failed (ignored): %s", exc)
+                lobby_prior_snap = None
 
         def _worker() -> None:
             try:
@@ -6771,6 +6844,8 @@ class HexHelperController:
                         queue_id=resolved_qid,
                         duration_s=dur_s,
                         eog_snap=snap_copy,
+                        dataset_mode=resolved_mode,
+                        lobby_prior=lobby_prior_snap,
                     )
                     if isinstance(fw_payload, dict):
                         record["queue_id"] = int(fw_payload.get("queue_id") or resolved_qid)
@@ -7100,6 +7175,31 @@ class HexHelperController:
             except Exception:
                 pass
 
+        def _clean_pname(raw: Any) -> str:
+            txt = str(raw or "").strip()
+            return "" if (not txt or txt.lower().startswith("lcu_")) else txt
+
+        player_name = _clean_pname(getattr(self, "_match_last_player_name", ""))
+        lcu_obj = getattr(self, "lcu", None)
+        if not player_name and lcu_obj is not None:
+            player_name = _clean_pname(getattr(lcu_obj, "_last_eog_player_name", ""))
+            if not player_name and callable(getattr(lcu_obj, "get_current_summoner_display_name", None)):
+                try:
+                    player_name = _clean_pname(lcu_obj.get_current_summoner_display_name())
+                except Exception:
+                    player_name = ""
+
+        eog_gid = int(eog_snap.get("game_id") or 0) if isinstance(eog_snap, dict) else 0
+        eog_qid = int(eog_snap.get("queue_id") or 0) if isinstance(eog_snap, dict) else 0
+        eff_gid = max(
+            0,
+            int(eog_gid or getattr(self, "_active_game_id", 0) or getattr(self, "_last_cs_game_id", 0) or 0),
+        )
+        eff_qid = max(
+            0,
+            int(eog_qid or getattr(self, "_active_queue_id", 0) or getattr(self, "_last_cs_queue_id", 0) or 0),
+        )
+
         return MatchRecapData(
             hero_id=str(hid or ""),
             hero_name=hero_name,
@@ -7135,6 +7235,10 @@ class HexHelperController:
             skin_loading_path=skin_loading_path,
             skin_center_path=skin_center_path,
             hero_alias=hero_alias,
+            player_name=player_name,
+            game_id=eff_gid,
+            queue_id=eff_qid,
+            played_at_ms=int(time.time() * 1000),
         )
 
     def _prefetch_my_item_icons(self, item_ids: tuple[str, ...]) -> None:
@@ -7174,7 +7278,36 @@ class HexHelperController:
 
         threading.Thread(target=_worker, name="HexItemIconPrefetch", daemon=True).start()
 
-    def _hydrate_recap_icons_async(self, recap: MatchRecapData) -> None:
+    def _get_recap_history(self) -> RecapHistoryStore:
+        store = getattr(self, "_recap_history", None)
+        if store is None:
+            store = RecapHistoryStore()
+            self._recap_history = store
+        return store
+
+    @staticmethod
+    def _format_recap_summary(recap: MatchRecapData) -> str:
+        res_lbl = "胜利" if recap.won == 1 else ("激战" if recap.won == 0 else "对局结束")
+        parts = [recap.hero_name, res_lbl]
+        if recap.kda:
+            parts.append(recap.kda)
+        if recap.combo_title:
+            parts.append(recap.combo_title)
+        return " · ".join(p for p in parts if p)
+
+    def _restore_recap_from_local_history(self) -> bool:
+        """Unlock recap button on startup from persisted local ARAM: Mayhem history (zero LCU calls)."""
+        entries = self._get_recap_history().entries
+        if not entries:
+            return False
+        latest = entries[0]
+        self._last_recap_data = latest.recap
+        self._active_recap_entry_id = latest.entry_id
+        self.lookup_window.set_recap_available(True, self._format_recap_summary(latest.recap))
+        self._hydrate_recap_icons_async(latest.recap, entry_id=latest.entry_id)
+        return True
+
+    def _hydrate_recap_icons_async(self, recap: MatchRecapData, *, entry_id: str = "") -> None:
         """Download any missing hero/item/skin assets for a recap card and refresh open dialog live."""
         static = getattr(self.store, "static", None)
         if static is None:
@@ -7277,12 +7410,20 @@ class HexHelperController:
             )
 
             def _apply_on_ui() -> None:
+                if entry_id:
+                    self._get_recap_history().update_entry_recap(entry_id, refreshed)
                 if self._last_recap_data is recap:
                     self._last_recap_data = refreshed
                 dlg = self._active_recap_dialog
-                if dlg is not None and dlg.data is recap:
+                if dlg is not None:
                     try:
-                        dlg.update_data(refreshed)
+                        if entry_id and hasattr(dlg, "set_history_entries"):
+                            dlg.set_history_entries(
+                                self._get_recap_history().entries,
+                                active_entry_id=getattr(self, "_active_recap_entry_id", ""),
+                            )
+                        if dlg.data is recap:
+                            dlg.update_data(refreshed, entry_id=entry_id or None)
                     except Exception:
                         pass
 
@@ -7295,20 +7436,51 @@ class HexHelperController:
         won: int = -1,
         eog_snap: dict[str, Any] | None = None,
     ) -> MatchRecapData | None:
-        """Build & store post-match recap card v2, unlock LookupWindow button, and politely notify tray."""
+        """Build & store post-match recap card v2, persist ARAM Mayhem history, and unlock button."""
+        eff_qid = int(
+            (eog_snap.get("queue_id") if isinstance(eog_snap, dict) else 0)
+            or getattr(self, "_active_queue_id", 0)
+            or getattr(self, "_last_cs_queue_id", 0)
+            or 0
+        )
+        eff_gid = int(
+            (eog_snap.get("game_id") if isinstance(eog_snap, dict) else 0)
+            or getattr(self, "_active_game_id", 0)
+            or getattr(self, "_last_cs_game_id", 0)
+            or 0
+        )
+        is_non_mayhem = bool(getattr(self, "_match_is_non_mayhem", False))
+        if is_non_mayhem or (eff_qid > 0 and eff_qid not in MAYHEM_VALID_QUEUE_IDS):
+            return None
+
         recap = self.build_match_recap_data(won=won, eog_snap=eog_snap)
         if recap is None:
             return None
+
+        entry = self._get_recap_history().append_match(
+            recap,
+            is_non_mayhem=is_non_mayhem,
+            queue_id=int(recap.queue_id or eff_qid),
+            game_id=int(recap.game_id or eff_gid),
+        )
+        if entry is not None:
+            recap = entry.recap
+            self._active_recap_entry_id = entry.entry_id
+        else:
+            self._active_recap_entry_id = ""
+
         self._last_recap_data = recap
-        self._hydrate_recap_icons_async(recap)
-        res_lbl = "胜利" if recap.won == 1 else ("激战" if recap.won == 0 else "对局结束")
-        summary_parts = [recap.hero_name, res_lbl]
-        if recap.kda:
-            summary_parts.append(recap.kda)
-        if recap.combo_title:
-            summary_parts.append(recap.combo_title)
-        summary = " · ".join(p for p in summary_parts if p)
+        self._hydrate_recap_icons_async(recap, entry_id=self._active_recap_entry_id)
+        summary = self._format_recap_summary(recap)
         self.lookup_window.set_recap_available(True, summary)
+        if self._active_recap_dialog is not None:
+            try:
+                self._active_recap_dialog.set_history_entries(
+                    self._get_recap_history().entries,
+                    active_entry_id=self._active_recap_entry_id,
+                )
+            except Exception:
+                pass
         if getattr(self, "_devlab_active", False):
             self._emit_devlab(
                 "ui",
@@ -7349,8 +7521,97 @@ class HexHelperController:
                 {"action": "template_change", "ok": True, "template": tpl},
             )
 
-    def _open_last_match_recap(self) -> MatchRecapDialog | None:
+    def _on_recap_visibility_changed(self, opts: RecapVisibilityOptions) -> None:
+        if self.cfg.recap_visibility != opts:
+            self.cfg.recap_visibility = opts
+            try:
+                save_config(self.cfg)
+            except Exception as exc:
+                logger.debug("Failed to persist recap_visibility: %s", exc)
+
+    def _on_select_recap_history(self, entry_id: str) -> None:
+        target_id = str(entry_id or "").strip()
+        for entry in self._get_recap_history().entries:
+            if entry.entry_id == target_id:
+                self._last_recap_data = entry.recap
+                self._active_recap_entry_id = entry.entry_id
+                self.lookup_window.set_recap_available(True, self._format_recap_summary(entry.recap))
+                self._hydrate_recap_icons_async(entry.recap, entry_id=entry.entry_id)
+                break
+
+    def _on_delete_recap_history(self, entry_id: str) -> None:
+        target_id = str(entry_id or "").strip()
+        history = self._get_recap_history()
+        history.delete_entry(target_id)
+        entries = history.entries
+        if not entries:
+            self._last_recap_data = None
+            self._active_recap_entry_id = ""
+            self.lookup_window.set_recap_available(False)
+            if self._active_recap_dialog is not None:
+                try:
+                    self._active_recap_dialog.close()
+                    self._active_recap_dialog.deleteLater()
+                except Exception:
+                    pass
+                self._active_recap_dialog = None
+            return
+        if self._active_recap_entry_id == target_id or self._last_recap_data is None:
+            latest = entries[0]
+            self._last_recap_data = latest.recap
+            self._active_recap_entry_id = latest.entry_id
+            self.lookup_window.set_recap_available(True, self._format_recap_summary(latest.recap))
+            if self._active_recap_dialog is not None:
+                try:
+                    self._active_recap_dialog.update_data(latest.recap, entry_id=latest.entry_id)
+                    self._active_recap_dialog.set_history_entries(entries, active_entry_id=latest.entry_id)
+                except Exception:
+                    pass
+
+    def _on_clear_recap_history(self) -> None:
+        self._get_recap_history().clear()
+        self._last_recap_data = None
+        self._active_recap_entry_id = ""
+        self.lookup_window.set_recap_available(False)
+        if self._active_recap_dialog is not None:
+            try:
+                self._active_recap_dialog.close()
+                self._active_recap_dialog.deleteLater()
+            except Exception:
+                pass
+            self._active_recap_dialog = None
+
+    def _on_save_recap_settings_dialog(self, template_id: str, opts: RecapVisibilityOptions) -> None:
+        tpl = normalize_recap_template(template_id)
+        changed = (self.cfg.recap_template != tpl) or (self.cfg.recap_visibility != opts)
+        self.cfg.recap_template = tpl
+        self.cfg.recap_visibility = opts
+        if changed:
+            try:
+                save_config(self.cfg)
+            except Exception as exc:
+                logger.debug("Failed to save recap settings: %s", exc)
+
+    def _open_recap_settings(self) -> QDialog | None:
+        """Open custom visibility settings inline if a recap exists, else standalone settings modal."""
+        if self._last_recap_data is not None or self._get_recap_history().entries:
+            return self._open_last_match_recap(open_custom_panel=True)
+        dlg = RecapVisibilitySettingsDialog(
+            template=self.cfg.recap_template,
+            visibility=self.cfg.recap_visibility,
+            on_save=self._on_save_recap_settings_dialog,
+            parent=self.lookup_window,
+        )
+        dlg.exec()
+        return dlg
+
+    def _open_last_match_recap(self, *, open_custom_panel: bool = False) -> MatchRecapDialog | None:
         """Open the non-blocking Hextech MatchRecapDialog for the most recently finished match."""
+        history = self._get_recap_history()
+        entries = history.entries
+        if self._last_recap_data is None and entries:
+            self._last_recap_data = entries[0].recap
+            self._active_recap_entry_id = entries[0].entry_id
         if self._last_recap_data is None:
             return None
         if self._active_recap_dialog is not None:
@@ -7365,16 +7626,24 @@ class HexHelperController:
             self._last_recap_data,
             parent=self.lookup_window,
             template=self.cfg.recap_template,
+            visibility=self.cfg.recap_visibility,
+            history_entries=entries,
+            active_entry_id=getattr(self, "_active_recap_entry_id", ""),
+            open_custom_panel=open_custom_panel,
             lifecycle_state=(self._core_lifecycle.state if (self._commercial and self._core_lifecycle is not None) else None),
             snoozed=bool(self._core_lifecycle.snoozed if self._core_lifecycle is not None else False),
             on_core_action=self._handle_core_action if self._commercial else None,
             on_recap_action=(self._on_recap_action if devlab_on else None),
             on_template_changed=self._on_recap_template_changed,
+            on_visibility_changed=self._on_recap_visibility_changed,
+            on_select_history=self._on_select_recap_history,
+            on_delete_history=self._on_delete_recap_history,
+            on_clear_history=self._on_clear_recap_history,
         )
         dlg.setModal(False)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self._active_recap_dialog = dlg
-        self._hydrate_recap_icons_async(self._last_recap_data)
+        self._hydrate_recap_icons_async(self._last_recap_data, entry_id=getattr(self, "_active_recap_entry_id", ""))
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -7927,6 +8196,9 @@ class HexHelperController:
                 self._match_last_skin_id = my_sid
             if my_sname:
                 self._match_last_skin_name = my_sname
+            my_rid = str(getattr(live_snap.my_player, "riot_id", "") or "").strip()
+            if my_rid and not my_rid.lower().startswith("lcu_"):
+                self._match_last_player_name = my_rid
             if not live_snap.my_player.is_dead:
                 self._death_defer_superseded_by_picker = False
                 self._death_superseded_req_id = ""
@@ -10362,7 +10634,16 @@ class HexHelperController:
         band_mode = self._current_data_band_mode()
         ed = getattr(self, "edge_drawer", None)
         if ed is not None and hasattr(ed, "set_data_band_status"):
-            ed.set_data_band_status(band_mode, bool(self.store.has_high_band()))
+            has_high_items = (
+                bool(self.store.has_high_items())
+                if callable(getattr(self.store, "has_high_items", None))
+                else bool(self.store.has_high_band())
+            )
+            ed.set_data_band_status(
+                band_mode,
+                bool(self.store.has_high_band()),
+                has_high_items=has_high_items,
+            )
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         game_time = float(self._current_game_time_s() or 0.0)
 

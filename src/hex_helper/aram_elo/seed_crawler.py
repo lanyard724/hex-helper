@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 import json
 import logging
@@ -66,6 +66,101 @@ CN_LCU_READONLY_CONTRACTS: tuple[dict[str, Any], ...] = (
         "cn_boundary": "部分历史旧局或特殊模式可能 404，缺失时平滑降级为空 slot 序列，严禁从终局 6 格伪造顺序",
     },
 )
+
+
+_TIMELINE_PII_KEYS: frozenset[str] = frozenset(
+    {
+        "puuid",
+        "summonername",
+        "gamename",
+        "tagline",
+        "riotidgamename",
+        "riotidtagline",
+        "riotid",
+        "summonerid",
+        "accountid",
+    }
+)
+
+
+def inspect_cn_timeline_structure(timeline_payload: Any) -> dict[str, Any]:
+    """Inspect CN LCU match timeline structure and classify event availability (zero PII)."""
+    is_mapping = isinstance(timeline_payload, Mapping)
+    top_keys = sorted(str(k) for k in timeline_payload.keys()) if is_mapping else []
+    raw_frames = timeline_payload.get("frames") if is_mapping else None
+    if not isinstance(raw_frames, list):
+        return {
+            "ok": False,
+            "verdict": "TIMELINE_UNAVAILABLE",
+            "frames_count": 0,
+            "total_events": 0,
+            "has_item_purchased": False,
+            "has_item_undo": False,
+            "has_item_sold": False,
+            "item_event_types": [],
+            "event_type_counts": {},
+            "sample_item_event_keys": [],
+            "top_keys": top_keys,
+        }
+
+    counts: Counter[str] = Counter()
+    total_events = 0
+    first_item_purchased_event: Mapping[str, Any] | None = None
+    first_any_item_event: Mapping[str, Any] | None = None
+
+    for frame in raw_frames:
+        if not isinstance(frame, Mapping):
+            continue
+        events = frame.get("events")
+        if not isinstance(events, list):
+            continue
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                continue
+            total_events += 1
+            ev_type = str(ev.get("type") or "").strip().upper()
+            if not ev_type:
+                continue
+            counts[ev_type] += 1
+            if "ITEM" in ev_type:
+                if first_any_item_event is None:
+                    first_any_item_event = ev
+                if ev_type == "ITEM_PURCHASED" and first_item_purchased_event is None:
+                    first_item_purchased_event = ev
+
+    sorted_counts = {k: counts[k] for k in sorted(counts)}
+    item_event_types = [k for k in sorted_counts if "ITEM" in k]
+    has_item_purchased = sorted_counts.get("ITEM_PURCHASED", 0) > 0
+    has_item_undo = sorted_counts.get("ITEM_UNDO", 0) > 0
+    has_item_sold = sorted_counts.get("ITEM_SOLD", 0) > 0
+
+    sample_ev = first_item_purchased_event if first_item_purchased_event is not None else first_any_item_event
+    sample_item_event_keys = (
+        sorted(str(k) for k in sample_ev.keys() if str(k).lower() not in _TIMELINE_PII_KEYS)
+        if sample_ev is not None
+        else []
+    )
+
+    if total_events == 0:
+        verdict = "TIMELINE_EMPTY_ON_CN_2400"
+    elif item_event_types:
+        verdict = "TIMELINE_EVENTS_PRESENT"
+    else:
+        verdict = "TIMELINE_NO_ITEM_EVENTS"
+
+    return {
+        "ok": True,
+        "verdict": verdict,
+        "frames_count": len(raw_frames),
+        "total_events": total_events,
+        "has_item_purchased": has_item_purchased,
+        "has_item_undo": has_item_undo,
+        "has_item_sold": has_item_sold,
+        "item_event_types": item_event_types,
+        "event_type_counts": sorted_counts,
+        "sample_item_event_keys": sample_item_event_keys,
+        "top_keys": top_keys,
+    }
 
 
 class ReadOnlyMatchSource(Protocol):
@@ -221,28 +316,89 @@ class LcuMatchHistoryAdapter:
         code, data = self._get_json(f"/lol-match-history/v1/game-timelines/{gid}")
         return data if code == 200 and isinstance(data, dict) else None
 
-    def probe_endpoints(self) -> dict[str, Any]:
+    def _probe_single_game(self, gid: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Probe game detail and timeline structure for a single match ID (zero PII)."""
+        detail = self.fetch_game_detail(gid)
+        if isinstance(detail, dict):
+            parts = detail.get("participants") or []
+            sample_stats_keys = (
+                sorted((parts[0].get("stats") or {}).keys())
+                if parts and isinstance(parts[0], dict) and isinstance(parts[0].get("stats"), dict)
+                else []
+            )
+            aug_keys_present = [k for k in sample_stats_keys if "augment" in k.lower()]
+            detail_probe: dict[str, Any] = {
+                "ok": True,
+                "game_id": gid,
+                "queue_id": int(detail.get("queueId") or 0),
+                "participants_count": len(parts),
+                "has_participant_identities": bool(detail.get("participantIdentities")),
+                "augment_stat_keys": aug_keys_present,
+                "top_keys": sorted(detail.keys()),
+            }
+        else:
+            detail_probe = {"ok": False, "game_id": gid, "error": self.last_error}
+
+        timeline = self.fetch_game_timeline(gid)
+        timeline_probe = inspect_cn_timeline_structure(timeline)
+        timeline_probe["game_id"] = gid
+        if not timeline_probe["ok"] and self.last_error:
+            timeline_probe["error"] = self.last_error
+        return detail_probe, timeline_probe
+
+    def probe_endpoints(self, *, game_id: int | None = None) -> dict[str, Any]:
         """Probe live LCU read-only endpoints (zero PII in output); gracefully reports offline state."""
+        explicit_gid = int(game_id) if game_id is not None else None
         report: dict[str, Any] = {
             "online": False,
             "reason": "",
+            "target_game_id": explicit_gid,
             "probes": {},
             "contracts": list(CN_LCU_READONLY_CONTRACTS),
         }
-        me = self.get_current_summoner()
-        if not isinstance(me, dict) or not str(me.get("puuid") or "").strip():
+
+        if self._ensure_client() is None:
             report["reason"] = self.last_error or "LeagueClient 未运行或无法读取只读会话"
             return report
 
-        report["online"] = True
-        report["reason"] = "ok"
-        my_puuid = str(me.get("puuid") or "").strip()
-        report["probes"]["current_summoner"] = {
-            "ok": True,
-            "keys": sorted(me.keys()),
-            "puuid_hash": hash_puuid(my_puuid),
-        }
+        me = self.get_current_summoner()
+        has_summoner = isinstance(me, dict) and bool(str(me.get("puuid") or "").strip())
+        if has_summoner and isinstance(me, dict):
+            my_puuid = str(me.get("puuid") or "").strip()
+            report["online"] = True
+            report["reason"] = "ok"
+            report["probes"]["current_summoner"] = {
+                "ok": True,
+                "keys": sorted(me.keys()),
+                "puuid_hash": hash_puuid(my_puuid),
+            }
+        elif explicit_gid is None:
+            report["reason"] = self.last_error or "LeagueClient 未运行或无法读取只读会话"
+            return report
 
+        if explicit_gid is not None:
+            if explicit_gid <= 0:
+                err_msg = f"invalid_game_id:{explicit_gid}"
+                tl_invalid = inspect_cn_timeline_structure(None)
+                tl_invalid["game_id"] = explicit_gid
+                tl_invalid["error"] = err_msg
+                report["probes"]["game_detail"] = {"ok": False, "game_id": explicit_gid, "error": err_msg}
+                report["probes"]["game_timeline"] = tl_invalid
+                if not report["online"]:
+                    report["reason"] = err_msg
+                return report
+
+            detail_probe, timeline_probe = self._probe_single_game(explicit_gid)
+            report["probes"]["game_detail"] = detail_probe
+            report["probes"]["game_timeline"] = timeline_probe
+            if detail_probe.get("ok") or timeline_probe.get("ok"):
+                report["online"] = True
+                report["reason"] = "ok"
+            elif not report["online"]:
+                report["reason"] = self.last_error or "LeagueClient 未运行或无法读取只读会话"
+            return report
+
+        my_puuid = str(me["puuid"]).strip()  # type: ignore[index]
         matches = self.fetch_player_matches(my_puuid, beg_index=0, end_index=4)
         queue_ids_seen = [int(g.get("queueId") or 0) for g in matches]
         report["probes"]["match_history"] = {
@@ -258,45 +414,10 @@ class LcuMatchHistoryAdapter:
         )
         if isinstance(target_game, dict) and int(target_game.get("gameId") or 0) > 0:
             gid = int(target_game["gameId"])
-            detail = self.fetch_game_detail(gid)
-            if isinstance(detail, dict):
-                parts = detail.get("participants") or []
-                sample_stats_keys = (
-                    sorted((parts[0].get("stats") or {}).keys())
-                    if parts and isinstance(parts[0], dict) and isinstance(parts[0].get("stats"), dict)
-                    else []
-                )
-                aug_keys_present = [k for k in sample_stats_keys if "augment" in k.lower()]
-                report["probes"]["game_detail"] = {
-                    "ok": True,
-                    "queue_id": int(detail.get("queueId") or 0),
-                    "participants_count": len(parts),
-                    "has_participant_identities": bool(detail.get("participantIdentities")),
-                    "augment_stat_keys": aug_keys_present,
-                    "top_keys": sorted(detail.keys()),
-                }
-            else:
-                report["probes"]["game_detail"] = {"ok": False, "error": self.last_error}
-
-            timeline = self.fetch_game_timeline(gid)
-            if isinstance(timeline, dict):
-                frames = timeline.get("frames") or []
-                event_types: set[str] = set()
-                for fr in frames:
-                    if isinstance(fr, dict):
-                        for ev in fr.get("events") or []:
-                            if isinstance(ev, dict) and ev.get("type"):
-                                event_types.add(str(ev["type"]))
-                report["probes"]["game_timeline"] = {
-                    "ok": True,
-                    "frames_count": len(frames),
-                    "has_item_purchased": "ITEM_PURCHASED" in event_types,
-                    "has_item_undo": "ITEM_UNDO" in event_types,
-                    "has_item_sold": "ITEM_SOLD" in event_types,
-                    "item_event_types": sorted(t for t in event_types if "ITEM" in t),
-                }
-            else:
-                report["probes"]["game_timeline"] = {"ok": False, "error": self.last_error}
+            report["target_game_id"] = gid
+            detail_probe, timeline_probe = self._probe_single_game(gid)
+            report["probes"]["game_detail"] = detail_probe
+            report["probes"]["game_timeline"] = timeline_probe
 
         return report
 

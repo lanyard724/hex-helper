@@ -111,6 +111,7 @@ class PlayerScoutCard:
     hidden_history: bool
     is_mvp_carry: bool = False
     is_unrated: bool = False
+    rank_prior: int = 0
 
 
 def _is_rated_card(card: PlayerScoutCard) -> bool:
@@ -661,6 +662,7 @@ def scout_lobby_readonly(
             hidden_history=hidden_history,
             is_mvp_carry=False,
             is_unrated=is_unrated,
+            rank_prior=int(base_rating or 0),
         )
         return card, game_ids
 

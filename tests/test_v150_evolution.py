@@ -1038,8 +1038,8 @@ def test_ws9_match_recap_card_v2_and_commercial_zero_devlab_isolation(
     d2 = MatchRecapData(**{**d1.__dict__, "ai_highlight": "AI 副驾高光不应出现"})
     im1 = render_match_recap_image(d1)
     im2 = render_match_recap_image(d2)
-    assert im1.width() == 760 and im1.height() == 480
-    assert im1.bits().tobytes() != im2.bits().tobytes()  # P2-5 P0-3: AI highlight strip rendered
+    assert im1.width() == 1520 and im1.height() == 960
+    assert im1.constBits().tobytes() == im2.constBits().tobytes()  # v1.5.7: AI highlight stripped from cards
 
     # Verify source layout has zero item-name clipping gap (cap_y 284 + cap_h 22 = 306 < top_y 317) & strict Hextech palette
     recap_src = (REPO_ROOT / "src" / "hex_helper" / "ui" / "match_recap_card.py").read_text(encoding="utf-8")
@@ -1047,8 +1047,8 @@ def test_ws9_match_recap_card_v2_and_commercial_zero_devlab_isolation(
     assert "#FF5A1F" not in recap_src.upper()
     assert "#101113" not in recap_src.upper()
 
-    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.5.6 version
-    assert edition_mod.APP_VERSION == "1.5.6"
+    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.5.8 version
+    assert edition_mod.APP_VERSION == "1.5.8"
     src_root = REPO_ROOT / "src" / "hex_helper"
     for py_file in src_root.rglob("*.py"):
         if "devlab" in py_file.relative_to(src_root).parts:

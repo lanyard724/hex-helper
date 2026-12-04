@@ -49,6 +49,7 @@ from hex_helper.scoring.matchup_optimizer import (
     compute_item_buy_now,
 )
 from hex_helper.ui.account_dialogs import format_balance_match_friendly
+from hex_helper.ui.data_band_status import resolve_drawer_band_notice
 from hex_helper.ui.hex_seal_overlay import (
     CoreEnergyState,
     CoreLifecycleSnapshot,
@@ -1887,17 +1888,19 @@ class EdgeBuildDrawer(QWidget):
         if clean:
             self.mode_badge_lbl.setToolTip(f"已自动切换至「{clean}」大数据胜率表，对局结束后自动恢复")
 
-    def set_data_band_status(self, band_mode: str, has_high_band: bool) -> None:
-        """Show explicit fallback notice in drawer when high/blended band is selected without top-5% data."""
-        raw = str(band_mode or "all").strip().lower()
-        if raw in ("high", "blended") and not has_high_band:
-            self.band_fallback_lbl.setText("⚠ 当前补丁无前5%统计，已自动回退全量数据")
-            self.band_fallback_lbl.setToolTip(
-                "当前补丁缺少 bands/high 前 5% 高分分段统计，出装/海克斯计算已自动回退至全量数据"
-            )
+    def set_data_band_status(
+        self,
+        band_mode: str,
+        has_high_band: bool,
+        has_high_items: bool | None = None,
+    ) -> None:
+        """Show explicit fallback notice in drawer when high/blended band falls back on items or all data."""
+        visible, text, tooltip = resolve_drawer_band_notice(band_mode, has_high_band, has_high_items)
+        self.band_fallback_lbl.setText(text)
+        self.band_fallback_lbl.setToolTip(tooltip)
+        if visible:
             self.band_fallback_lbl.show()
         else:
-            self.band_fallback_lbl.setText("")
             self.band_fallback_lbl.hide()
 
     def _rebuild_scaled_dynamic_widgets(self) -> None:

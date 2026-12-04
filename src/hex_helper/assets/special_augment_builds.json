@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "patch": "26.23 (16.23)",
-  "updated_at": "2026-11-21",
+  "updated_at": "2026-12-03",
   "archetypes": [
     {
       "id": "3163",
@@ -133,6 +133,9 @@
       "stat_keys": [
         "FlatPhysicalDamageMod"
       ],
+      "min_stat_thresholds": {
+        "FlatPhysicalDamageMod": 55
+      },
       "penalize_tags": [
         "AttackSpeed"
       ],
@@ -227,6 +230,10 @@
       "stat_keys": [
         "FlatArmorMod"
       ],
+      "min_stat_thresholds": {
+        "FlatArmorMod": 45
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
       "avoid_note": "优先高护甲+技能急速装备(冰心/冰脉/反甲/兰顿/无终恨意)，少出无护甲纯血装",
       "playstyle_tip": "技能后务必接一发普攻打满高护甲AOE冲击，肉度与伤害双丰收"
@@ -240,7 +247,7 @@
       ],
       "rarity": "silver",
       "archetype": "蓝量转AP高法强流",
-      "mechanic": "装备法力值转化为法强(每10蓝≈0.8AP)且总法强提升15%",
+      "mechanic": "装备提供的最大法力值按比例转化为法术强度，且总法术强度额外提升15%",
       "transformative": true,
       "allow_off_profile": true,
       "shifts_profile": "AP",
@@ -248,10 +255,11 @@
       "core_items": [
         "3003",
         "6655",
-        "6657",
         "3118",
         "2503",
+        "6657",
         "3089",
+        "2522",
         "3110"
       ],
       "force_items": [
@@ -263,8 +271,12 @@
       "stat_keys": [
         "FlatMPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatMPPoolMod": 300
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "高蓝量装备(大天使/卢登/时光/残疫/黯炎)直接双吃蓝转AP+15%总AP乘区",
+      "avoid_note": "高蓝量装备(大天使/卢登/残疫/黯炎/时光/实现器)直接双吃蓝转AP+15%总AP乘区，零法力装备无法吃转化",
       "playstyle_tip": "尽早挂女神之泪合炽天使，配合大帽让总AP呈指数暴涨",
       "profile_overrides": {
         "TANK": {
@@ -275,7 +287,7 @@
           "core_items": [
             "3119",
             "3110",
-            "3068",
+            "6657",
             "2502",
             "3065"
           ]
@@ -287,10 +299,10 @@
           ],
           "core_items": [
             "2526",
+            "3003",
             "6617",
-            "3107",
             "6621",
-            "3504"
+            "3107"
           ]
         },
         "AD": {
@@ -338,6 +350,10 @@
       "stat_keys": [
         "FlatMPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatMPPoolMod": 300
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
       "avoid_note": "时光+炽天使/凛冬之临+冰心可白嫖上千血量，法坦容错拉满",
       "playstyle_tip": "多出带蓝量与抗性的装备，靠超高血条顶前排打持续输出",
@@ -388,7 +404,7 @@
           "core_items": [
             "2526",
             "3003",
-            "6617",
+            "6657",
             "3110"
           ]
         }
@@ -679,9 +695,9 @@
       "core_items": [
         "3084",
         "3083",
-        "2502",
         "3748",
-        "3068",
+        "2501",
+        "2502",
         "6665"
       ],
       "force_items": [
@@ -698,8 +714,12 @@
       "stat_keys": [
         "FlatHPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "心之钢+狂徒+无终恨意+巨九把血量与存活率拉满，尽量少送头保层数",
+      "avoid_note": "心之钢+狂徒+巨九+霸王血铠+无终恨意把血量与存活率拉满，无灼烧海克斯不出通用日炎，尽量少送头保层数",
       "playstyle_tip": "残血拉扯用狂徒回满绝不白给，稳保引擎层数滚成万年血牛"
     },
     {
@@ -714,14 +734,14 @@
       "transformative": true,
       "allow_off_profile": true,
       "shifts_profile": "",
-      "boost": 3.8,
+      "boost": 4.0,
       "core_items": [
         "3084",
-        "3083",
         "3748",
+        "2501",
+        "3083",
         "4633",
-        "2502",
-        "3068"
+        "2502"
       ],
       "force_items": [],
       "required_tags": [
@@ -730,9 +750,45 @@
       "stat_keys": [
         "FlatHPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "优先吃最大血量加成的装备(心之钢/巨九/裂隙/无终恨意)",
-      "playstyle_tip": "利用超大体型帮队友挡关键非指向技能，靠巨额血条碾压团战"
+      "avoid_note": "优先吃最大血量加成的装备(心之钢/巨型九头蛇/霸王血铠/狂徒/裂隙制造者)，无灼烧海克斯不优先通用日炎与辅助光环装",
+      "playstyle_tip": "利用超大体型帮队友挡关键非指向技能，靠巨额血条与双攻转换碾压团战",
+      "profile_overrides": {
+        "TANK": {
+          "core_items": [
+            "3084",
+            "3748",
+            "2501",
+            "3083",
+            "3181",
+            "2502"
+          ]
+        },
+        "AD": {
+          "core_items": [
+            "3748",
+            "2501",
+            "3084",
+            "3053",
+            "6631",
+            "3083"
+          ]
+        },
+        "AP": {
+          "core_items": [
+            "4633",
+            "6657",
+            "3116",
+            "4629",
+            "6653",
+            "3083"
+          ]
+        }
+      }
     },
     {
       "id": "1152",
@@ -749,8 +805,9 @@
       "boost": 5.5,
       "core_items": [
         "3084",
-        "3083",
         "3748",
+        "2501",
+        "3083",
         "2502",
         "3065"
       ],
@@ -768,8 +825,12 @@
       "stat_keys": [
         "FlatHPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "第一件必直奔心之钢(3084)尽早做完任务，后续接巨九/无终恨意/狂徒",
+      "avoid_note": "第一件必直奔心之钢(3084)尽早做完任务，后续接巨型九头蛇/霸王血铠/狂徒/无终恨意",
       "playstyle_tip": "第一件火速出心之钢，积极贴脸敲钢早日完成任务质变"
     },
     {
@@ -1931,19 +1992,21 @@
       ],
       "rarity": "silver",
       "archetype": "最大生命值普攻重击流",
-      "mechanic": "每次普攻附带基于自身最大生命值的额外物理伤害",
-      "transformative": false,
-      "allow_off_profile": false,
+      "mechanic": "普攻附带自身3.5%最大生命值的额外物理伤害，高血条配攻速/特效即可把前排打造成平A重击输出核",
+      "transformative": true,
+      "allow_off_profile": true,
       "shifts_profile": "",
-      "boost": 3.6,
+      "boost": 4.5,
       "core_items": [
         "3084",
         "3748",
-        "3083",
         "2501",
-        "2510",
+        "3083",
+        "3181",
+        "6631",
+        "3073",
         "3078",
-        "6631"
+        "2510"
       ],
       "force_items": [],
       "required_tags": [
@@ -1952,9 +2015,70 @@
       "stat_keys": [
         "FlatHPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "优先心之钢/巨型九头蛇/狂徒/霸王血铠/三相/黄昏与黎明，高血条直接转化平A重击",
-      "playstyle_tip": "堆高最大生命值与一定攻速，贴身普攻即可砸出极高额外物理伤害"
+      "avoid_note": "心之钢后直冲巨型九头蛇/霸王血铠/狂徒/破舰者/海克斯刚壁/三相拉满平A重击爽点，忌被纯辅助光环装(班德尔音管/基克/骑士之誓)或无灼烧海克斯的日炎拖慢核心节奏",
+      "playstyle_tip": "堆高最大生命值与攻速特效，贴身普攻即可砸出高额额外物理重击",
+      "profile_overrides": {
+        "TANK": {
+          "transformative": true,
+          "allow_off_profile": true,
+          "boost": 4.5,
+          "core_items": [
+            "3084",
+            "3748",
+            "2501",
+            "3083",
+            "3181",
+            "6631",
+            "3073",
+            "3078",
+            "2510"
+          ]
+        },
+        "AD": {
+          "transformative": true,
+          "allow_off_profile": true,
+          "boost": 4.2,
+          "core_items": [
+            "3748",
+            "2501",
+            "3084",
+            "6631",
+            "3073",
+            "3181",
+            "3078",
+            "3083"
+          ]
+        },
+        "AP": {
+          "transformative": false,
+          "allow_off_profile": false,
+          "boost": 3.4,
+          "core_items": [
+            "2510",
+            "4633",
+            "6657",
+            "3116",
+            "4629",
+            "6653"
+          ]
+        },
+        "SUPPORT": {
+          "transformative": false,
+          "allow_off_profile": false,
+          "boost": 2.8,
+          "core_items": [
+            "3084",
+            "3083",
+            "3119",
+            "2510"
+          ]
+        }
+      }
     },
     {
       "id": "2102",
@@ -1985,6 +2109,10 @@
       "stat_keys": [
         "FlatHPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 400
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
       "avoid_note": "优先心之钢/狂徒/无终恨意/日炎/璀璨回响/振奋，血量越高贴脸灼烧越离谱",
       "playstyle_tip": "主动进人堆站住吃满每秒叠层，快速刷满任务等级成为移动熔炉"
@@ -2129,18 +2257,18 @@
       "rarity": "gold",
       "archetype": "无限叠蓝法力百分比爆发流",
       "mechanic": "短时间内用2个不同技能命中敌方造成最大法力值百分比魔法伤害并永久增加最大法力",
-      "transformative": false,
+      "transformative": true,
       "allow_off_profile": false,
       "shifts_profile": "",
-      "boost": 3.6,
+      "boost": 4.0,
       "core_items": [
         "3003",
         "6657",
         "6655",
         "2503",
         "3118",
-        "3119",
-        "3004"
+        "2522",
+        "3119"
       ],
       "force_items": [],
       "required_tags": [
@@ -2149,9 +2277,45 @@
       "stat_keys": [
         "FlatMPPoolMod"
       ],
+      "min_stat_thresholds": {
+        "FlatMPPoolMod": 300
+      },
+      "exclude_support_aura": true,
       "penalize_tags": [],
-      "avoid_note": "优先大天使/时光之杖/卢登/黯炎/凛冬之临/魔宗等高蓝量装，放大蓝量百分比魔伤",
-      "playstyle_tip": "多用双技能连招频繁触发展开蓝量叠层，中后期靠超高法力打满额外爆发"
+      "avoid_note": "优先大天使/时光之杖/卢登/黯炎/残疫/实现器等高蓝量装，放大蓝量百分比魔伤",
+      "playstyle_tip": "多用双技能连招频繁触发叠蓝伤害，中后期靠超高法力打满额外爆发",
+      "profile_overrides": {
+        "AD": {
+          "core_items": [
+            "3004"
+          ]
+        },
+        "TANK": {
+          "core_items": [
+            "3119",
+            "3110",
+            "6657",
+            "3084"
+          ]
+        },
+        "AP": {
+          "core_items": [
+            "3003",
+            "6657",
+            "6655",
+            "2503",
+            "3118",
+            "2522"
+          ]
+        },
+        "SUPPORT": {
+          "core_items": [
+            "2526",
+            "3003",
+            "6617"
+          ]
+        }
+      }
     },
     {
       "id": "1087",
@@ -2547,6 +2711,783 @@
       "penalize_tags": [],
       "avoid_note": "优先选择兼具生命值与法强的半肉装（裂隙制造者/冰杖/兰德里/时光）或契合英雄的叠血坦装",
       "playstyle_tip": "利用裂隙制造者双重血转法强或振奋/心之钢滚雪球，中后期又肉法强又高"
+    },
+    {
+      "id": "3016",
+      "name": "伤不过三",
+      "aliases": [
+        "三环真伤",
+        "三下真伤"
+      ],
+      "rarity": "prismatic",
+      "archetype": "三环百分比真伤攻速流",
+      "mechanic": "短时间内对同一目标的每第3次连续攻击造成目标最大生命值百分比真实伤害并永久成长",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.5,
+      "core_items": [
+        "3124",
+        "3153",
+        "6672",
+        "3085",
+        "3032",
+        "3091"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "AttackSpeed",
+        "OnHit"
+      ],
+      "stat_keys": [
+        "PercentAttackSpeedMod"
+      ],
+      "min_stat_thresholds": {
+        "PercentAttackSpeedMod": 0.25
+      },
+      "penalize_tags": [],
+      "avoid_note": "全力堆高攻速与双倍触发特效(羊刀/破败/海妖/飓风)，快速打出第3击真实伤害",
+      "playstyle_tip": "盯住前排或脆皮连续平A三下叠真伤，羊刀翻倍触发直接融化坦克",
+      "profile_overrides": {
+        "AP": {
+          "core_items": [
+            "3115",
+            "2510",
+            "3124",
+            "4633"
+          ]
+        }
+      }
+    },
+    {
+      "id": "3053",
+      "name": "热舞怪兽",
+      "aliases": [
+        "热舞减速",
+        "热舞叠血"
+      ],
+      "rarity": "prismatic",
+      "archetype": "贴脸减速光环叠血巨兽流",
+      "mechanic": "施放指定技能获得300至750额外生命值与50%减速光环，参与击杀永久提升生命并扩大范围",
+      "transformative": true,
+      "allow_off_profile": true,
+      "shifts_profile": "",
+      "boost": 4.2,
+      "core_items": [
+        "3084",
+        "3748",
+        "2501",
+        "3083",
+        "3073",
+        "3161",
+        "2502"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Health"
+      ],
+      "stat_keys": [
+        "FlatHPPoolMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "围绕心之钢/巨型九头蛇/霸王血铠/狂徒/海克斯刚壁强化贴脸黏人与血量滚雪球",
+      "playstyle_tip": "开指定技能直接贴脸黏住多人拿击杀叠三倍层数，滚成全场超大减速熔炉"
+    },
+    {
+      "id": "1001",
+      "name": "泰坦的坚决",
+      "aliases": [
+        "重装战兵",
+        "泰坦"
+      ],
+      "rarity": "prismatic",
+      "archetype": "越打越肉叠层全能战神流",
+      "mechanic": "造成或承受伤害持续叠层，获得双抗、适应之力、体型与韧性全属性加成",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "3084",
+        "3748",
+        "2501",
+        "6665",
+        "2502",
+        "3053",
+        "6333"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Health"
+      ],
+      "stat_keys": [
+        "FlatHPPoolMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 400
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "优先高血量与双抗持续作战装(心之钢/巨九/血铠/贾修/无终/死舞)，站得越久属性越离谱",
+      "playstyle_tip": "前排拉长团战节奏吃满层数，双抗适应之力成型后兼顾坦度与高爆发",
+      "profile_overrides": {
+        "TANK": {
+          "core_items": [
+            "3084",
+            "3748",
+            "2501",
+            "6665",
+            "2502",
+            "3083"
+          ]
+        },
+        "AD": {
+          "core_items": [
+            "6333",
+            "3053",
+            "3748",
+            "2501",
+            "6610",
+            "3084"
+          ]
+        },
+        "AP": {
+          "core_items": [
+            "4633",
+            "6657",
+            "3116",
+            "6653",
+            "3157"
+          ]
+        }
+      }
+    },
+    {
+      "id": "1018",
+      "name": "巨像的勇气",
+      "aliases": [
+        "控人护盾",
+        "巨像"
+      ],
+      "rarity": "prismatic",
+      "archetype": "开团定身巨额生命护盾流",
+      "mechanic": "定身敌方英雄时获得基于自身最大生命值的高额护盾",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "3084",
+        "3083",
+        "3065",
+        "3748",
+        "2501",
+        "3119",
+        "2502"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Health"
+      ],
+      "stat_keys": [
+        "FlatHPPoolMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "心之钢+狂徒+振奋+巨九把最大生命值与护盾增幅拉满，硬控开团即白嫖上千护盾",
+      "playstyle_tip": "冷却好就主动找控制开团换盾，振奋盔甲直接放大护盾厚度"
+    },
+    {
+      "id": "1020",
+      "name": "黎明使者的坚决",
+      "aliases": [
+        "残血回满",
+        "黎明使者"
+      ],
+      "rarity": "gold",
+      "archetype": "残血最大生命百分比狂回流",
+      "mechanic": "生命值跌破阈值时触发基于自身最大生命值的高额持续回复",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.6,
+      "core_items": [
+        "3065",
+        "3084",
+        "3083",
+        "3748",
+        "2501",
+        "2502"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Health"
+      ],
+      "stat_keys": [
+        "FlatHPPoolMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 450
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "振奋盔甲配合心之钢/狂徒/巨九双吃最大生命与治疗增幅，残血反吸极其夸张",
+      "playstyle_tip": "触发残血回复期间继续贴脸粘打拉扯，振奋可将濒死血条瞬间抬回安全线"
+    },
+    {
+      "id": "2139",
+      "name": "豪猪",
+      "aliases": [
+        "豪猪尖刺",
+        "反伤爆刺"
+      ],
+      "rarity": "gold",
+      "archetype": "高双抗挨打爆刺范围输出流",
+      "mechanic": "受到伤害叠满层数从周身喷射尖刺，造成受额外护甲与魔抗加成的范围物理伤害并减速30%",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "6665",
+        "3143",
+        "3075",
+        "3110",
+        "2502",
+        "2504",
+        "3065"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Armor",
+        "SpellBlock"
+      ],
+      "stat_keys": [
+        "FlatArmorMod",
+        "FlatSpellBlockMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatArmorMod": 45,
+        "FlatSpellBlockMod": 45
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "优先高面板双抗装(千变者贾修/兰顿/反甲/冰心/败魔/无终恨意)，双抗越高爆刺越疼",
+      "playstyle_tip": "主动进阵吃集火高速叠满尖刺引爆减速AOE，贾修叠满后范围尖刺伤害爆炸"
+    },
+    {
+      "id": "1047",
+      "name": "关键暴击",
+      "aliases": [
+        "50暴击",
+        "半百暴击"
+      ],
+      "rarity": "gold",
+      "archetype": "极速两件套满暴高AD流",
+      "mechanic": "直接提供+50%暴击几率，仅需2件暴击装即可满暴",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.4,
+      "core_items": [
+        "3031",
+        "3036",
+        "6676",
+        "3072",
+        "6333"
+      ],
+      "force_items": [],
+      "required_tags": [],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "直奔无尽之刃(3031)+收集者/轻语补满100%暴击后立即停手，多余格位换饮血/死舞拉满AD与生存",
+      "playstyle_tip": "两件暴击成装即刻达成100%满暴强势期，别浪费经济出第三件纯暴击装"
+    },
+    {
+      "id": "1079",
+      "name": "战争交响乐",
+      "aliases": [
+        "双基石",
+        "致命征服者"
+      ],
+      "rarity": "prismatic",
+      "archetype": "致命节奏加征服者极速战神流",
+      "mechanic": "同时获得致命节奏与征服者，持续平A叠满极致攻速与适应之力全能吸血",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.2,
+      "core_items": [
+        "3153",
+        "6672",
+        "3124",
+        "3085",
+        "3032",
+        "3072",
+        "6333"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "AttackSpeed",
+        "OnHit"
+      ],
+      "stat_keys": [
+        "PercentAttackSpeedMod"
+      ],
+      "min_stat_thresholds": {
+        "PercentAttackSpeedMod": 0.25
+      },
+      "penalize_tags": [],
+      "avoid_note": "优先破败/海妖/羊刀/飓风/育恩塔尔配合高吸血续航站撸，快速叠满双基石",
+      "playstyle_tip": "借手长或进场快速A满层数突破攻速上限，持续平A配合征服者全能吸血打穿前排",
+      "profile_overrides": {
+        "AP": {
+          "core_items": [
+            "3115",
+            "4633",
+            "2510",
+            "3124"
+          ]
+        }
+      }
+    },
+    {
+      "id": "1390",
+      "name": "超凡邪恶",
+      "aliases": [
+        "无限法强",
+        "邪恶叠法强"
+      ],
+      "rarity": "gold",
+      "archetype": "技能命中无限叠AP大帽乘法流",
+      "mechanic": "技能命中敌方英雄永久提升法术强度，中后期面板AP成倍膨胀",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.8,
+      "core_items": [
+        "3089",
+        "2503",
+        "6653",
+        "4645",
+        "4629",
+        "3135"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "SpellDamage"
+      ],
+      "stat_keys": [
+        "FlatMagicDamageMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatMagicDamageMod": 75
+      },
+      "penalize_tags": [],
+      "avoid_note": "优先高急速灼烧消耗装(黯炎/兰德里/星界驱驰)刷层数，再配大帽(3089)+法穿最大化乘法爆发",
+      "playstyle_tip": "前期多用低冷却技能蹭中多名敌人滚雪球，大帽+影焰出炉后伤害直接起飞"
+    },
+    {
+      "id": "1180",
+      "name": "超强大脑",
+      "aliases": [
+        "法强护盾",
+        "AP护盾"
+      ],
+      "rarity": "gold",
+      "archetype": "极高法强厚盾反杀法师流",
+      "mechanic": "脱战后获得吃超高法术强度加成的永久能量护盾",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.6,
+      "core_items": [
+        "3089",
+        "3003",
+        "4645",
+        "6655",
+        "3157",
+        "3102"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "SpellDamage"
+      ],
+      "stat_keys": [
+        "FlatMagicDamageMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatMagicDamageMod": 85
+      },
+      "penalize_tags": [],
+      "avoid_note": "优先高面板AP装备(大帽/大天使/影焰/卢登/中娅/女妖)，把护盾厚度直接叠成副血条",
+      "playstyle_tip": "利用超高AP加成的被动盾顶着消耗强换，大帽+炽天使双盾极难被秒"
+    },
+    {
+      "id": "1133",
+      "name": "魔法飞弹",
+      "aliases": [
+        "飞弹",
+        "距离飞弹"
+      ],
+      "rarity": "gold",
+      "archetype": "灼烧高频法术飞弹雨流",
+      "mechanic": "技能造成伤害时向目标发射随飞行距离提高的百分比生命值魔法飞弹",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "6653",
+        "2503",
+        "3116",
+        "4628",
+        "4629",
+        "3089"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "SpellDamage"
+      ],
+      "stat_keys": [
+        "FlatMagicDamageMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatMagicDamageMod": 60
+      },
+      "penalize_tags": [],
+      "avoid_note": "核心绑定双灼烧面具(兰德里/黯炎火炬)与冰杖/视界专注，持续跳烧高频刷新飞弹轰炸",
+      "playstyle_tip": "远距离消耗拉满飞弹距离增伤，配合兰德里/黯炎持续灼烧让飞弹连发不停"
+    },
+    {
+      "id": "2132",
+      "name": "术士果汁盒",
+      "aliases": [
+        "AP吸血",
+        "果汁盒"
+      ],
+      "rarity": "gold",
+      "archetype": "超高AP全能吸血站撸法师流",
+      "mechanic": "直接提供10%全能吸血，且每100法术强度额外增加3.5%全能吸血",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.8,
+      "core_items": [
+        "3089",
+        "4633",
+        "6653",
+        "4645",
+        "3157",
+        "3065"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "SpellDamage"
+      ],
+      "stat_keys": [
+        "FlatMagicDamageMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatMagicDamageMod": 70
+      },
+      "penalize_tags": [],
+      "avoid_note": "死堆大帽/裂隙制造者/面具/影焰拉高法强，法强越高吸血比例越夸张，法坦可补振奋",
+      "playstyle_tip": "靠高AP把全能吸血堆上25%以上，一套AOE甩进人堆直接从残血吸回满状态"
+    },
+    {
+      "id": "3129",
+      "name": "吸元秘术",
+      "aliases": [
+        "吸元",
+        "放技能减A回血"
+      ],
+      "rarity": "gold",
+      "archetype": "技能减CD高频血量重击回血流",
+      "mechanic": "下次普攻附带基于等级与额外生命值的物理伤害并高额回血，每次施放技能缩减3秒冷却",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "3084",
+        "3748",
+        "2501",
+        "3065",
+        "2510",
+        "3078",
+        "2502"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "Health"
+      ],
+      "stat_keys": [
+        "FlatHPPoolMod"
+      ],
+      "min_stat_thresholds": {
+        "FlatHPPoolMod": 400
+      },
+      "exclude_support_aura": true,
+      "penalize_tags": [],
+      "avoid_note": "优先心之钢/巨型九头蛇/霸王血铠/振奋/黄昏与黎明，高血条配技能穿插普攻又打又回",
+      "playstyle_tip": "贴脸连续交技能刷新吸元冷却，每触发一发强化平A都带高额爆发与抬血",
+      "profile_overrides": {
+        "AP": {
+          "core_items": [
+            "4633",
+            "2510",
+            "6657",
+            "3116",
+            "4629"
+          ]
+        }
+      }
+    },
+    {
+      "id": "1115",
+      "name": "最万用的瞄准镜",
+      "aliases": [
+        "加射程",
+        "最万用"
+      ],
+      "rarity": "prismatic",
+      "archetype": "超远射程风筝炮台流",
+      "mechanic": "大幅提升普攻射程(近战+200/远程+100)，近战可直接超远白嫖点人",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.2,
+      "core_items": [
+        "3153",
+        "6672",
+        "3748",
+        "3085",
+        "3031",
+        "3094",
+        "3078"
+      ],
+      "force_items": [],
+      "required_tags": [],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "利用质变射程搭配破败/海妖/巨九/飓风/火炮或三相在安全距离白嫖点人",
+      "playstyle_tip": "把近战战士当成射手风筝输出，隔着前排距离安全A出破败/重击伤害",
+      "profile_overrides": {
+        "TANK": {
+          "core_items": [
+            "3084",
+            "3748",
+            "2501",
+            "3181",
+            "3078",
+            "3083"
+          ]
+        },
+        "AP": {
+          "core_items": [
+            "3115",
+            "2510",
+            "3100",
+            "4633"
+          ]
+        }
+      }
+    },
+    {
+      "id": "1325",
+      "name": "玻璃大炮",
+      "aliases": [
+        "玻璃炮台"
+      ],
+      "rarity": "prismatic",
+      "archetype": "极限增伤真伤零血纯输出流",
+      "mechanic": "降低最大生命值上限以换取额外真实伤害，彻底舍弃纯肉叠血打极端秒杀输出",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.0,
+      "core_items": [
+        "3089",
+        "4645",
+        "6655",
+        "3157",
+        "3102"
+      ],
+      "force_items": [],
+      "required_tags": [],
+      "stat_keys": [],
+      "penalize_tags": [
+        "Health"
+      ],
+      "avoid_note": "严禁出心之钢/狂徒等纯堆血肉装(百分比降血亏损极大)，全力走极致法强/AD穿透与金身女妖护盾保命",
+      "playstyle_tip": "利用超远身位打满真实伤害爆发，依靠中娅/女妖/死舞保住第一波反打不被秒",
+      "profile_overrides": {
+        "AD": {
+          "core_items": [
+            "3031",
+            "6676",
+            "6697",
+            "3036",
+            "3026"
+          ]
+        }
+      }
+    },
+    {
+      "id": "3149",
+      "name": "一起抱抱",
+      "aliases": [
+        "抱抱",
+        "群体奶盾"
+      ],
+      "rarity": "prismatic",
+      "archetype": "全队连锁多目标奶盾软辅流",
+      "mechanic": "对友方英雄施放治疗或护盾技能时，同时向附近另外2名友方英雄再次施放",
+      "transformative": true,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 4.4,
+      "core_items": [
+        "6617",
+        "2526",
+        "6621",
+        "3504",
+        "6616",
+        "3107"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "ManaRegen"
+      ],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "月石再生器+耳语头环+黎明核心+香炉/流水让单技能一次奶盾全队，团队回复质变",
+      "playstyle_tip": "贴近我方后排站位把单体奶盾分裂覆盖3人，团战全队血线极难压下"
+    },
+    {
+      "id": "1420",
+      "name": "咏叹奏鸣",
+      "aliases": [
+        "自动琴女",
+        "琴女光环"
+      ],
+      "rarity": "gold",
+      "archetype": "自动奶盾加速效能软辅流",
+      "mechanic": "每10秒自动交替施放群体治疗护盾光环与群体移速光环，吃满治疗护盾效能",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.8,
+      "core_items": [
+        "6617",
+        "6621",
+        "3504",
+        "6616",
+        "3107",
+        "2526"
+      ],
+      "force_items": [],
+      "required_tags": [
+        "ManaRegen"
+      ],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "高治疗护盾效能装备(月石/黎明核心/香炉/流水/救赎/耳语头环)可全面放大自动光环收益",
+      "playstyle_tip": "靠自动W/E光环持续给队友刷香炉与流水增益，团队拉扯和续航极强"
+    },
+    {
+      "id": "2111",
+      "name": "邦！",
+      "aliases": [
+        "技能溅射",
+        "邦"
+      ],
+      "rarity": "gold",
+      "archetype": "强化攻击范围溅射爆发流",
+      "mechanic": "指定核心技能或强化普攻命中时对目标及周围敌人造成30%额外溅射伤害",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.6,
+      "core_items": [
+        "3078",
+        "3748",
+        "3508",
+        "3031",
+        "6697"
+      ],
+      "force_items": [],
+      "required_tags": [],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "优先放大单次强化平A/核心技能单发伤害的装备(三相/巨九/吸蓝刀/无尽/巫妖/心之钢)",
+      "playstyle_tip": "找敌人抱团走位交出指定强化技，一次命中炸开大范围高额AOE",
+      "profile_overrides": {
+        "AP": {
+          "core_items": [
+            "3100",
+            "2510",
+            "4645",
+            "3089"
+          ]
+        },
+        "TANK": {
+          "core_items": [
+            "3084",
+            "3748",
+            "6662",
+            "2501",
+            "3078"
+          ]
+        }
+      }
+    },
+    {
+      "id": "2135",
+      "name": "针插垫",
+      "aliases": [
+        "印记引爆",
+        "飞针"
+      ],
+      "rarity": "prismatic",
+      "archetype": "持续输出印记引爆攻速流",
+      "mechanic": "指定技能期间攻击或伤害敌方叠加标记，结束时引爆物理伤害并获得攻速与移速",
+      "transformative": false,
+      "allow_off_profile": false,
+      "shifts_profile": "",
+      "boost": 3.8,
+      "core_items": [
+        "3153",
+        "6672",
+        "3085",
+        "3032",
+        "6697",
+        "3071"
+      ],
+      "force_items": [],
+      "required_tags": [],
+      "stat_keys": [],
+      "penalize_tags": [],
+      "avoid_note": "优先高攻速、多段触发或持续伤害装(破败/海妖/飓风/黑切/面具)在窗口期叠满多层引爆",
+      "playstyle_tip": "开启指定技能期间尽可能多A或命中多人叠层，引爆后再吃攻速移速追击",
+      "profile_overrides": {
+        "AP": {
+          "core_items": [
+            "6653",
+            "2503",
+            "3115",
+            "4629"
+          ]
+        }
+      }
     }
   ]
 }

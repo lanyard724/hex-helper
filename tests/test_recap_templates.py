@@ -136,35 +136,43 @@ def _assert_no_web_orange(img: QImage) -> None:
 
 
 def test_template_registry_and_config_roundtrip(tmp_path: Path) -> None:
+    from hex_helper.config import RecapVisibilityOptions
+
     assert DEFAULT_RECAP_TEMPLATE == CFG_DEFAULT_TEMPLATE == "editorial_glass"
     assert tuple(RECAP_TEMPLATE_ORDER) == tuple(CFG_RECAP_TEMPLATES)
-    assert len(RECAP_TEMPLATE_ORDER) == 4
+    assert len(RECAP_TEMPLATE_ORDER) == 10
     assert CARD_DEFAULT_WIDTH == 760 and CARD_DEFAULT_HEIGHT == 480
 
     # Aliases and invalid normalization
     assert normalize_recap_template("endfield_split") == "endfield_split"
+    assert normalize_recap_template("l02") == "l02_endfield_slash"
+    assert normalize_recap_template("p02") == "p02_fullbleed_poster"
     assert normalize_recap_template("VARIANT_B") == "cinematic_banner"
     assert normalize_recap_template(" 03 ") == "diagonal_hologram"
     assert normalize_recap_template("d") == "editorial_glass"
     assert normalize_recap_template("nonexistent_tpl") == DEFAULT_RECAP_TEMPLATE
     assert normalize_recap_template(None) == DEFAULT_RECAP_TEMPLATE
 
+    assert get_recap_template_spec("l02_endfield_slash").logical_width == 1160
+    assert get_recap_template_spec("p02_fullbleed_poster").logical_height == 1200
     assert get_recap_template_spec("endfield_split").logical_width == 820
     assert get_recap_template_spec("cinematic_banner").logical_height == 500
 
     cfg_path = tmp_path / "config.json"
+    vis = RecapVisibilityOptions(show_skin_name=False, player_name_override="阿岚测试", render_scale=3)
     for tpl in CFG_RECAP_TEMPLATES:
-        cfg = AppConfig(recap_template=tpl)
+        cfg = AppConfig(recap_template=tpl, recap_visibility=vis)
         save_config(cfg, cfg_path)
         loaded = load_config(cfg_path)
         assert loaded.recap_template == tpl
+        assert loaded.recap_visibility == vis
 
     clamped = AppConfig.from_dict({"recap_template": "invalid_weird_template"})
     assert clamped.recap_template == DEFAULT_RECAP_TEMPLATE
 
 
 # ---------------------------------------------------------------------------
-# 2. All 4 Templates Render Cleanly Across Full Data & Edge Cases
+# 2. All 10 Templates Render Cleanly Across Full Data & Edge Cases
 # ---------------------------------------------------------------------------
 
 
@@ -178,32 +186,38 @@ def test_all_four_templates_render_distinctly_and_safely(tmp_path: Path) -> None
         spec = RECAP_TEMPLATES[tpl_id]
         img = render_match_recap_image(full_data, template=tpl_id)
         assert not img.isNull()
-        assert img.width() == spec.logical_width
-        assert img.height() == spec.logical_height
+        assert img.width() == spec.logical_width * 2
+        assert img.height() == spec.logical_height * 2
+        assert img.devicePixelRatio() == 2.0
         _assert_no_web_orange(img)
         rendered_full[tpl_id] = img
 
-        # P2-5 P0-3: non-empty ai_highlight renders compact Hextech callout on all 4 templates without web-orange
+        # v1.5.7: non-empty ai_highlight is never rendered on any template
         with_ai = render_match_recap_image(
             MatchRecapData(**{**full_data.__dict__, "ai_highlight": "不应出现的废弃AI文本框"}),
             template=tpl_id,
         )
-        assert with_ai.bits().tobytes() != img.bits().tobytes()
+        assert with_ai.constBits().tobytes() == img.constBits().tobytes()
         _assert_no_web_orange(with_ai)
 
-        # Skin splash backdrop produces clearly visible difference in all 4 templates
+        # Skin splash backdrop produces clearly visible difference across all templates
         img_no_splash = render_match_recap_image(no_splash_data, template=tpl_id)
-        assert img_no_splash.bits().tobytes() != img.bits().tobytes()
+        assert img_no_splash.constBits().tobytes() != img.constBits().tobytes()
 
-        # Aspect-preserving custom scaling (2x)
-        hi = render_match_recap_image(
+        # Aspect-preserving custom scaling (3x DPR + explicit pixel width/height)
+        hi3 = render_match_recap_image(full_data, template=tpl_id, pixel_scale=3)
+        assert hi3.width() == spec.logical_width * 3
+        assert hi3.height() == spec.logical_height * 3
+        assert hi3.devicePixelRatio() == 3.0
+
+        hi_exact = render_match_recap_image(
             full_data,
             width=spec.logical_width * 2,
             height=spec.logical_height * 2,
             template=tpl_id,
         )
-        assert hi.width() == spec.logical_width * 2
-        assert hi.height() == spec.logical_height * 2
+        assert hi_exact.width() == spec.logical_width * 2
+        assert hi_exact.height() == spec.logical_height * 2
 
         # Edge cases: 0/4/6 augments, defeat/unknown state, empty telemetry, minimal data
         for n_augs in (0, 4, 6):
@@ -228,8 +242,10 @@ def test_all_four_templates_render_distinctly_and_safely(tmp_path: Path) -> None
         im_min = render_match_recap_image(MatchRecapData(hero_id="", hero_name=""), template=tpl_id)
         assert im_min.size() == img.size()
 
-    # Same-dimension templates (endfield_split vs diagonal_hologram, both 820x480) must differ visibly
-    assert rendered_full["endfield_split"].bits().tobytes() != rendered_full["diagonal_hologram"].bits().tobytes()
+    # Same-dimension templates must differ visibly
+    assert rendered_full["endfield_split"].constBits().tobytes() != rendered_full["diagonal_hologram"].constBits().tobytes()
+    assert rendered_full["l02_endfield_slash"].constBits().tobytes() != rendered_full["l03_kinetic_blade"].constBits().tobytes()
+    assert rendered_full["p02_fullbleed_poster"].constBits().tobytes() != rendered_full["p03_magazine_cover"].constBits().tobytes()
 
 
 # ---------------------------------------------------------------------------
@@ -252,32 +268,35 @@ def test_dialog_interactive_template_switching_and_export(tmp_path: Path) -> Non
         assert dlg.current_template == "editorial_glass"
         assert tuple(dlg.template_buttons.keys()) == RECAP_TEMPLATE_ORDER
         assert dlg.template_buttons["editorial_glass"].isChecked() is True
-        assert (dlg.card_image.width(), dlg.card_image.height()) == (760, 480)
+        assert (dlg.card_image.width(), dlg.card_image.height()) == (760 * 2, 480 * 2)
 
         # Zero Web Tactile Orange in dialog QSS
         all_qss = dlg.styleSheet() + " ".join(w.styleSheet() for w in dlg.findChildren(QWidget))
         assert "#FF5A1F" not in all_qss.upper()
 
-        # Click through every template and verify live image + size + callback + export
-        for tpl_id in ("endfield_split", "cinematic_banner", "diagonal_hologram"):
+        # Click through legacy + new landscape + 9:16 portrait templates and verify DPR & preview clamping
+        for tpl_id in ("endfield_split", "cinematic_banner", "diagonal_hologram", "l02_endfield_slash", "p02_fullbleed_poster"):
             dlg.template_buttons[tpl_id].click()
             app.processEvents()
             spec = RECAP_TEMPLATES[tpl_id]
             assert dlg.current_template == tpl_id
             assert dlg.template_buttons[tpl_id].isChecked() is True
-            assert (dlg.card_image.width(), dlg.card_image.height()) == (spec.logical_width, spec.logical_height)
-            assert str(spec.logical_width) in dlg.template_size_label.text()
+            assert (dlg.card_image.width(), dlg.card_image.height()) == (spec.logical_width * 2, spec.logical_height * 2)
+            assert str(spec.logical_width * 2) in dlg.template_size_label.text()
+            pm = dlg.preview_label.pixmap()
+            pdpr = max(1.0, pm.devicePixelRatio())
+            assert pm.width() / pdpr <= 840.5 and pm.height() / pdpr <= 560.5
 
             dlg.copy_to_clipboard()
             cb_img = QGuiApplication.clipboard().image()
-            assert (cb_img.width(), cb_img.height()) == (spec.logical_width, spec.logical_height)
+            assert (cb_img.width(), cb_img.height()) == (spec.logical_width * 2, spec.logical_height * 2)
 
             out_file = tmp_path / f"export_{tpl_id}.png"
             assert dlg.save_to_path(out_file) is True
             reloaded = QImage(str(out_file))
-            assert (reloaded.width(), reloaded.height()) == (spec.logical_width, spec.logical_height)
+            assert (reloaded.width(), reloaded.height()) == (spec.logical_width * 2, spec.logical_height * 2)
 
-        assert changed_events == ["endfield_split", "cinematic_banner", "diagonal_hologram"]
+        assert changed_events == ["endfield_split", "cinematic_banner", "diagonal_hologram", "l02_endfield_slash", "p02_fullbleed_poster"]
 
         # Async update_data MUST preserve the user's selected template
         dlg.set_template("cinematic_banner", emit_change=False)
@@ -285,11 +304,11 @@ def test_dialog_interactive_template_switching_and_export(tmp_path: Path) -> Non
         dlg.update_data(refreshed)
         app.processEvents()
         assert dlg.current_template == "cinematic_banner"
-        assert (dlg.card_image.width(), dlg.card_image.height()) == (780, 500)
+        assert (dlg.card_image.width(), dlg.card_image.height()) == (780 * 2, 500 * 2)
 
         # Direct copy helper respects explicit template parameter
         clip = copy_recap_to_clipboard(data, template="diagonal_hologram")
-        assert (clip.width(), clip.height()) == (820, 480)
+        assert (clip.width(), clip.height()) == (820 * 2, 480 * 2)
     finally:
         dlg.close()
         app.processEvents()
@@ -366,7 +385,7 @@ def test_controller_persists_selected_recap_template(tmp_path: Path, monkeypatch
         dlg2 = ctrl._open_last_match_recap()
         assert dlg2 is not None
         assert dlg2.current_template == "endfield_split"
-        assert (dlg2.card_image.width(), dlg2.card_image.height()) == (820, 480)
+        assert (dlg2.card_image.width(), dlg2.card_image.height()) == (820 * 2, 480 * 2)
         dlg2.close()
     finally:
         ctrl.shutdown()
@@ -444,17 +463,106 @@ def test_smart_focal_loading_border_trim_and_variant_rendering(tmp_path: Path) -
         spec = RECAP_TEMPLATES[tpl_id]
         im_var = render_match_recap_image(with_variants, template=tpl_id)
         im_empty = render_match_recap_image(base, template=tpl_id)
-        assert (im_var.width(), im_var.height()) == (spec.logical_width, spec.logical_height)
-        assert im_var.bits().tobytes() != im_empty.bits().tobytes()
+        assert (im_var.width(), im_var.height()) == (spec.logical_width * 2, spec.logical_height * 2)
+        assert im_var.constBits().tobytes() != im_empty.constBits().tobytes()
         _assert_no_web_orange(im_var)
 
-        # Diagonal hologram center stats gutter at x=550..556 must remain uncluttered dark dock background
+        # Diagonal hologram center stats gutter at logical x=548..558 (2x physical) must stay dark
         if tpl_id == "diagonal_hologram":
             gutter_bright = 0
-            for y in range(384, 462, 3):
-                for x in (548, 550, 556, 558):
+            for y in range(768, 924, 6):
+                for x in (1096, 1100, 1112, 1116):
                     c = im_var.pixelColor(x, y)
                     luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
                     if luma > 75.0:
                         gutter_bright += 1
             assert gutter_bright == 0
+
+
+def test_dialog_custom_panel_history_actions_and_settings_modal(tmp_path: Path) -> None:
+    from hex_helper.config import RecapVisibilityOptions
+    from hex_helper.data.recap_history import RecapHistoryEntry
+    from hex_helper.ui.lookup_window import LookupWindow
+    from hex_helper.ui.match_recap_card import RecapVisibilitySettingsDialog
+
+    app = _qt_app()
+    d1 = _sample_data(tmp_path, with_splash=False, augment_count=4)
+    d2 = MatchRecapData(**{**d1.__dict__, "hero_id": "235", "hero_name": "赛娜", "game_id": 2002})
+    e1 = RecapHistoryEntry("g_2001", 2001, 2400, 1_733_100_000_000, d1)
+    e2 = RecapHistoryEntry("g_2002", 2002, 2400, 1_733_200_000_000, d2)
+
+    vis_events: list[RecapVisibilityOptions] = []
+    sel_events: list[str] = []
+    del_events: list[str] = []
+    cleared: list[bool] = []
+
+    dlg = MatchRecapDialog(
+        d2,
+        template="l02_endfield_slash",
+        visibility=RecapVisibilityOptions(),
+        history_entries=[e2, e1],
+        active_entry_id="g_2002",
+        open_custom_panel=True,
+        on_visibility_changed=vis_events.append,
+        on_select_history=sel_events.append,
+        on_delete_history=del_events.append,
+        on_clear_history=lambda: cleared.append(True),
+    )
+    try:
+        dlg.show()
+        app.processEvents()
+        assert dlg.custom_panel.isVisible() is True
+        dlg.visibility_editor.checkboxes["show_stats"].setChecked(False)
+        dlg.visibility_editor.player_id_edit.setText("阿岚定制")
+        dlg.visibility_editor.scale_3x_radio.setChecked(True)
+        app.processEvents()
+
+        assert vis_events
+        last_vis = vis_events[-1]
+        assert not last_vis.show_stats
+        assert last_vis.player_name_override == "阿岚定制"
+        assert last_vis.render_scale == 3
+        assert dlg.card_image.width() == 1160 * 3
+
+        # Switch to history panel and test select / delete / two-step clear
+        dlg.history_toggle_btn.click()
+        app.processEvents()
+        assert dlg.history_panel.isVisible() is True
+        assert dlg.custom_panel.isVisible() is False
+
+        dlg._handle_select_entry("g_2001")
+        assert sel_events == ["g_2001"]
+        assert dlg.data.hero_name == "莫德凯撒"
+
+        dlg._handle_delete_entry("g_2001")
+        assert del_events == ["g_2001"]
+
+        dlg.clear_history_btn.click()
+        assert dlg.cancel_clear_btn.isVisible() is True
+        dlg.clear_history_btn.click()
+        assert cleared == [True]
+    finally:
+        dlg.close()
+
+    # Settings dialog + LookupWindow gear button wiring
+    saved_cfg: list[tuple[str, RecapVisibilityOptions]] = []
+    sdlg = RecapVisibilitySettingsDialog(
+        template="p03_magazine_cover",
+        on_save=lambda t, v: saved_cfg.append((t, v)),
+    )
+    try:
+        sdlg.editor.checkboxes["show_combo_tag"].setChecked(False)
+        sdlg._handle_save()
+        assert saved_cfg and saved_cfg[0][0] == "p03_magazine_cover"
+        assert not saved_cfg[0][1].show_combo_tag
+    finally:
+        sdlg.close()
+
+    settings_hits: list[bool] = []
+    win = LookupWindow(AppConfig(), on_open_recap_settings=lambda: settings_hits.append(True))
+    try:
+        assert (win.recap_settings_btn.width(), win.recap_settings_btn.height()) == (24, 24)
+        win.recap_settings_btn.click()
+        assert settings_hits == [True]
+    finally:
+        win.close()

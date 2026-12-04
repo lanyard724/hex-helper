@@ -222,3 +222,85 @@ def test_controller_flywheel_filters_450_short_disabled_and_lcu_errors() -> None
     assert done.wait(timeout=3.0)
     assert len(submitted) == 1
     assert "flywheel_match" not in submitted[0]
+
+
+def test_controller_flywheel_syncs_first_prismatic_mode_and_lobby_prior_before_reset() -> None:
+    submitted: list[dict[str, Any]] = []
+    done = threading.Event()
+    gate = threading.Event()
+
+    class _DelayedLcu:
+        def get_match_history_game_detail(self, gid: int) -> dict[str, Any]:
+            assert gate.wait(timeout=2.0)
+            return _make_10p_lcu_game_detail(game_id=gid, queue_id=2400, duration_s=960)
+
+        def get_match_history_game_timeline(self, _gid: int) -> dict[str, Any]:
+            return _make_10p_lcu_timeline()
+
+    class _MockCloud:
+        def submit_match_telemetry(self, payload: dict[str, Any]) -> bool:
+            submitted.append(payload)
+            done.set()
+            return True
+
+    ctrl = _make_light_controller(telemetry_enabled=True, lcu=_DelayedLcu(), cloud_client=_MockCloud())
+    ctrl.cfg.data_band_mode = "blended"
+    ctrl._current_data_band_mode = lambda: str(ctrl.cfg.data_band_mode or "all")  # type: ignore[method-assign]
+    ctrl._match_is_first_prismatic = True
+
+    my_team = [
+        SimpleNamespace(
+            team="ORDER",
+            puuid=f"raw-secret-puuid-player-{i}",
+            summoner_name=f"SecretPlayerName_{i}",
+            hex_rating=3400 + i * 25,
+            is_unrated=False,
+            rank_prior=3100 + i * 20,
+            aram_wr=0.58 + i * 0.01,
+            aram_games=18,
+            kda=3.2,
+            hidden_history=False,
+        )
+        for i in range(1, 6)
+    ]
+    enemy_team = [
+        SimpleNamespace(
+            team="CHAOS",
+            puuid=f"raw-secret-puuid-player-{i}",
+            summoner_name=f"SecretPlayerName_{i}",
+            hex_rating=3200 + i * 15,
+            is_unrated=False,
+            rank_prior=2900 + i * 15,
+            aram_wr=0.52,
+            aram_games=14,
+            kda=2.5,
+            hidden_history=(i == 10),
+        )
+        for i in range(6, 11)
+    ]
+    ctrl._lobby_scout = SimpleNamespace(my_team=tuple(my_team), enemy_team=tuple(enemy_team))
+
+    assert ctrl._maybe_submit_match_telemetry(won=1, game_id=88099, queue_id=2400) is True
+    # Simulate synchronous post-match cleanup immediately after _maybe_submit_match_telemetry returns (app.py L8531)
+    ctrl._lobby_scout = None
+    gate.set()
+
+    assert done.wait(timeout=3.0)
+    assert len(submitted) == 1
+    rec = submitted[0]
+    assert rec["dataset_mode"] == "first-prismatic"
+    assert rec["is_first_prismatic"] is True
+    assert rec["data_band_mode"] == "blended"
+    assert rec["overlay_version"] == ""
+
+    fw = rec["flywheel_match"]
+    assert fw["dataset_mode"] == "first-prismatic"
+    prior = fw.get("lobby_prior")
+    assert isinstance(prior, dict)
+    assert prior["scouted_count"] == 10
+    assert prior["hidden_count"] == 1
+    assert len(prior["per_player_priors"]) == 10
+
+    serialized = json.dumps(rec, ensure_ascii=False)
+    assert "raw-secret-puuid-player" not in serialized
+    assert "SecretPlayerName_" not in serialized

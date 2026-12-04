@@ -131,6 +131,21 @@ def _empty_eog_snapshot(eog_source: str = "none") -> dict[str, Any]:
     return EogMatchSnapshot(eog_source=eog_source).to_dict()
 
 
+def _extract_local_player_name(payload: dict[str, Any] | None) -> str:
+    """Extract local summoner/Riot display name for offline recap cards only (never sent to cloud)."""
+    if not isinstance(payload, dict):
+        return ""
+    game_name = str(payload.get("riotIdGameName") or payload.get("gameName") or "").strip()
+    tag_line = str(payload.get("riotIdTagLine") or payload.get("tagLine") or "").strip()
+    if game_name and not game_name.lower().startswith("lcu_"):
+        return f"{game_name}#{tag_line}" if tag_line else game_name
+    for key in ("riotId", "summonerName", "displayName"):
+        raw = str(payload.get(key) or "").strip()
+        if raw and not raw.lower().startswith("lcu_"):
+            return raw
+    return ""
+
+
 def is_mayhem_session(session: dict[str, Any], force_all_modes: bool = False) -> tuple[int, str, bool]:
     """Extract (queue_id, game_mode, is_mayhem) from /lol-gameflow/v1/session payload."""
     game_data = session.get("gameData") or {}
@@ -246,6 +261,7 @@ class LcuClient:
         self.last_error: str = ""
         self._client: httpx.Client | None = None
         self._last_eog_game_id: int = 0
+        self._last_eog_player_name: str = ""
 
     def close(self) -> None:
         if self._client is not None:
@@ -302,6 +318,11 @@ class LcuClient:
         """Read-only GET of /lol-gameflow/v1/session."""
         raw = self._get_json("/lol-gameflow/v1/session")
         return raw if isinstance(raw, dict) else None
+
+    def get_current_summoner_display_name(self) -> str:
+        """Read-only GET of /lol-summoner/v1/current-summoner returning local display name (never sent to cloud)."""
+        raw = self._get_json("/lol-summoner/v1/current-summoner")
+        return _extract_local_player_name(raw if isinstance(raw, dict) else None)
 
     def get_gameflow_game_id(self) -> tuple[int, int]:
         """Read-only lookup of (game_id, queue_id) from /lol-gameflow/v1/session gameData."""
@@ -430,6 +451,9 @@ class LcuClient:
             local_champ_id = _safe_int(local_p.get("championId"), 0)
             local_puuid = str(local_p.get("puuid") or "").strip()
             local_summoner_id = _safe_int(local_p.get("summonerId"), 0)
+            eog_name = _extract_local_player_name(local_p)
+            if eog_name:
+                self._last_eog_player_name = eog_name
             stats = local_p.get("stats")
             if isinstance(stats, dict):
                 if "WIN" in stats:
