@@ -234,17 +234,64 @@ def trigger_install_zh_ocr_pack() -> tuple[bool, str]:
     return trigger_install_ocr_pack("zh-CN")
 
 
+_LEGACY_META_MARKERS = ("cc by-nc", "aramhex", "czgreat")
+
+
+def is_legacy_third_party_meta_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in _LEGACY_META_MARKERS)
+
+
+def is_legacy_third_party_dataset_dir(mode_dir: Path) -> bool:
+    """Return True if a cached/bundled dataset directory carries third-party NC metadata."""
+    meta_path = Path(mode_dir) / "meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        return is_legacy_third_party_meta_text(meta_path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return False
+
+
+def purge_legacy_third_party_datasets(datasets_dir: Path) -> int:
+    """Remove any cached legacy third-party dataset directories and stale index/etag files."""
+    root = Path(datasets_dir)
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for patch_dir in list(root.iterdir()):
+        if not patch_dir.is_dir():
+            continue
+        for mode_dir in list(patch_dir.iterdir()):
+            if not mode_dir.is_dir():
+                continue
+            if is_legacy_third_party_dataset_dir(mode_dir):
+                shutil.rmtree(mode_dir, ignore_errors=True)
+                removed += 1
+        try:
+            if patch_dir.is_dir() and not any(patch_dir.iterdir()):
+                patch_dir.rmdir()
+        except OSError:
+            pass
+
+    if removed > 0:
+        for top_name in ("index.json", "index.json.etag", "latest.json", "latest.json.etag"):
+            p = root / top_name
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+        logger.info("Purged %d legacy third-party cached dataset directories from %s", removed, root)
+    return removed
+
+
 def extract_bundled_seed_cache(
     data_dir: Path,
     *,
     seed_dir_override: Path | None = None,
 ) -> bool:
     """Copy bundled seed cache files into ``data_dir/cache`` without overwriting non-empty cache files."""
-    from hex_helper.data.dataset_sync import (
-        is_legacy_third_party_dataset_dir,
-        purge_legacy_third_party_datasets,
-    )
-
     cache_dir = Path(data_dir) / "cache"
     purge_legacy_third_party_datasets(cache_dir / "datasets")
 
