@@ -608,7 +608,7 @@ def test_setup_wizard_dialog_rescan_manual_lol_and_save(
         items=[
             PreflightItem("vcredist", "VC++ x64 运行库", True, "OK"),
             PreflightItem("winrt_ocr", "Windows 中文 OCR 引擎", False, "未安装", "补装中文 OCR"),
-            PreflightItem("seed_data", "26.23 离线数据缓存", True, "OK"),
+            PreflightItem("seed_data", "离线数据缓存", True, "OK"),
             PreflightItem("lol_path", "英雄联盟客户端路径", False, "未检测到", "手动选择", critical=False),
         ],
         lol_install=None,
@@ -637,7 +637,7 @@ def test_setup_wizard_dialog_rescan_manual_lol_and_save(
         items=[
             PreflightItem("vcredist", "VC++ x64 运行库", True, "OK"),
             PreflightItem("winrt_ocr", "Windows 中文 OCR 引擎", True, "就绪"),
-            PreflightItem("seed_data", "26.23 离线数据缓存", True, "OK"),
+            PreflightItem("seed_data", "离线数据缓存", True, "OK"),
             PreflightItem("lol_path", "英雄联盟客户端路径", True, f"已定位: {valid_lol}", critical=False),
         ],
         lol_install=rescanned_lol,

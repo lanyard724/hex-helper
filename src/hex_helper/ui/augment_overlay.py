@@ -30,6 +30,7 @@ class AugmentBadgeRenderItem:
     destiny_warning: str = ""
     ai_recommended: bool = False
     ai_downgraded_local_best: bool = False
+    short_reason: str = ""
 
 
 def _compact_sample_text(score: AugmentScore) -> str:
@@ -135,12 +136,20 @@ class _SingleBadgeCard(QFrame):
                 f"font-weight: bold; font-size: {t_fs};"
             )
         else:
+            is_downgraded = bool(u is not None and getattr(u, "tier_downgraded", False))
+            tier_sym = f"{item.score.tier}↓" if is_downgraded else item.score.tier
             if item.is_best:
-                tier_text = f"◈{item.score.tier}首选" if ultra_compact else f"◈ {item.score.tier} 首选"
+                tier_text = f"◈{tier_sym}首选" if ultra_compact else f"◈ {tier_sym} 首选"
             else:
-                tier_text = item.score.tier
+                tier_text = tier_sym
             t_lbl = QLabel(tier_text)
-            t_qss = tier_badge_qss(item.score.tier)
+            if is_downgraded:
+                t_qss = (
+                    "background-color: rgba(68, 28, 18, 225); border: 1px solid #F59E0B; "
+                    "border-radius: 2px; padding: 1px 6px; color: #FDE68A; font-weight: bold; font-size: 12px;"
+                )
+            else:
+                t_qss = tier_badge_qss(item.score.tier)
             if ultra_compact:
                 t_qss = f"{t_qss} padding: 1px 2px; font-size: 9px;"
             elif compact:
@@ -285,6 +294,8 @@ class _SingleBadgeCard(QFrame):
                 sr_prefix, sr_bg, sr_bd, sr_fg = "▽ ", "rgba(58, 40, 10, 210)", "#D97706", "#FDE68A"
             elif u.shift_kind == "gamble":
                 sr_prefix, sr_bg, sr_bd, sr_fg = "◈ ", "rgba(56, 36, 8, 210)", "#F59E0B", "#FDE68A"
+            elif u.shift_kind == "info":
+                sr_prefix, sr_bg, sr_bd, sr_fg = "◇ ", "rgba(20, 30, 44, 210)", "rgba(200, 170, 110, 120)", "#E2D5B5"
             else:
                 sr_prefix, sr_bg, sr_bd, sr_fg = "◈ ", "rgba(8, 42, 54, 210)", "#0AC8B9", "#A5F3FC"
             sr_lbl = QLabel(f"{sr_prefix}{u.shift_reason}")
@@ -307,6 +318,25 @@ class _SingleBadgeCard(QFrame):
             u_lbl = QLabel("◇ 识别待确认 · 按 F2 重扫")
             u_lbl.setStyleSheet("border: none; background: transparent; color: #FDBA74; font-size: 11px;")
             lay.addWidget(u_lbl)
+        elif (getattr(item, "short_reason", "") or "").strip():
+            sr_txt = str(item.short_reason or "").strip()
+            r_pt = 9 if compact else 10
+            box_w = max(48, card_w - 2 * h_pad - 4)
+            avail_w = max(40, box_w - 16)
+            r_lbl = QLabel()
+            r_lbl.setObjectName("ShortReasonFooter")
+            r_lbl.setWordWrap(False)
+            r_lbl.setMinimumWidth(0)
+            r_lbl.setMaximumWidth(box_w)
+            r_lbl.setStyleSheet(
+                f"background-color: rgba(15, 23, 42, 195); border: 1px solid rgba(200, 170, 110, 110); "
+                f"border-radius: 2px; padding: 2px 5px; color: #CBD5E1; font-size: {r_pt}px;"
+            )
+            r_lbl.ensurePolished()
+            elided = r_lbl.fontMetrics().elidedText(f"◈ {sr_txt}", Qt.TextElideMode.ElideRight, avail_w)
+            r_lbl.setText(elided)
+            r_lbl.setToolTip(sr_txt)
+            lay.addWidget(r_lbl)
 
         if self._is_best and animate_sheen:
             anim = QVariantAnimation(self)
@@ -447,12 +477,14 @@ class AugmentBadgesOverlay(QWidget):
                     it.is_transmute,
                     bool(it.ai_recommended),
                     bool(it.ai_downgraded_local_best),
+                    str(getattr(it, "short_reason", "") or ""),
                     (
                         round(it.unified.final_hex_score, 1),
                         it.unified.shift_kind,
                         it.unified.shift_label,
                         it.unified.shift_reason,
                         it.unified.overridden_by_combo,
+                        bool(getattr(it.unified, "tier_downgraded", False)),
                     )
                     if it.unified is not None
                     else None,

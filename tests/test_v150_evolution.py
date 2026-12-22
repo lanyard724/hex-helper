@@ -734,7 +734,7 @@ def test_ws4_unified_profile_axes_reconcile_gamble_discount_and_4011(tmp_path: P
     axes_map = combos_json["augment_axes"]
     assert axes_map["1004"] == ["HASTE_LOOP"]
     assert "UTILITY_SUSTAIN" in axes_map["3121"] and "SHIELD_HEAL" not in axes_map["3121"]
-    assert axes_map["3116"] == ["MOBILITY_DASH"]
+    assert axes_map["3116"] == ["AUTO_ONHIT", "AP_SPELL"]
     assert axes_map["2077"] == ["TANK_HP"]
 
     # 3. reconcile_match_build_plan_with_trace: empty-lock no false override & >=800G component lock protection
@@ -836,11 +836,12 @@ def test_ws4_unified_profile_axes_reconcile_gamble_discount_and_4011(tmp_path: P
     dec_1353 = next(d for d in ranked if d.slot_index == 0)
     assert dec_1353.combo_shift == pytest.approx(-8.5)  # Single calibrated discount, NOT doubled!
 
-    # 5. 4011 花晓之剑 in special_augment_builds.json["3163"] AND DataStore.get_item_info fallback
+    # 5. 4011 花晓之剑 removed from 3163 general pool in v1.70 blind audit (enchanter trap), while DataStore.get_item_info fallback stays valid
     sp_json = json.loads((REPO_ROOT / "src" / "hex_helper" / "assets" / "special_augment_builds.json").read_text(encoding="utf-8"))
     entry_3163 = next(e for e in sp_json["archetypes"] if str(e.get("id")) == "3163")
     pool_3163 = [str(x) for x in (entry_3163.get("core_items") or [])] + [str(x) for x in (entry_3163.get("force_items") or [])]
-    assert "4011" in pool_3163
+    assert "4011" not in pool_3163
+    assert "6617" in pool_3163
     info_4011 = store.get_item_info("4011")
     assert info_4011.category == "complete_equipment"
 
@@ -1047,8 +1048,8 @@ def test_ws9_match_recap_card_v2_and_commercial_zero_devlab_isolation(
     assert "#FF5A1F" not in recap_src.upper()
     assert "#101113" not in recap_src.upper()
 
-    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.5.8 version
-    assert edition_mod.APP_VERSION == "1.5.8"
+    # 2. Commercial edition ZERO static DevLab imports across ALL non-devlab source files & formal v1.6.3.1 version
+    assert edition_mod.APP_VERSION == "1.7.1.2"
     src_root = REPO_ROOT / "src" / "hex_helper"
     for py_file in src_root.rglob("*.py"):
         if "devlab" in py_file.relative_to(src_root).parts:

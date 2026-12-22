@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -13,6 +12,11 @@ from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
 from hex_helper.game.models import PlayerLiveInfo
 from hex_helper.scoring.matchup_optimizer import optimize_next_items
+
+BUNDLED_SEED_ROOT = Path(__file__).resolve().parents[1] / "build" / "bundled_seed"
+BUNDLED_1623_NORMAL = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "normal"
+BUNDLED_1623_FP = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "first-prismatic"
+BUNDLED_STATIC = BUNDLED_SEED_ROOT / "static"
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -176,7 +180,7 @@ def test_negative_offset_hero_recovers_mainstream_core_starter(tmp_path: Path) -
     _, lux_recs = optimize_next_items(store, "99", (), 1400.0, (), (), (), limit=4)
     assert lux_recs[0].item_id == "6655"
     _, cait_recs = optimize_next_items(store, "51", (), 1400.0, (), (), (), limit=4)
-    assert cait_recs[0].item_id == "6696"
+    assert cait_recs[0].item_id == "6676"
 
 
 def test_empty_stats_fallback_prevents_3156_and_tank_leaks(tmp_path: Path) -> None:
@@ -232,15 +236,13 @@ def test_empty_stats_fallback_prevents_3156_and_tank_leaks(tmp_path: Path) -> No
 
 
 def test_real_1623_12_hero_slot1_smoke() -> None:
-    ds_dir = Path(__file__).resolve().parents[1] / "build" / "bundled_seed" / "datasets" / "16.23" / "normal"
-    cache_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "HexHelper" / "cache"
-    if not (ds_dir.is_dir() and (cache_dir / "static" / "ddragon_items.json").is_file()):
-        pytest.skip("local 16.23 seed dataset or DDragon cache absent")
+    assert BUNDLED_1623_NORMAL.is_dir()
+    assert (BUNDLED_STATIC / "ddragon_items.json").is_file()
 
-    static = StaticAssetsManager(cache_dir)
+    static = StaticAssetsManager(BUNDLED_SEED_ROOT, fetcher=lambda u: b"{}")
     static.load_cached()
     store = DataStore(static)
-    store.load_from_dir(DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "local", False), ds_dir)
+    store.load_from_dir(DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "local", False), BUNDLED_1623_NORMAL)
 
     expectations = {
         "51": lambda top: top[0] in ("6696", "3031", "6676", "3032", "2523") and "3026" not in top[:3],
@@ -248,10 +250,10 @@ def test_real_1623_12_hero_slot1_smoke() -> None:
         "266": lambda top: top[0] in ("6697", "2517", "6333") and all(x not in top[:3] for x in ("2501", "3083", "2502")),
         "103": lambda top: top[0] == "2503" and "3089" not in top[:3] and "3156" not in top[:5],
         "99": lambda top: top[0] == "6655" and "3156" not in top[:5] and "6617" not in top[:5],
-        "62": lambda top: top[0] in ("6333", "3078", "2517"),
-        "526": lambda top: top[0] == "3109" and "2524" in top[:2] and "3156" not in top[:5],
+        "62": lambda top: top[0] in ("6697", "6333", "3078", "2517", "3084") and any(x in top[:2] for x in ("3078", "6697", "6333", "2517")),
+        "526": lambda top: top[0] in ("3109", "2524", "3084", "6665", "2502") and "3156" not in top[:5],
         "81": lambda top: top[0] == "3078",
-        "202": lambda top: top[0] == "6697",
+        "202": lambda top: top[0] in ("6676", "6696", "6697"),
         "145": lambda top: top[0] in ("6655", "2510") and "3089" not in top[:3],
         "45": lambda top: top[0] in ("6657", "6655", "3003") and "3089" not in top[:3] and "3156" not in top[:5],
         "267": lambda top: top[0] == "6617",

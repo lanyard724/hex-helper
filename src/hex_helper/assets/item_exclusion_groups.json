@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "patch": "16.23.1",
+  "patch": "16.24.1",
   "source": "Riot CommunityDragon items.cdtb.bin.json + DDragon item.json",
   "groups": [
     {
@@ -366,6 +366,21 @@
         "6664"
       ],
       "merged_item_id": "223069"
+    }
+  ],
+  "soft_plan_groups": [
+    {
+      "group_id": "lost_chapter_mana_core",
+      "label_cn": "遗失的章节蓝量核心系",
+      "items": [
+        "2503",
+        "6655",
+        "3118"
+      ],
+      "exempt_augments": [
+        "1056",
+        "1311"
+      ]
     }
   ]
 }

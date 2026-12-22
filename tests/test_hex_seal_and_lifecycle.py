@@ -259,7 +259,18 @@ def test_preview_dialog_snooze_and_dual_track_recharge_ceremony(qapp: QApplicati
         rdlg.close()
 
 
-def test_commercial_surfaces_no_crimson_for_dormant_and_clean_recap_png(qapp: QApplication) -> None:
+def test_commercial_surfaces_no_crimson_for_dormant_and_clean_recap_png(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hex_helper.ui.champ_select_ui as cs_mod
+    import hex_helper.ui.edge_drawer as drawer_mod
+    import hex_helper.ui.lookup_window as lw_mod
+    import hex_helper.ui.recap_dialog as recap_mod
+
+    monkeypatch.setattr(lw_mod, "PAYMENT_AND_REG_SUSPENDED", False)
+    monkeypatch.setattr(drawer_mod, "PAYMENT_AND_REG_SUSPENDED", False)
+    monkeypatch.setattr(cs_mod, "PAYMENT_AND_REG_SUSPENDED", False)
+    monkeypatch.setattr(recap_mod, "PAYMENT_AND_REG_SUSPENDED", False)
     prev_ed = edition_mod._COMPILED_EDITION
     try:
         edition_mod._COMPILED_EDITION = "commercial"

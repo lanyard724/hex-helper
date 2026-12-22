@@ -749,10 +749,10 @@ def test_commercial_default_coach_tier_auto_and_explicit_overrides(monkeypatch) 
     assert AppConfig.from_dict({"coach_tier": "auto"}).coach_tier == "auto"
 
     monkeypatch.setenv("HEX_EDITION", "commercial")
-    assert _default_coach_tier() == "auto"
-    assert AppConfig().coach_tier == "auto"
-    assert AppConfig.from_dict({}).coach_tier == "auto"
-    assert AppConfig.from_dict({"coach_tier": "invalid_tier"}).coach_tier == "auto"
+    assert _default_coach_tier() == "a"
+    assert AppConfig().coach_tier == "a"
+    assert AppConfig.from_dict({}).coach_tier == "a"
+    assert AppConfig.from_dict({"coach_tier": "invalid_tier"}).coach_tier == "a"
     assert AppConfig.from_dict({"coach_tier": "a"}).coach_tier == "a"
     assert AppConfig.from_dict({"coach_tier": "B"}).coach_tier == "b"
     assert AppConfig.from_dict({"coach_tier": "AUTO"}).coach_tier == "auto"
@@ -875,3 +875,108 @@ def test_camille_request_payload_shrinks_at_least_25_percent_and_prompt_compress
     assert len(COACH_SYSTEM_INSTRUCTION) <= int(1835 * 0.65)
     assert "opening_brief" in COACH_SYSTEM_INSTRUCTION
     assert "game_start" in COACH_SYSTEM_INSTRUCTION
+
+
+def test_v159_warmup_req_meta_snapshot_and_telemetry(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from hex_helper.app import GameState, HexHelperController, HexStateMachine
+    from hex_helper.config import AppConfig
+    from hex_helper.game.models import LiveMatchSnapshot, PlayerLiveInfo
+    from hex_helper.scoring.matchup_optimizer import DynamicItemRec, NextBuyPlan
+
+    store = _make_store(tmp_path)
+    ctl = object.__new__(HexHelperController)
+    ctl._commercial = False
+    ctl._service_locked = False
+    ctl._force_update_required = False
+    ctl._cloud_ai_cutoff = False
+    ctl._devlab_active = False
+    ctl._overlays_hidden_by_user = True
+    ctl._combo_hidden_by_user = True
+    ctl._latest_advice = None
+    ctl._last_combo_verdict = None
+    ctl._last_combo_plan = None
+    ctl._last_threat = None
+    ctl._last_dyn_recs = []
+    ctl._lobby_scout = None
+    ctl._last_coach_req_meta = {}
+    ctl._coach_request_lane_map = {}
+    ctl._coach_request_dispatched_mono = {}
+    ctl._last_warmup_dispatched_mono = 0.0
+    ctl._last_warmup_dispatched_enemy_sig = ""
+    ctl._last_warmup_dispatched_items_sig = None
+    ctl._last_warmup_dispatched_gold = 0.0
+    ctl._last_warmup_dispatched_locked_cost = 0
+    ctl._last_warmup_advice_mono = 0.0
+    ctl._last_warmup_advice_enemy_sig = ""
+    ctl._last_warmup_advice_items_sig = None
+    ctl._last_warmup_advice_gold = 0.0
+    ctl._last_warmup_advice_locked_cost = 0
+    ctl._best_ai_highlight = ""
+    ctl.ai_calls_this_match = 0
+    ctl.cfg = AppConfig()
+    ctl.cfg.bridge_enabled = True
+    ctl.cfg.coach_mode = "antigravity"
+    ctl.store = store
+    ctl.sm = HexStateMachine(store=store)
+    ctl.sm.state = GameState.IN_GAME
+    ctl.sm.current_hero_id = "164"
+    ctl.sm.locked_next_item = "3078"
+    ctl._last_next_plan = NextBuyPlan(
+        DynamicItemRec("3078", "三相之力", 3333, False, 1450, 9.0, 0.54, 1000, (), ()),
+        1450,
+        False,
+        150,
+        "",
+        ("三相之力",),
+        ("3078",),
+    )
+    me = PlayerLiveInfo("me", "卡蜜尔", "Camille", "ORDER", False, 9, 3, 1, 2, ("3044", "1036"))
+    enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 9, 2, 1, 1, ("3071",))
+    ctl._last_live = LiveMatchSnapshot(300.0, me, (me,), (enemy,), 1300.0)
+    ctl._current_my_stats = lambda: {}  # type: ignore[method-assign]
+    ctl._current_game_time_s = lambda: 300.0  # type: ignore[method-assign]
+    ctl._current_data_band_mode = lambda: "all"  # type: ignore[method-assign]
+    ctl._is_any_coach_online = lambda: True  # type: ignore[method-assign]
+    ctl._is_full_locked = lambda: False  # type: ignore[method-assign]
+    ctl._cancel_death_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_augment_remove_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_inflight_picker_coach = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_game_start_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._set_combo_overlay_plan = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._reconcile_advice = lambda *_a, **_kw: ("", [], None)  # type: ignore[method-assign]
+    ctl._build_local_engine_top_items_payload = lambda *_a, **_kw: []  # type: ignore[method-assign]
+    ctl._refresh_drawer_view = lambda: None  # type: ignore[method-assign]
+    ctl._save_match_state = lambda: None  # type: ignore[method-assign]
+    ctl.edge_drawer = SimpleNamespace(
+        set_coach_pending=lambda *_a, **_kw: None,
+        set_coach_error=lambda *_a, **_kw: None,
+        set_coach_advice=lambda *_a, **_kw: None,
+        set_committed_plan=lambda *_a, **_kw: None,
+        get_gw_override_mode=lambda: "auto",
+    )  # type: ignore[assignment]
+    ctl.lookup_window = SimpleNamespace(
+        set_coach_advice=lambda *_a, **_kw: None,
+        append_coach_history=lambda *_a, **_kw: None,
+    )  # type: ignore[assignment]
+    ctl.bridge = SimpleNamespace(
+        is_coach_online=lambda: True,
+        publish_request=lambda _req: None,
+    )  # type: ignore[assignment]
+    ctl.gemini_coach = None
+    monkeypatch.setattr(HexHelperController, "_is_direct_gemini_active", lambda self: False)
+
+    req = ctl.trigger_coach_request("pre_death_warmup")
+    assert req is not None
+    meta = ctl._last_coach_req_meta[req.request_id]
+    assert meta["warmup_items_sig"] == ("1036", "3044")
+    assert meta["warmup_gold"] == 1300.0
+    assert meta["warmup_locked_cost"] == 1450
+    assert ctl._last_warmup_dispatched_items_sig == ("1036", "3044")
+    assert ctl._last_warmup_dispatched_gold == 1300.0
+    assert ctl._last_warmup_dispatched_locked_cost == 1450
+
+    ctl._on_coach_advice(CoachAdvicePayload(request_id=req.request_id, tactical_summary="预热完成"), 80)
+    assert ctl._last_warmup_advice_items_sig == ("1036", "3044")
+    assert ctl._last_warmup_advice_gold == 1300.0
+    assert ctl._last_warmup_advice_locked_cost == 1450

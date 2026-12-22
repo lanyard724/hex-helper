@@ -11,7 +11,7 @@ from typing import Callable
 
 import httpx
 
-from hex_helper.data.aramhex_sync import atomic_write_bytes, http_get_bytes, http_get_cached
+from hex_helper.data.dataset_sync import atomic_write_bytes, http_get_bytes, http_get_cached
 from hex_helper.data.provider import ItemStaticInfo
 
 logger = logging.getLogger(__name__)
@@ -137,13 +137,17 @@ class StaticAssetsManager:
         self._icon_fail_until: dict[tuple[str, str], float] = {}
         self._icon_404_until: dict[tuple[str, str], float] = {}
         self._url_404_until: dict[str, float] = {}
-        self._ddragon_version: str = "16.23.1"
+        self._ddragon_version: str = "16.24.1"
         self._fetcher = fetcher or self._pooled_fetch
 
         self.items: dict[str, ItemStaticInfo] = {}
         self.hero_aliases: dict[str, str] = {}  # hero_id -> English alias e.g. "Jinx"
         self.hero_cn_names: dict[str, str] = {}  # hero_id -> CN name e.g. "金克丝"
         self.hero_titles: dict[str, str] = {}
+        self.hero_roles: dict[str, tuple[str, ...]] = {}
+        self.hero_defense: dict[str, int] = {}
+        self.hero_attack: dict[str, int] = {}
+        self.hero_magic: dict[str, int] = {}
         self.augment_icon_urls: dict[str, str] = {}  # augment_id -> CDragon PNG URL
         self.spell_names: dict[str, str] = {k: v[0] for k, v in FALLBACK_SPELLS.items()}
         self.spell_keys: dict[str, str] = {k: v[1] for k, v in FALLBACK_SPELLS.items()}
@@ -290,7 +294,7 @@ class StaticAssetsManager:
         if progress_cb:
             progress_cb("同步 DDragon 装备属性与国服英雄静态库...")
 
-        dd_ver = self._ddragon_version or "16.23.1"
+        dd_ver = self._ddragon_version or "16.24.1"
         versions = self._fetch_from_mirror_or_url(DDRAGON_VERSIONS_URL, "ddragon_versions.json")
         if isinstance(versions, list) and versions:
             dd_ver = str(versions[0])
@@ -381,6 +385,8 @@ class StaticAssetsManager:
         if not isinstance(raw, dict):
             return
         for h in raw.get("hero", []):
+            if not isinstance(h, dict):
+                continue
             hid = str(h.get("heroId", "")).strip()
             if not hid:
                 continue
@@ -394,6 +400,17 @@ class StaticAssetsManager:
                 self.hero_cn_names[hid] = cn_name
             if cn_title:
                 self.hero_titles[hid] = cn_title
+            raw_roles = h.get("roles")
+            if isinstance(raw_roles, (list, tuple)):
+                roles = tuple(str(r).strip().lower() for r in raw_roles if str(r).strip())
+                if roles:
+                    self.hero_roles[hid] = roles
+            if h.get("defense") is not None and str(h.get("defense")).strip() != "":
+                self.hero_defense[hid] = _parse_non_neg_int(h.get("defense"))
+            if h.get("attack") is not None and str(h.get("attack")).strip() != "":
+                self.hero_attack[hid] = _parse_non_neg_int(h.get("attack"))
+            if h.get("magic") is not None and str(h.get("magic")).strip() != "":
+                self.hero_magic[hid] = _parse_non_neg_int(h.get("magic"))
 
     def _parse_cdragon_augments(self, raw: dict | list | None) -> None:
         if not isinstance(raw, list):
@@ -488,7 +505,7 @@ class StaticAssetsManager:
             base_id = safe_key[2:] if (len(safe_key) == 6 and safe_key[:2] in ("12", "22", "77")) else ""
             if base_id:
                 _append_unique(f"{TENCENT_IMG_BASE}/item/{base_id}.png")
-            dd_ver = self._ddragon_version or "16.23.1"
+            dd_ver = self._ddragon_version or "16.24.1"
             _append_unique(DDRAGON_ITEM_ICON_TMPL.format(ver=dd_ver, item_id=safe_key))
             if base_id:
                 _append_unique(DDRAGON_ITEM_ICON_TMPL.format(ver=dd_ver, item_id=base_id))

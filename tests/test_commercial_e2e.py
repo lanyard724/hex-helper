@@ -101,7 +101,7 @@ class _ScriptedCloudGateway:
         tier: str = "a",
         *,
         tier_a_model: str = "deepseek-flash",
-        tier_b_model: str = "gemini-4-hydrogen",
+        tier_b_model: str = "gemini-helium",
         system_instruction_override: str = "",
     ):
         from hex_server.billing import compute_billable_tokens
@@ -247,7 +247,7 @@ def test_commercial_config_defaults_and_sanitization(tmp_path: Path, monkeypatch
     assert cfg.proxy_url == ""
     assert cfg.bridge_enabled is False
     assert cfg.coach_mode == "cloud"
-    assert cfg.coach_tier == "auto"
+    assert cfg.coach_tier == "a"
     assert cfg.first_run_completed is False
     assert cfg.lol_install_dir == ""
     assert cfg.resolved_cloud_api_base() == "https://cloud.hexhelper.cn"
@@ -438,10 +438,12 @@ def test_edge_drawer_commercial_ab_toggle_and_cutoff_banner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from PySide6.QtCore import Qt
+    import hex_helper.ui.edge_drawer as edge_drawer_mod
     from hex_helper.ui.edge_drawer import EdgeBuildDrawer
 
     app = _qt_app()
     monkeypatch.setenv("HEX_EDITION", "commercial")
+    monkeypatch.setattr(edge_drawer_mod, "PAYMENT_AND_REG_SUSPENDED", False)
 
     tiers: list[str] = []
     recharges: list[bool] = []
@@ -497,7 +499,7 @@ def test_commercial_e2e_server_ab_grounding_402_cutoff_qr_recharge_and_mirror(
 ) -> None:
     from hex_helper.cloud.client import CloudCoachError, CloudGatewayClient
     from hex_helper.cloud.session_store import DpapiSessionStore
-    from hex_helper.data.aramhex_sync import AramHexSyncer
+    from hex_helper.data.dataset_sync import DatasetSyncer
     from hex_helper.data.static_assets import StaticAssetsManager
     from hex_helper.ui.account_dialogs import LoginRegisterDialog, RechargeDialog
     from hex_server.routers.orders import settle_order_paid
@@ -520,7 +522,7 @@ def test_commercial_e2e_server_ab_grounding_402_cutoff_qr_recharge_and_mirror(
             return r.content
 
         cache_dir = tmp_path / "sync_cache"
-        syncer = AramHexSyncer(
+        syncer = DatasetSyncer(
             cache_dir,
             proxy_url="",
             base_url="http://cloud.test/v1/updates/dataset",
@@ -781,8 +783,8 @@ def test_commercial_e2e_server_ab_grounding_402_cutoff_qr_recharge_and_mirror(
             assert ctrl._cloud_ai_cutoff is True
             assert ctrl.edge_drawer.cutoff_banner.isHidden() is False
 
-            # LoginRegisterDialog smoke test
-            login_dlg = LoginRegisterDialog(ctrl.cloud_client)
+            # LoginRegisterDialog smoke test (with registration open)
+            login_dlg = LoginRegisterDialog(ctrl.cloud_client, registration_suspended=False)
             login_dlg.set_mode("register")
             assert login_dlg.confirm_password_edit.isHidden() is False
             login_dlg.set_mode("login")
@@ -1406,11 +1408,13 @@ def test_modal_parent_minimized_retried_401_clear_and_cutoff_clears_augment_shim
             )
             ctrl.edge_drawer._coach_online = True
             ctrl.edge_drawer.set_coach_pending(True, "推演中")
+            ctrl._picker_coach_pending_req_id = "req-cutoff-test"
             ctrl._render_augment_badges(ctrl.sm.active_cards)
             assert ctrl.augment_overlay._coach_banner_shimmer is not None
             assert ctrl.augment_overlay._coach_banner_shimmer.is_active() is True
 
             ctrl._on_cloud_cutoff("INSUFFICIENT_CREDITS", "余额不足 · AI 已暂停", {"cutoff_policy": "ai_only"})
+            assert ctrl._picker_coach_pending_req_id == ""
             assert ctrl.augment_overlay._coach_banner_shimmer is None
             assert ctrl.augment_overlay._coach_banner is None
         finally:
@@ -1905,7 +1909,7 @@ def test_live_uvicorn_full_commercial_e2e_lifecycle(
             assert [it.item_id for it in adv_a.next_items] == ["3083", "3089"]
             assert gateway.calls[-1]["tier"] == "a"
 
-            # 4. Tier B (gemini-4-hydrogen) advise -> exact half-price 5.4 / 27.0 credits/1K deducted from SAME wallet
+            # 4. Tier B (gemini-helium) advise -> exact half-price 5.4 / 27.0 credits/1K deducted from SAME wallet
             req_b1 = CoachRequestPayload(
                 request_id="live-e2e-b-1",
                 trigger_reason="death_enemy_build_changed",
@@ -1920,7 +1924,7 @@ def test_live_uvicorn_full_commercial_e2e_lifecycle(
             )
             adv_b, stats_b = ctrl.cloud_client.advise(req_b1, store, tier="b")
             assert stats_b.tier == "b"
-            assert stats_b.model == "gemini-4-hydrogen"
+            assert stats_b.model == "gemini-helium"
             assert stats_b.cost_credits == 37.8
             assert stats_b.balance_credits == 9954.2
             assert adv_b.build_path == []
@@ -2607,9 +2611,9 @@ def test_signup_bonus_dialog_and_registration_flow(tmp_path: Path, monkeypatch) 
     assert "100 积分" in bonus_dlg.body_lbl.text()
     bonus_dlg.close()
 
-    # 3. LoginRegisterDialog mode visibility + explicit & fallback bonus extraction
+    # 3. LoginRegisterDialog mode visibility + explicit & fallback bonus extraction (with registration open)
     cloud = CloudGatewayClient(base_url="http://127.0.0.1:18080", session_store=DpapiSessionStore(tmp_path / "sess.bin"))
-    dlg = LoginRegisterDialog(cloud, initial_mode="login")
+    dlg = LoginRegisterDialog(cloud, initial_mode="login", registration_suspended=False)
     assert dlg.register_bonus_hint_lbl.isHidden() is True
     dlg.set_mode("register")
     assert dlg.register_bonus_hint_lbl.isHidden() is False

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from hex_helper.data.aramhex_sync import AramHexSyncer, sha256_bytes
+from hex_helper.data.dataset_sync import DatasetSyncer, sha256_bytes
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
 
@@ -120,7 +120,7 @@ def test_sync_sha256_skip_and_store_load(tmp_path: Path):
         calls.append(url)
         return remote[url]
 
-    syncer = AramHexSyncer(cache_dir=tmp_path, base_url="https://mock.test", fetcher=fetcher)
+    syncer = DatasetSyncer(cache_dir=tmp_path, base_url="https://mock.test", fetcher=fetcher)
     desc, local_dir = syncer.sync_dataset("latest", "normal")
     assert desc.patch == "16.23"
     assert (local_dir / "heroes.json").exists()
@@ -150,7 +150,7 @@ def test_sync_sha256_skip_and_store_load(tmp_path: Path):
 def test_sync_rejects_corrupted_sha256(tmp_path: Path):
     remote = _make_mock_remote()
     remote["https://mock.test/patches/16.23/normal/heroes.json"] = b'{"tampered": true}'
-    syncer = AramHexSyncer(cache_dir=tmp_path, base_url="https://mock.test", fetcher=lambda u: remote[u])
+    syncer = DatasetSyncer(cache_dir=tmp_path, base_url="https://mock.test", fetcher=lambda u: remote[u])
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         syncer.sync_dataset("latest", "normal")
     assert not (tmp_path / "datasets" / "16.23" / "normal" / "heroes.json").exists()

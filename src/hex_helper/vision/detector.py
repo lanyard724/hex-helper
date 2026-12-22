@@ -14,6 +14,7 @@ from hex_helper.config import NormalizedRect
 from hex_helper.data.locale_pack import get_stat_anvil_cues, normalize_client_locale, t2s_normalize
 from hex_helper.data.provider import AugmentInfo
 from hex_helper.vision.capture import WindowRect
+from hex_helper.vision.card_layout_locator import RerollTransitionGuard, locate_augment_card_boxes
 from hex_helper.vision.matcher import AugmentMatcher, MatchResult, normalize_ocr_text
 from hex_helper.vision.ocr_winrt import OcrLine, WinRtOcrEngine
 
@@ -319,7 +320,8 @@ def stitch_same_row_colon_lines(
                     same_row_frag = cy_delta <= 14.0 or cy_delta <= 0.45 * max(a.h, b.h)
                     if not same_row_frag or gap > 42.0:
                         continue
-                    if not normalize_ocr_text(ta) or not normalize_ocr_text(tb):
+                    tb_is_bang = ("!" in tb or "！" in tb) and not tb.strip("!！ ")
+                    if not normalize_ocr_text(ta) or (not normalize_ocr_text(tb) and not tb_is_bang):
                         continue
                     merged_txt = ta + tb
                     _ma, score_a = _cached_score(ta)
@@ -440,6 +442,13 @@ class AugmentPickerDetector:
         self.recovery_failed_slot_count: int = 0
         self.false_reroll_suppressed_count: int = 0
 
+        self._reroll_guard = RerollTransitionGuard()
+        self._last_layout_locator_diag: dict[str, Any] = {}
+
+    @property
+    def last_layout_locator_diag(self) -> dict[str, Any]:
+        return dict(self._last_layout_locator_diag)
+
     def set_client_locale(self, locale: str) -> None:
         self.client_locale = normalize_client_locale(locale)
 
@@ -450,6 +459,8 @@ class AugmentPickerDetector:
         self._locked_cards = ()
         self._missing_frames = 0
         self._subset_drop_frames = 0
+        self._reroll_guard.reset()
+        self._last_layout_locator_diag = {}
 
     def reset_match_metrics(self) -> None:
         self.partial_open_count = 0
@@ -554,6 +565,18 @@ class AugmentPickerDetector:
                 if valid_sides:
                     best_side = max(valid_sides, key=lambda item: max(item[1].values()))
                     return best_side
+        if rarity_hint is None and (sx1 - sx0) < 120 and card_w > 0:
+            line_cx_card = (tl - cl) + int(round(line.cx))
+            wx0 = max(0, line_cx_card - 64)
+            wx1 = min(card_w, line_cx_card + 64)
+            if (wx1 - wx0) > (sx1 - sx0):
+                w_hint, w_ratios = estimate_slot_rarity_with_ratios(
+                    card_crop[by_top:by_bot, wx0:wx1],
+                    exclude_rects=exclude_rects,
+                    strip_origin=(game_left + cl + wx0, game_top + ct + by_top),
+                )
+                if w_hint is not None:
+                    return w_hint, w_ratios
         return rarity_hint, rarity_ratios
 
     def _match_line_with_diag(
@@ -1484,6 +1507,8 @@ class AugmentPickerDetector:
         force: bool = False,
         capture_ms: float | None = None,
         capture_crops: bool = False,
+        *,
+        is_default_roi: bool = False,
     ) -> PickerDetectionResult:
         fh, fw = frame_bgr.shape[:2]
         cl, ct, cr, cb = self.card_band_roi.to_pixels(fw, fh)
@@ -1518,12 +1543,39 @@ class AugmentPickerDetector:
         card_crop = frame_bgr[ct:cb, cl:cr]
         title_crop = frame_bgr[tt:tb, tl:tr]
         if card_crop.size == 0 or title_crop.size == 0:
+            self._last_layout_locator_diag = {"reason": "empty_crop"}
             return PickerDetectionResult(False, False, False, (), 0, True, True, _base_gate_diag(True))
+
+        c_ch, c_cw = card_crop.shape[:2]
+        c_src = card_crop[:, :, :3] if card_crop.ndim == 3 else card_crop
+        c_scale = min(1.0, 160.0 / float(max(1, c_cw)), 90.0 / float(max(1, c_ch)))
+        if c_scale < 1.0:
+            c_tw = max(1, min(160, int(round(c_cw * c_scale))))
+            c_th = max(1, min(90, int(round(c_ch * c_scale))))
+            c_sub = cv2.resize(c_src, (c_tw, c_th), interpolation=cv2.INTER_AREA)
+        else:
+            c_sub = c_src
+        c_gray = cv2.cvtColor(c_sub, cv2.COLOR_BGR2GRAY) if c_sub.ndim == 3 else c_sub
+        is_transition, motion_energy = self._reroll_guard.update(c_gray)
+        locator_diag: dict[str, Any] = {
+            "motion_energy": round(float(motion_energy), 3),
+            "transition_active": bool(is_transition),
+            "transition_suppressed": False,
+            "layout_locator_ran": False,
+        }
+        if self._locked_cards and not force and is_transition:
+            locator_diag["transition_suppressed"] = True
+            self._last_layout_locator_diag = locator_diag
+            gdiag = _base_gate_diag(True)
+            gdiag["transition_suppressed"] = True
+            gdiag["motion_energy"] = locator_diag["motion_energy"]
+            return PickerDetectionResult(True, True, False, self._locked_cards, 0, True, True, gdiag)
 
         should_ocr, thumb, changed = self._quick_gate(card_crop, title_crop)
         if not force and not should_ocr:
             if not self._locked_cards and changed:
                 self._last_title_thumb = thumb
+            self._last_layout_locator_diag = locator_diag
             gdiag = _base_gate_diag(True)
             if self._locked_cards:
                 return PickerDetectionResult(True, True, False, self._locked_cards, 0, True, True, gdiag)
@@ -1570,6 +1622,7 @@ class AugmentPickerDetector:
             anvil_diag["ocr_p2_ms"] = round(ocr_p2_ms, 3)
             anvil_diag["reason"] = "stat_anvil_filtered"
             anvil_diag["stat_anvil_filtered"] = True
+            self._last_layout_locator_diag = locator_diag
             return PickerDetectionResult(
                 picker_visible=False,
                 stable=False,
@@ -1697,6 +1750,24 @@ class AugmentPickerDetector:
             prev_locked_count=len(prev_locked_cards),
             layout_diag_out=layout_diag,
         )
+
+        if (is_default_roi or (fw / max(1, fh) >= 2.0)) and len(slot_matches) < 2:
+            located_boxes, loc_meta = locate_augment_card_boxes(frame_bgr, exclude_rects=excl)
+            locator_diag["layout_locator_ran"] = True
+            locator_diag["located_count"] = len(located_boxes)
+            locator_diag["located_boxes"] = [
+                {
+                    "x": b.x,
+                    "y": b.y,
+                    "w": b.w,
+                    "h": b.h,
+                    "rarity_hint": b.rarity_hint,
+                    "confidence": b.confidence,
+                }
+                for b in located_boxes
+            ]
+            locator_diag["locator_meta"] = loc_meta
+        self._last_layout_locator_diag = locator_diag
 
         # Assign coarse slot indices to main-pass near-misses now that total_slots is known,
         # dropping description-line pseudo near-misses sitting below already-matched card titles
@@ -1937,6 +2008,8 @@ class AugmentPickerDetector:
             }
             if capture_ms is not None:
                 diag["capture_ms"] = round(float(capture_ms), 3)
+            if locator_diag.get("layout_locator_ran") or locator_diag.get("transition_suppressed"):
+                diag["layout_locator"] = dict(locator_diag)
             if capture_crops:
                 has_low_conf_or_narrow = any(
                     (entry.get("matched_id") and (float(entry.get("score", 1.0)) < 0.78 or float(entry.get("margin", 1.0)) < 0.08 or bool(entry.get("substring_hit"))))

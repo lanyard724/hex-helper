@@ -55,7 +55,7 @@ class MatchRecapData:
     item_entries: tuple[tuple[str, str], ...] = ()  # (item_name, icon_path) up to 6
     item_ids: tuple[str, ...] = ()  # parallel raw item IDs for async icon hydration
     ai_highlight: str = ""  # Retained for telemetry/UI compatibility; intentionally not drawn on cards
-    dataset_patch: str = "26.23"
+    dataset_patch: str = "26.24"
     # v2 telemetry & visual fields
     augment_icon_paths: tuple[str, ...] = ()  # parallel local PNG paths for up to 6 augments
     final_stats: dict[str, float] = field(default_factory=dict)
@@ -218,7 +218,7 @@ def match_recap_to_dict(data: MatchRecapData) -> dict[str, Any]:
         "item_entries": [[str(n), str(p)] for n, p in (data.item_entries or ())[:6]],
         "item_ids": [str(x) for x in (data.item_ids or ())[:6]],
         "ai_highlight": str(data.ai_highlight or ""),
-        "dataset_patch": str(data.dataset_patch or "26.23"),
+        "dataset_patch": str(data.dataset_patch or "26.24"),
         "augment_icon_paths": [str(x) for x in (data.augment_icon_paths or ())[:6]],
         "final_stats": {str(k): _safe_float(v) for k, v in (data.final_stats or {}).items()},
         "damage_dealt": max(0, int(data.damage_dealt or 0)),
@@ -272,7 +272,7 @@ def match_recap_from_dict(raw: Any) -> MatchRecapData | None:
         item_entries=tuple(items[:6]),
         item_ids=tuple(str(x or "") for x in (raw.get("item_ids") or ())[:6]),
         ai_highlight=str(raw.get("ai_highlight") or ""),
-        dataset_patch=str(raw.get("dataset_patch") or "26.23"),
+        dataset_patch=str(raw.get("dataset_patch") or "26.24"),
         augment_icon_paths=tuple(str(x or "") for x in (raw.get("augment_icon_paths") or ())[:6]),
         final_stats=normalize_final_stats(raw.get("final_stats")),
         damage_dealt=max(0, _safe_int(raw.get("damage_dealt"), 0)),
@@ -464,7 +464,7 @@ def meta_parts(data: MatchRecapData, *, include_patch: bool = True) -> list[str]
     if dur:
         parts.append(dur)
     if include_patch:
-        patch = (data.dataset_patch or "26.23").strip()
+        patch = (data.dataset_patch or "26.24").strip()
         parts.append(f"PATCH {patch}")
     return parts
 

@@ -219,7 +219,7 @@ def perform_install(
     if not exe_path.is_file():
         raise FileNotFoundError(f"解压后未找到主程序: {exe_path}")
 
-    report(80, "释放 26.23 离线数据种子并写入配置...")
+    report(80, "释放最新离线数据种子并写入配置...")
     data_dir = get_app_data_dir()
     bundled_seed = resolved_install_dir / "_internal" / "bundled_seed"
     if bundled_seed.is_dir():
@@ -429,7 +429,7 @@ class HexInstallerApp:
         ).pack(anchor="w", padx=14, pady=(10, 2))
         tk.Label(
             hdr,
-            text="内置 26.23 离线数据 · 自动 6 层定位《英雄联盟》客户端 · 商业免代理直连",
+            text="内置最新离线数据 · 自动 6 层定位《英雄联盟》客户端 · 商业免代理直连",
             font=("Microsoft YaHei UI", 9),
             fg="#A09B8C",
             bg="#091428",

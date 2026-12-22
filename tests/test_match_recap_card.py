@@ -121,7 +121,7 @@ def test_match_recap_data_is_frozen_and_has_expected_defaults():
     assert d.combo_completed is False
     assert d.item_entries == ()
     assert d.ai_highlight == ""
-    assert d.dataset_patch == "26.23"
+    assert d.dataset_patch == "26.24"
 
     with pytest.raises(FrozenInstanceError):
         d.won = 1  # type: ignore[misc]
@@ -316,7 +316,7 @@ def test_match_recap_dialog_preview_copy_and_save(tmp_path: Path, monkeypatch: p
 
     # Guard against forbidden Web Tactile orange across recap UI modules
     ui_dir = Path(__file__).resolve().parents[1] / "src" / "hex_helper" / "ui"
-    for fname in ("match_recap_card.py", "recap_dialog.py", "recap_palette.py", "recap_templates_new.py"):
+    for fname in ("match_recap_card.py", "recap_dialog.py", "recap_palette.py", "recap_templates_new.py", "recap_templates_collector.py"):
         assert "#FF5A1F" not in (ui_dir / fname).read_text(encoding="utf-8").upper()
 
     dlg.close()

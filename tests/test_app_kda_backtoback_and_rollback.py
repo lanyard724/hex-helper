@@ -303,6 +303,7 @@ def test_p0_2_back_to_back_disjoint_pickers_commit_and_recent_pool(
         ctrl.store = _make_store(tmp_path)
         ctrl.sm._store = ctrl.store
         ctrl.cfg.auto_trigger_coach = True
+        ctrl.cfg.auto_trigger_picker_coach = True
         ctrl.cfg.smart_picker_ai_gate = False
         devlab = _FakeDevLabRecorder()
         ctrl._devlab = devlab
@@ -633,6 +634,7 @@ def test_p1_band_mode_death_attribution_async_lcu_and_hud_wide_diag(
         ctrl.sm._store = ctrl.store
         ctrl.cfg.data_band_mode = "high"
         ctrl.cfg.auto_trigger_coach = True
+        ctrl.cfg.auto_trigger_picker_coach = True
         ctrl.cfg.smart_picker_ai_gate = False
         ctrl.cfg.bridge_enabled = True
         devlab = _FakeDevLabRecorder()

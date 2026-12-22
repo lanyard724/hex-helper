@@ -76,7 +76,7 @@ class SetupWizardDialog(QDialog):
         title_lbl = QLabel(f"HEXHELPER v{APP_VERSION} · 运行环境自检与客户端定位")
         title_lbl.setFont(display_font(13, bold=True, letter_spacing=1.2))
         title_lbl.setStyleSheet("color: #F0E6D2;")
-        sub_lbl = QLabel("自动检测系统依赖、内置 26.23 离线数据包与国服《英雄联盟》路径")
+        sub_lbl = QLabel("自动检测系统依赖、内置离线数据包与国服《英雄联盟》路径")
         sub_lbl.setFont(body_font(10))
         sub_lbl.setStyleSheet("color: #0AC8B9;")
         title_col.addWidget(title_lbl)

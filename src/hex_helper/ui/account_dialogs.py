@@ -31,6 +31,11 @@ from PySide6.QtWidgets import (
 
 from hex_helper.cloud.client import CloudCoachError, CloudGatewayClient
 from hex_helper.cloud.updater import UpdateInfo, UpdateVerificationError, download_and_verify_update
+from hex_helper.edition import (
+    PAYMENT_AND_REG_SUSPENDED,
+    REGISTRATION_UPGRADING_NOTICE,
+    SERVICE_SUSPENSION_NOTICE,
+)
 from hex_helper.ui.hextech_widgets import HextechActionButton
 from hex_helper.ui.theme import ASSETS_DIR, BASE_OVERLAY_QSS, body_font, display_font, load_app_icon
 from hex_helper.ui.win32_window import UiBridgeInvoker
@@ -273,6 +278,80 @@ class UserAgreementDialog(QDialog):
         lay.addLayout(btn_row)
 
 
+class HextechNoticeDialog(QDialog):
+    """Hextech-styled modal notice dialog for maintenance/registration alerts."""
+
+    def __init__(
+        self,
+        title: str,
+        headline: str,
+        detail: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"HexHelper · {title}" if title else "HexHelper · 提示")
+        self.setWindowIcon(load_app_icon())
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        self.setStyleSheet(
+            BASE_OVERLAY_QSS
+            + """
+            QDialog {
+                background-color: #040E1A;
+                border: 1px solid #C8AA6E;
+            }
+            """
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        self.headline_lbl = QLabel(headline)
+        self.headline_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.headline_lbl.setWordWrap(True)
+        self.headline_lbl.setFont(display_font(14, bold=True, letter_spacing=1.0))
+        self.headline_lbl.setStyleSheet("color: #FDE68A; background: transparent; border: none;")
+        lay.addWidget(self.headline_lbl)
+
+        self.detail_lbl: QLabel | None = None
+        if detail:
+            card = QFrame(self)
+            card.setStyleSheet(
+                "QFrame { background-color: #091428; border: 1px solid #463714; "
+                "border-left: 3px solid #C8AA6E; border-radius: 2px; }"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            lbl = QLabel(detail)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setWordWrap(True)
+            lbl.setFont(body_font(10))
+            lbl.setStyleSheet("color: #F0E6D2; background: transparent; border: none;")
+            cl.addWidget(lbl)
+            lay.addWidget(card)
+            self.detail_lbl = lbl
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.ok_btn = HextechActionButton("我知道了", variant="gold", height=32)
+        self.ok_btn.setMinimumWidth(104)
+        self.ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.ok_btn)
+        lay.addLayout(btn_row)
+
+
+def show_hextech_notice_dialog(
+    parent: QWidget | None,
+    title: str,
+    headline: str,
+    detail: str = "",
+) -> None:
+    """Display a modal Hextech notice dialog."""
+    dlg = HextechNoticeDialog(title=title, headline=headline, detail=detail, parent=parent)
+    dlg.exec()
+
+
 class LoginRegisterDialog(QDialog):
     """Hextech Dark login & registration modal dialog backed by CloudGatewayClient."""
 
@@ -281,10 +360,22 @@ class LoginRegisterDialog(QDialog):
         cloud_client: CloudGatewayClient,
         parent: QWidget | None = None,
         initial_mode: str = "login",
+        *,
+        registration_suspended: bool | None = None,
+        on_notice: Callable[[str, str, str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._client = cloud_client
-        self._mode = "register" if initial_mode == "register" else "login"
+        self._registration_suspended = (
+            PAYMENT_AND_REG_SUSPENDED if registration_suspended is None else bool(registration_suspended)
+        )
+        self._on_notice = on_notice
+        self.last_notice_message: str = ""
+        self._mode = (
+            "login"
+            if self._registration_suspended
+            else ("register" if initial_mode == "register" else "login")
+        )
         self._invoker = UiBridgeInvoker()
         self._busy = False
         self._closed = False
@@ -292,7 +383,9 @@ class LoginRegisterDialog(QDialog):
         self.was_registration: bool = False
         self.signup_bonus_credits: float = 0.0
 
-        self.setWindowTitle("HexHelper · 账号登录与注册")
+        self.setWindowTitle(
+            "HexHelper · 账号登录" if self._registration_suspended else "HexHelper · 账号登录与注册"
+        )
         self.setWindowIcon(load_app_icon())
         self.setModal(True)
         self.setMinimumWidth(420)
@@ -328,7 +421,11 @@ class LoginRegisterDialog(QDialog):
         title = QLabel("HEXHELPER 云端通行证")
         title.setFont(display_font(14, bold=True, letter_spacing=1.2))
         title.setStyleSheet("color: #F0E6D2; background: transparent; border: none;")
-        sub = QLabel("登录后即可启用云端 AI 实时出装与选牌推演（本地 5ms 大数据查表永久免费）")
+        sub = QLabel(
+            "已激活账号可直接登录使用云端 AI（本地 5ms 大数据查表永久免费）"
+            if self._registration_suspended
+            else "登录后即可启用云端 AI 实时出装与选牌推演（本地 5ms 大数据查表永久免费）"
+        )
         sub.setWordWrap(True)
         sub.setFont(body_font(10))
         sub.setStyleSheet("color: #0AC8B9; background: transparent; border: none;")
@@ -344,7 +441,7 @@ class LoginRegisterDialog(QDialog):
             btn.setFixedHeight(30)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mode_login_btn.clicked.connect(lambda: self.set_mode("login"))
-        self.mode_register_btn.clicked.connect(lambda: self.set_mode("register"))
+        self.mode_register_btn.clicked.connect(self._on_register_mode_clicked)
         mode_row.addWidget(self.mode_login_btn, 1)
         mode_row.addWidget(self.mode_register_btn, 1)
         lay.addLayout(mode_row)
@@ -472,8 +569,31 @@ class LoginRegisterDialog(QDialog):
         self.confirm_password_edit.setEchoMode(mode)
         self.toggle_pwd_btn.setText("隐藏" if show else "显示")
 
+    def _on_register_mode_clicked(self) -> None:
+        if self._registration_suspended:
+            self.last_notice_message = REGISTRATION_UPGRADING_NOTICE
+            self._set_status(REGISTRATION_UPGRADING_NOTICE, color="#FBBF24")
+            if self._on_notice is not None:
+                self._on_notice(
+                    REGISTRATION_UPGRADING_NOTICE,
+                    REGISTRATION_UPGRADING_NOTICE,
+                    SERVICE_SUSPENSION_NOTICE,
+                )
+            else:
+                show_hextech_notice_dialog(
+                    self,
+                    REGISTRATION_UPGRADING_NOTICE,
+                    REGISTRATION_UPGRADING_NOTICE,
+                    SERVICE_SUSPENSION_NOTICE,
+                )
+            return
+        self.set_mode("register")
+
     def set_mode(self, mode: str) -> None:
-        self._mode = "register" if mode == "register" else "login"
+        if self._registration_suspended and mode == "register":
+            self._mode = "login"
+        else:
+            self._mode = "register" if mode == "register" else "login"
         is_reg = self._mode == "register"
         self.confirm_lbl.setVisible(is_reg)
         self.confirm_password_edit.setVisible(is_reg)
@@ -966,7 +1086,9 @@ class CommunityGroupDialog(QDialog):
                 "padding: 10px 14px; color: #A09B8C;"
             )
             self.hint_lbl = QLabel(
-                "完成任意一笔算力充值（最低 ¥5 尝鲜包）到账后即刻自动解锁，无需重启。注册赠分与活动赠分不计入付费解锁条件。"
+                SERVICE_SUSPENSION_NOTICE
+                if PAYMENT_AND_REG_SUSPENDED
+                else "完成任意一笔算力充值（最低 ¥5 尝鲜包）到账后即刻自动解锁，无需重启。注册赠分与活动赠分不计入付费解锁条件。"
             )
             hint_color = "#E2D9C5"
 
@@ -1024,8 +1146,12 @@ class CommunityGroupDialog(QDialog):
             self.close_btn.clicked.connect(self.reject)
             btn_row.addWidget(self.close_btn)
             btn_row.addStretch(1)
-            if not is_banned:
-                cta_label = "立即登录 / 注册" if not logged_in else "立即补充算力解锁"
+            if not is_banned and (not PAYMENT_AND_REG_SUSPENDED or not logged_in):
+                cta_label = (
+                    "立即登录"
+                    if PAYMENT_AND_REG_SUSPENDED
+                    else ("立即登录 / 注册" if not logged_in else "立即补充算力解锁")
+                )
                 target_action = "login" if not logged_in else "recharge"
                 self.unlock_action_btn = HextechActionButton(
                     cta_label,

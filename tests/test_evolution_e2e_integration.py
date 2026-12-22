@@ -187,6 +187,7 @@ def _build_dual_mode_store(tmp_path: Path) -> DataStore:
         "2002": ("棱彩中卡二", "prismatic"),
         "2003": ("棱彩弱卡三", "prismatic"),
         "1048": ("珠光护手", "prismatic"),
+        "3163": ("迷人蝴蝶", "gold"),
         "1030": ("尤里卡", "prismatic"),
         "1045": ("炼狱导管", "prismatic"),
         "1238": ("质变：棱彩阶", "gold"),
@@ -207,7 +208,8 @@ def _build_dual_mode_store(tmp_path: Path) -> DataStore:
         "2001": (565, 1000),   # delta ~ +0.041
         "2002": (535, 1000),   # delta ~ +0.014
         "2003": (500, 1000),   # delta ~ -0.018
-        "1048": (548, 1000),   # delta ~ +0.025 (transformative / combo)
+        "1048": (548, 1000),   # delta ~ +0.025 (calibrated non-transformative in v1.70)
+        "3163": (548, 1000),   # delta ~ +0.025 (transformative special archetype)
         "1030": (542, 1000),   # delta ~ +0.020
         "1045": (536, 1000),   # delta ~ +0.015
         "1238": (520, 1000),
@@ -357,11 +359,11 @@ def test_smart_picker_gate_skip_vs_close_delta_and_reroll_debounce(
         assert res_close is not None
         assert submit_spy.call_count == 2
 
-        # C. Clear delta (2001 +4.1% vs 1048 +2.5% -> gap 1.6% / or 1006 +4.5% vs 1048 +2.5% -> gap 2.0%),
-        #    but 1048 (珠光护手) is transformative within 3.5% -> transformative tie -> MUST NOT skip!
+        # C. Clear delta (1006 +4.5% vs 3163 +2.5% -> gap 2.0%),
+        #    but 3163 (迷人蝴蝶) is transformative within 3.5% -> transformative tie -> MUST NOT skip!
         tx_tie_cards = (
             _card(0, ctrl.store, "1006"),
-            _card(1, ctrl.store, "1048"),
+            _card(1, ctrl.store, "3163"),
             _card(2, ctrl.store, "1002"),
         )
         ctrl.sm.active_cards = tx_tie_cards
@@ -369,7 +371,8 @@ def test_smart_picker_gate_skip_vs_close_delta_and_reroll_debounce(
         assert res_tx is not None
         assert submit_spy.call_count == 3
 
-        # D. 600ms initial / 1400ms reroll debounce timer restarts cleanly on rapid dice clicks
+        # D. 600ms initial / 1400ms reroll debounce timer restarts cleanly on rapid dice clicks (opt-in auto picker AI)
+        ctrl.cfg.auto_trigger_picker_coach = True
         assert ctrl._picker_coach_debounce_timer.interval() == ctrl.PICKER_COACH_DEBOUNCE_MS == 600
         ctrl.sm.active_cards = close_cards
         ctrl._schedule_picker_coach_trigger()
@@ -420,6 +423,7 @@ def test_death_vs_augment_level_collision_defer_and_cancel(
         assert submit_spy.call_count == 1  # Deferred!
 
         # Scenario A: AUGMENT_PICKING opens via real _tick_vision within 2.5s -> automatically cancels deferred death coach!
+        ctrl.cfg.auto_trigger_picker_coach = True
         fake_frame = np.full((1080, 1920, 3), 48, dtype=np.uint8)
         ctrl.capturer = _NoopCapturer(frame=fake_frame)
         fake_cards = (

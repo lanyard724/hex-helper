@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from hex_helper.bridge.agent_bridge import AgentBridgeServer
 from hex_helper.bridge.protocol import CoachRequestPayload, utc_now_iso
 from hex_helper.config import get_app_data_dir
-from hex_helper.data.aramhex_sync import AramHexSyncer
+from hex_helper.data.dataset_sync import DatasetSyncer
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
 from hex_helper.game.models import ChampSelectState, PlayerLiveInfo
@@ -44,7 +44,7 @@ def main() -> int:
     cache_dir = data_dir / "cache"
     print(f"[1/5] Live sync of 26.23 datasets & static assets -> {cache_dir}")
 
-    syncer = AramHexSyncer(cache_dir, proxy_url="http://127.0.0.1:7900")
+    syncer = DatasetSyncer(cache_dir, proxy_url="http://127.0.0.1:7900")
     datasets = syncer.fetch_index()
     assert len(datasets) >= 2, f"Expected >=2 datasets, got {len(datasets)}"
 

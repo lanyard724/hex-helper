@@ -7,9 +7,15 @@ from pathlib import Path
 import subprocess
 import sys
 
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.7.1.2"
 APP_NAME = "HexHelper"
 _COMPILED_EDITION = "dev"
+
+PAYMENT_AND_REG_SUSPENDED: bool = True
+REGISTRATION_UPGRADING_NOTICE: str = "注册系统升级中"
+SERVICE_SUSPENSION_NOTICE: str = (
+    "由于网站持续激活成本过高，目前云端助手激活功能和注册功能暂时关闭，已激活的账号不影响使用。"
+)
 
 _COMPILED_IS_COMMERCIAL: bool = _COMPILED_EDITION.strip().lower() == "commercial"
 

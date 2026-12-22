@@ -1,5 +1,7 @@
 """HexHelper v1.5.6 M4: Top-Elo seed crawl pipeline, timeline Slot 1/2/3 extractor, and ARAM Elo / Glicko-2 engine."""
 
+from typing import Any
+
 from hex_helper.aram_elo.engine import (
     BatchSolveReport,
     DEFAULT_BASE_RATING,
@@ -39,24 +41,6 @@ from hex_helper.aram_elo.protocol import (
     is_valid_puuid_hash,
     normalize_patch_version,
     validate_flywheel_match,
-)
-from hex_helper.aram_elo.rating_lab import (
-    CalibratedPlayerRating,
-    PlayerContributionMetrics,
-    RatingLabConfig,
-    RatingLabReport,
-    WarehouseMatchSample,
-    WarehouseParticipantSample,
-    calibrate_5000_ratings,
-    compute_build_jsd,
-    compute_calibration_ece,
-    compute_player_contribution,
-    compute_roc_auc,
-    estimate_prior_rating_5000,
-    evaluate_rating_lab_backtest,
-    load_warehouse_matches,
-    select_qualified_high_band_samples,
-    simulate_rating_lab_matches,
 )
 from hex_helper.aram_elo.seed_crawler import (
     CN_LCU_READONLY_CONTRACTS,
@@ -153,3 +137,37 @@ __all__ = [
     "spearman_correlation",
     "validate_flywheel_match",
 ]
+
+_RATING_LAB_EXPORTS: frozenset[str] = frozenset(
+    {
+        "CalibratedPlayerRating",
+        "PlayerContributionMetrics",
+        "RatingLabConfig",
+        "RatingLabReport",
+        "WarehouseMatchSample",
+        "WarehouseParticipantSample",
+        "calibrate_5000_ratings",
+        "compute_build_jsd",
+        "compute_calibration_ece",
+        "compute_player_contribution",
+        "compute_roc_auc",
+        "estimate_prior_rating_5000",
+        "evaluate_rating_lab_backtest",
+        "load_warehouse_matches",
+        "select_qualified_high_band_samples",
+        "simulate_rating_lab_matches",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose offline rating_lab symbols without importing sqlite3 at client startup."""
+    if name in _RATING_LAB_EXPORTS:
+        from hex_helper.aram_elo import rating_lab
+
+        return getattr(rating_lab, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

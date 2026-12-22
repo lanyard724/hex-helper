@@ -74,6 +74,7 @@ class AugmentMatcher:
         self._use_t2s: bool = bool(use_t2s)
         self._entries: list[tuple[AugmentInfo, str, set[str], bool]] = []
         self._colliding_norms: set[str] = set()
+        self._single_char_entries: dict[str, list[tuple[AugmentInfo, bool]]] = {}
         self.update_catalog(augments, use_t2s=self._use_t2s)
 
     @property
@@ -85,14 +86,18 @@ class AugmentMatcher:
             self._use_t2s = bool(use_t2s)
         entries: list[tuple[AugmentInfo, str, set[str], bool]] = []
         norm_counts: dict[str, int] = {}
+        single_char_entries: dict[str, list[tuple[AugmentInfo, bool]]] = {}
         for aug in augments:
             norm = normalize_ocr_text(aug.name, use_t2s=self._use_t2s)
             if norm:
                 has_bang = ("!" in aug.name) or ("！" in aug.name)
                 entries.append((aug, norm, set(norm), has_bang))
                 norm_counts[norm] = norm_counts.get(norm, 0) + 1
+                if len(norm) == 1:
+                    single_char_entries.setdefault(norm, []).append((aug, has_bang))
         self._entries = entries
         self._colliding_norms = {n for n, cnt in norm_counts.items() if cnt >= 2}
+        self._single_char_entries = single_char_entries
 
     def _scan_candidates(
         self,
@@ -129,6 +134,9 @@ class AugmentMatcher:
                 bang_bonus = 0.03 if (cand_norm in self._colliding_norms and cand_has_bang == raw_has_bang) else 0.0
                 score = 1.0 + (0.05 if rarity_boost else 0.0) + bang_bonus
             else:
+                # 1-char augments (e.g. 2111 邦！) must NEVER fuzzy/substring-match multi-char text (e.g. 城邦/城邦护盾)
+                if len(cand_norm) <= 1:
+                    continue
                 # Substring boost strictly restricted to 3+ char names within +4 chars of candidate length
                 # so 2-char names (e.g. 3171 力量 / 1404 属性！) NEVER false-match 力量碎片 / 属性锻造器 / long tooltips
                 allow_sub = len(cand_norm) >= 3 and cand_norm in norm and len(norm) <= len(cand_norm) + 4
@@ -180,11 +188,14 @@ class AugmentMatcher:
         raw_text: str,
         rarity_hint: str | None = None,
         min_score: float = 0.58,
+        *,
+        allow_single_char_bracket: bool = False,
     ) -> tuple[MatchResult | None, dict[str, Any]]:
         """Evaluate a line once and return both `(MatchResult | None, diagnostics_dict)`."""
         norm = normalize_ocr_text(raw_text, use_t2s=self._use_t2s)
-        if len(norm) < 2:
-            return None, {
+
+        def _rejected_diag() -> dict[str, Any]:
+            return {
                 "raw_text": raw_text,
                 "normalized_text": norm,
                 "matched": False,
@@ -205,6 +216,75 @@ class AugmentMatcher:
                 "near_miss_top1_name": "",
                 "near_miss_top1_score": 0.0,
             }
+
+        if not norm:
+            return None, _rejected_diag()
+
+        if len(norm) == 1:
+            single_cands = self._single_char_entries.get(norm)
+            if not single_cands:
+                return None, _rejected_diag()
+            raw_has_bang = ("!" in raw_text) or ("！" in raw_text)
+            eligible = [
+                (aug, cand_has_bang)
+                for aug, cand_has_bang in single_cands
+                if raw_has_bang
+                or (rarity_hint is not None and rarity_hint == aug.rarity)
+                or allow_single_char_bracket
+            ]
+            if not eligible or 1.0 < min_score:
+                return None, _rejected_diag()
+            if len(eligible) > 1:
+                eligible.sort(
+                    key=lambda item: (
+                        -(1 if (rarity_hint is not None and item[0].rarity == rarity_hint) else 0),
+                        -(1 if item[1] == raw_has_bang else 0),
+                    )
+                )
+            best_aug, _ = eligible[0]
+            second_aug = eligible[1][0] if len(eligible) > 1 else None
+            best_rarity_boost = bool(rarity_hint and best_aug.rarity == rarity_hint)
+            top2_score = 1.0 if second_aug is not None else 0.0
+            margin = 0.0 if second_aug is not None else 1.0
+            diag = {
+                "raw_text": raw_text,
+                "normalized_text": norm,
+                "matched": True,
+                "ambiguous_rejected": False,
+                "top1_augment_id": best_aug.augment_id,
+                "top1_augment_name": best_aug.name,
+                "top1_score": 1.0,
+                "top2_augment_id": second_aug.augment_id if second_aug is not None else "",
+                "top2_augment_name": second_aug.name if second_aug is not None else "",
+                "top2_score": top2_score,
+                "margin": margin,
+                "seq_ratio": 1.0,
+                "jaccard_ratio": 1.0,
+                "substring_hit": False,
+                "rarity_boosted": best_rarity_boost,
+                "is_near_miss": False,
+                "near_miss_top1_id": "",
+                "near_miss_top1_name": "",
+                "near_miss_top1_score": 0.0,
+            }
+            return (
+                MatchResult(
+                    augment=best_aug,
+                    score=1.0,
+                    raw_text=raw_text,
+                    top2_augment_id=second_aug.augment_id if second_aug is not None else "",
+                    top2_augment_name=second_aug.name if second_aug is not None else "",
+                    top2_score=top2_score,
+                    margin=margin,
+                    seq_ratio=1.0,
+                    jaccard_ratio=1.0,
+                    substring_hit=False,
+                    rarity_boosted=best_rarity_boost,
+                    near_miss_top1_id="",
+                    near_miss_top1_score=0.0,
+                ),
+                diag,
+            )
 
         (
             best_aug,
@@ -293,9 +373,16 @@ class AugmentMatcher:
         raw_text: str,
         rarity_hint: str | None = None,
         min_score: float = 0.58,
+        *,
+        allow_single_char_bracket: bool = False,
     ) -> dict[str, Any]:
         """Return candidate top1/top2/near-miss diagnostic breakdown for any OCR line."""
-        _, diag = self.match_line_with_diagnostics(raw_text, rarity_hint=rarity_hint, min_score=min_score)
+        _, diag = self.match_line_with_diagnostics(
+            raw_text,
+            rarity_hint=rarity_hint,
+            min_score=min_score,
+            allow_single_char_bracket=allow_single_char_bracket,
+        )
         return diag
 
     def match_line(
@@ -303,10 +390,13 @@ class AugmentMatcher:
         raw_text: str,
         rarity_hint: str | None = None,
         min_score: float = 0.58,
+        *,
+        allow_single_char_bracket: bool = False,
     ) -> MatchResult | None:
         result, _ = self.match_line_with_diagnostics(
             raw_text,
             rarity_hint=rarity_hint,
             min_score=min_score,
+            allow_single_char_bracket=allow_single_char_bracket,
         )
         return result

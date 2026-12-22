@@ -18,8 +18,33 @@ from hex_helper.cloud.session_store import DpapiSessionStore
 from hex_helper.coach.gemini_coach import build_high_snr_prompt_payload, ground_coach_advice
 from hex_helper.data.store import DataStore
 from hex_helper.edition import APP_VERSION
+from hex_helper.logging_ring import sanitize_log_text
 
 logger = logging.getLogger(__name__)
+
+
+def _sanitize_cloud_log(text: str, client: CloudGatewayClient | None = None) -> str:
+    """Scrub standard secrets plus any active session tokens before writing logs."""
+    cleaned = sanitize_log_text(text or "")
+    if client is not None:
+        lock = getattr(client, "_lock", None)
+        sess = getattr(client, "_session", None)
+        tokens: list[str] = []
+        if lock is not None and isinstance(sess, dict):
+            with lock:
+                for key in ("access_token", "refresh_token"):
+                    val = str(sess.get(key) or "").strip()
+                    if val:
+                        tokens.append(val)
+        elif isinstance(sess, dict):
+            for key in ("access_token", "refresh_token"):
+                val = str(sess.get(key) or "").strip()
+                if val:
+                    tokens.append(val)
+        for tok in tokens:
+            if len(tok) >= 4 and tok in cleaned:
+                cleaned = cleaned.replace(tok, "<REDACTED>")
+    return cleaned
 
 
 class CloudCoachError(RuntimeError):
@@ -312,6 +337,8 @@ class CloudGatewayClient:
                     time.sleep(0.35)
                     continue
                 raise CloudCoachError("NETWORK_ERROR", 0, f"网络连接失败：{exc}") from exc
+            except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, httpx.TimeoutException) as exc:
+                raise CloudCoachError("CLOUD_TIMEOUT", 0, "云端 AI 响应超时，请稍后重试") from exc
             except httpx.HTTPError as exc:
                 raise CloudCoachError("NETWORK_ERROR", 0, f"网络连接失败：{exc}") from exc
         raise CloudCoachError("NETWORK_ERROR", 0, f"网络连接失败：{last_exc}")
@@ -913,6 +940,23 @@ class CloudCoachWorker:
         self._in_flight_lane = ""
         self._in_flight_request_id = ""
 
+    def _log_cloud_error(
+        self,
+        request_id: str,
+        code: str,
+        status_code: int,
+        message: str,
+    ) -> str:
+        safe_msg = _sanitize_cloud_log(message, self._client)
+        logger.warning(
+            "Cloud coach error (req=%s, code=%s, status=%s): %s",
+            request_id,
+            code,
+            status_code,
+            safe_msg,
+        )
+        return safe_msg
+
     def _run_loop(self) -> None:
         while True:
             with self._cond:
@@ -956,6 +1000,13 @@ class CloudCoachWorker:
                             job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                         )
                     if not superseded:
+                        logger.warning(
+                            "Cloud coach 429 overlap (req=%s, code=%s, status=%s), retrying once: %s",
+                            job.req.request_id,
+                            exc.code,
+                            exc.status_code,
+                            _sanitize_cloud_log(exc.message, self._client),
+                        )
                         time.sleep(1.5)
                         with self._cond:
                             superseded = self._stopped or (
@@ -978,7 +1029,12 @@ class CloudCoachWorker:
                                 with self._cond:
                                     superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                                     self._clear_inflight_locked()
-                                err_msg = f"{type(retry_err).__name__}: {retry_err}"
+                                err_msg = self._log_cloud_error(
+                                    job.req.request_id,
+                                    "UNEXPECTED_ERROR",
+                                    0,
+                                    f"{type(retry_err).__name__}: {retry_err}",
+                                )
                                 self.last_error = err_msg
                                 if not superseded and self._on_error:
                                     self._on_error(job.req.request_id, err_msg)
@@ -986,7 +1042,13 @@ class CloudCoachWorker:
                 with self._cond:
                     superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                     self._clear_inflight_locked()
-                self.last_error = exc.message
+                safe_msg = self._log_cloud_error(
+                    job.req.request_id,
+                    exc.code,
+                    exc.status_code,
+                    exc.message,
+                )
+                self.last_error = safe_msg
                 if exc.code in (
                     "INSUFFICIENT_CREDITS",
                     "NOT_LOGGED_IN",
@@ -1000,20 +1062,23 @@ class CloudCoachWorker:
                     426,
                     503,
                 ):
-                    logger.warning("Cloud coach cutoff (%s): %s", exc.code, exc.message)
                     if self._on_cutoff:
                         cutoff_payload = dict(exc.wallet or {})
                         if exc.extra:
                             cutoff_payload.update(exc.extra)
-                        self._on_cutoff(exc.code, exc.message, cutoff_payload)
+                        self._on_cutoff(exc.code, safe_msg, cutoff_payload)
                 elif not superseded and self._on_error:
-                    self._on_error(job.req.request_id, exc.message)
+                    self._on_error(job.req.request_id, safe_msg)
             except Exception as exc:
                 with self._cond:
                     superseded = job.req.request_id != self._latest_id_by_lane.get(job_lane, "")
                     self._clear_inflight_locked()
-                err_msg = f"{type(exc).__name__}: {exc}"
+                err_msg = self._log_cloud_error(
+                    job.req.request_id,
+                    "UNEXPECTED_ERROR",
+                    0,
+                    f"{type(exc).__name__}: {exc}",
+                )
                 self.last_error = err_msg
-                logger.warning("Cloud coach call failed for %s: %s", job.req.request_id, err_msg)
                 if not superseded and self._on_error:
                     self._on_error(job.req.request_id, err_msg)

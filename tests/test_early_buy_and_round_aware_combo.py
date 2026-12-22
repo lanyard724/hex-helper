@@ -138,7 +138,8 @@ def test_round_aware_combo_encourages_r1_gamble_and_blocks_r4_unstarted_gamble(t
 
     # Once 4/4 augments picked, plan recommends no further chase targets
     plan_done = build_combo_plan(store, "236", ["3018", "1048", "1030", "1092"], ())
-    assert plan_done.round_index == 4
+    assert plan_done.round_index == 5
+    assert plan_done.selected_count == 4
     assert plan_done.recommended_targets == ()
 
 

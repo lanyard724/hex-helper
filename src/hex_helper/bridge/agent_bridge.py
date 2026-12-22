@@ -50,6 +50,7 @@ class AgentBridgeServer:
 
         self._cond = threading.Condition()
         self._latest_request: CoachRequestPayload | None = None
+        self._latest_request_mono: float = 0.0
         self._latest_advice: CoachAdvicePayload | None = None
         self._last_heartbeat_mono: float = 0.0
         self._was_online: bool = False
@@ -63,6 +64,10 @@ class AgentBridgeServer:
         if self._server is not None:
             return int(self._server.server_address[1])
         return self.port
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
 
     def is_coach_online(self, ttl_seconds: float = 90.0) -> bool:
         with self._cond:
@@ -101,6 +106,7 @@ class AgentBridgeServer:
     def publish_request(self, payload: CoachRequestPayload) -> None:
         with self._cond:
             self._latest_request = payload
+            self._latest_request_mono = time.monotonic()
             self._cond.notify_all()
         try:
             _atomic_write_json(self.bridge_dir / "request.json", payload.to_dict())
@@ -137,6 +143,25 @@ class AgentBridgeServer:
     def latest_advice(self) -> CoachAdvicePayload | None:
         with self._cond:
             return self._latest_advice
+
+    def has_inflight_trigger(self, trigger_reason: str, *, max_age_s: float = 45.0) -> bool:
+        """Return True when a recent matching trigger request is awaiting advice from an online coach."""
+        with self._cond:
+            if self._stopped or self._latest_request is None:
+                return False
+            if self._latest_request.trigger_reason != trigger_reason:
+                return False
+            if self._last_heartbeat_mono <= 0.0:
+                return False
+            now = time.monotonic()
+            if (now - self._last_heartbeat_mono) > 90.0:
+                return False
+            if (now - self._latest_request_mono) > max_age_s:
+                return False
+            return (
+                self._latest_advice is None
+                or self._latest_advice.request_id != self._latest_request.request_id
+            )
 
     def set_dev_providers(
         self,

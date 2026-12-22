@@ -104,6 +104,10 @@ def _clean_minimal_caches():
 @pytest.mark.parametrize(
     "model,expected",
     [
+        ("gemini-helium", True),
+        ("models/gemini-helium", True),
+        ("  GEMINI-HELIUM  ", True),
+        ("gemini-4-helium", True),
         ("gemini-3.6-flash", True),
         ("models/gemini-3.6-flash", True),
         ("  GEMINI-3.6-FLASH  ", True),
@@ -200,13 +204,16 @@ def test_resolve_server_thinking_level_matrix() -> None:
     assert resolve_server_thinking_level("augment_picking", "gemini-4-argon") == "low"
 
     # Allowlisted models get 'minimal' on augment_picking
+    assert resolve_server_thinking_level("augment_picking", "gemini-helium") == "minimal"
+    assert resolve_server_thinking_level("augment_picking", "models/gemini-helium") == "minimal"
+    assert resolve_server_thinking_level("augment_picking", "gemini-4-helium") == "minimal"
     assert resolve_server_thinking_level("augment_picking", "gemini-3.6-flash") == "minimal"
     assert resolve_server_thinking_level("augment_picking", "gemini-3.5-flash-lite") == "minimal"
     assert resolve_server_thinking_level("augment_picking", "gemini-3.1-flash-lite") == "minimal"
     assert resolve_server_thinking_level("augment_picking", "gemini-3-flash-preview") == "minimal"
 
     # Other triggers remain aligned across models
-    for model in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"):
+    for model in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-helium", "gemini-3.6-flash"):
         assert resolve_server_thinking_level("game_start", model) == "low"
         assert resolve_server_thinking_level("pre_death_warmup", model) == "low"
         assert resolve_server_thinking_level("connection_test", model) == "low"
@@ -216,6 +223,8 @@ def test_resolve_server_thinking_level_matrix() -> None:
 
     assert resolve_server_thinking_level("death_enemy_build_changed", "gemini-4-hydrogen") == "medium"
     assert resolve_server_thinking_level("death_enemy_build_changed", "gemini-4-hydrogen", fast_death=True) == "low"
+    assert resolve_server_thinking_level("death_enemy_build_changed", "gemini-helium") == "medium"
+    assert resolve_server_thinking_level("death_enemy_build_changed", "gemini-helium", fast_death=True) == "low"
     assert resolve_server_thinking_level("death_enemy_build_changed", "gemini-3.8-flash") == "low"
 
 

@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QScrollBar,
@@ -72,7 +73,12 @@ from hex_helper.data.locale_pack import (
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import DataStore
-from hex_helper.edition import APP_VERSION, is_commercial_edition
+from hex_helper.edition import (
+    APP_VERSION,
+    PAYMENT_AND_REG_SUSPENDED,
+    SERVICE_SUSPENSION_NOTICE,
+    is_commercial_edition,
+)
 from hex_helper.game.lol_locator import clear_locator_cache, detect_primary_lol_install, validate_lol_install_dir
 from hex_helper.setup.preflight import check_locale_ocr_readiness, trigger_install_ocr_pack
 from hex_helper.scoring.build_synergy import normalize_item_id
@@ -85,7 +91,11 @@ from hex_helper.ui.account_dialogs import (
     is_paid_community_unlocked,
     resolve_community_qq_group,
 )
-from hex_helper.ui.data_band_status import resolve_lookup_band_hint
+from hex_helper.ui.data_band_status import (
+    HIGH_BAND_BETA_WARNING_BODY,
+    HIGH_BAND_BETA_WARNING_TITLE,
+    resolve_lookup_band_hint,
+)
 from hex_helper.ui.legacy_telemetry_notice import (
     LEGACY_TELEMETRY_NOTICE_ID,
     LegacyTelemetryNoticeBar,
@@ -358,6 +368,7 @@ class LookupWindow(QWidget):
         on_open_feedback: Callable[[], None] | None = None,
         on_open_community_group: Callable[[], None] | None = None,
         on_reset_overlay_sizes: Callable[[], None] | None = None,
+        on_open_whats_new: Callable[[], None] | None = None,
         *,
         devlab_active: bool = False,
         on_devlab_badge_clicked: Callable[[], None] | None = None,
@@ -395,6 +406,7 @@ class LookupWindow(QWidget):
         self._on_open_feedback = on_open_feedback
         self._on_open_community_group = on_open_community_group
         self._on_reset_overlay_sizes = on_reset_overlay_sizes
+        self._on_open_whats_new = on_open_whats_new
         self._on_devlab_badge_clicked = on_devlab_badge_clicked
         self._on_search_settled = on_search_settled
         self._on_tab_changed = on_tab_changed
@@ -523,6 +535,11 @@ class LookupWindow(QWidget):
         root.setContentsMargins(1, 2, 1, 1)
         root.setSpacing(0)
 
+        from hex_helper.ui.safe_quick_bar import ElevationWarningBanner
+        self.elevation_warning_banner = ElevationWarningBanner(parent=self.canvas)
+        self.elevation_warning_banner.hide()
+        root.addWidget(self.elevation_warning_banner)
+
         # === 1. Authentic LoL Client Top Navigation Bar ===
         self.topbar = QFrame()
         self.topbar.setFixedHeight(66)
@@ -572,11 +589,13 @@ class LookupWindow(QWidget):
         sb_lay = QVBoxLayout(self.status_box)
         sb_lay.setContentsMargins(10, 6, 10, 6)
         sb_lay.setSpacing(2)
-        self.status_title_lbl = QLabel("HEXHELPER · 26.23")
+        self.status_title_lbl = QLabel("HEXHELPER")
         self.status_title_lbl.setFont(latin_serif_font(10, bold=True, letter_spacing=1.2))
         self.status_title_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
         self.coach_badge_lbl = QLabel(
-            "◇ 领 450 积分体验 · 点击登录" if self._commercial else "● 本地 5ms 引擎运行中"
+            ("◇ 本地免费 · 已激活登录" if PAYMENT_AND_REG_SUSPENDED else "◇ 领 450 积分体验 · 点击登录")
+            if self._commercial
+            else "● 本地 5ms 引擎运行中"
         )
         self.coach_badge_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
         sb_lay.addWidget(self.status_title_lbl)
@@ -606,9 +625,9 @@ class LookupWindow(QWidget):
         sb.setContentsMargins(18, 0, 16, 0)
         sb.setSpacing(18)
 
-        self.mode_normal_btn = HextechModeTab("26.23 常规模式", active=True)
+        self.mode_normal_btn = HextechModeTab("常规模式", active=True)
         self.mode_normal_btn.clicked.connect(lambda: self._trigger_mode_switch(self._normal_patch, "normal", ""))
-        self.mode_prism_btn = HextechModeTab("26.23 首次必棱彩", active=False)
+        self.mode_prism_btn = HextechModeTab("首次必棱彩", active=False)
         self.mode_prism_btn.clicked.connect(lambda: self._trigger_mode_switch(self._prism_patch, "first-prismatic", ""))
         self.mode_high_btn = HextechModeTab("26.22 前5%高分段", active=False)
         self.mode_high_btn.clicked.connect(lambda: self._trigger_mode_switch(self._high_band_patch, "normal", "high"))
@@ -685,11 +704,21 @@ class LookupWindow(QWidget):
             self.community_group_btn.clicked.connect(
                 lambda: self._on_open_community_group and self._on_open_community_group()
             )
+            if PAYMENT_AND_REG_SUSPENDED:
+                self.community_group_btn.hide()
         self.footer_coach_btn = HextechActionButton("呼叫参谋推演 F6", variant="cyan", pointed_right=True, height=34)
         self.footer_coach_btn.setMinimumWidth(172)
         self.footer_coach_btn.clicked.connect(lambda: self._on_test_coach and self._on_test_coach())
 
-        self.version_lbl = QLabel(f"v{APP_VERSION} · 26.23")
+        self.whats_new_btn = QPushButton("更新公告")
+        self.whats_new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.whats_new_btn.setToolTip("查看当前版本更新内容")
+        self.whats_new_btn.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #C8AA6E; font-size: 10px; padding: 0 4px; }"
+            "QPushButton:hover { color: #0AC8B9; text-decoration: underline; }"
+        )
+        self.whats_new_btn.clicked.connect(lambda: self._on_open_whats_new and self._on_open_whats_new())
+        self.version_lbl = QLabel(f"v{APP_VERSION}")
         self.version_lbl.setFont(latin_serif_font(9, bold=True, letter_spacing=1.5))
         self.version_lbl.setStyleSheet("border: none; background: transparent; color: #5B5A56;")
         grip = QSizeGrip(self)
@@ -703,6 +732,7 @@ class LookupWindow(QWidget):
         fl.addStretch(1)
         fl.addWidget(self.footer_coach_btn)
         fl.addSpacing(14)
+        fl.addWidget(self.whats_new_btn)
         fl.addWidget(self.version_lbl)
         fl.addWidget(grip)
         root.addWidget(footer)
@@ -776,6 +806,7 @@ class LookupWindow(QWidget):
             "combo_overlay_enabled": bool(self._cfg.combo_overlay_enabled),
             "force_all_modes": bool(self._cfg.force_all_modes),
             "auto_trigger_coach": bool(self._cfg.auto_trigger_coach),
+            "auto_trigger_picker_coach": bool(getattr(self._cfg, "auto_trigger_picker_coach", False)),
             "auto_first_prismatic_mode": bool(self._cfg.auto_first_prismatic_mode),
             "smart_picker_ai_gate": bool(self._cfg.smart_picker_ai_gate),
             "telemetry_enabled": bool(self._cfg.telemetry_enabled),
@@ -860,7 +891,7 @@ class LookupWindow(QWidget):
             nbl.addWidget(nl, 1)
             nbl.addWidget(claim_btn)
             nbl.addWidget(close_nb_btn)
-            nb.setVisible(not self._cfg.newbie_banner_dismissed)
+            nb.setVisible(not self._cfg.newbie_banner_dismissed and not PAYMENT_AND_REG_SUSPENDED)
             self.newbie_welcome_bar = nb
             outer_lay.addWidget(nb)
 
@@ -906,7 +937,7 @@ class LookupWindow(QWidget):
         self.detail_scroll.setWidget(self.detail_container)
         lay.addWidget(self.detail_scroll, 1)
 
-        placeholder = QLabel("◇ 请在左侧选择一名英雄查看 26.23 海克斯梯度与三件套路线")
+        placeholder = QLabel("◇ 请在左侧选择一名英雄查看海克斯梯度与三件套路线")
         placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         placeholder.setFont(display_font(12, bold=False, letter_spacing=1.2))
         placeholder.setStyleSheet("color: #A09B8C; padding: 60px;")
@@ -981,7 +1012,7 @@ class LookupWindow(QWidget):
         self.sp_mech_lbl.setWordWrap(True)
         self.sp_mech_lbl.setStyleSheet("border: none; background: transparent; color: #E2E8F0; font-size: 13px;")
 
-        self.sp_items_hdr = QLabel("◈ 26.23 专属推荐出装（本地引擎 + 参谋同步生效）")
+        self.sp_items_hdr = QLabel("◈ 专属推荐出装（本地引擎 + 参谋同步生效）")
         self.sp_items_hdr.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold; font-size: 12px;")
 
         self.sp_items_icons_wrap = QWidget()
@@ -1021,7 +1052,7 @@ class LookupWindow(QWidget):
 
         db = get_special_augment_db()
         db_hint = QLabel(
-            f"◈ 已加载 {len(db.entries)} 个 Patch {db.patch or '26.23'} 特殊海克斯流派配方"
+            f"◈ 已加载 {len(db.entries)} 个 Patch {db.patch or '26.24'} 特殊海克斯流派配方"
             f" · 支持在 {get_app_data_dir() / 'special_augment_builds.json'} 增量自定义覆盖"
         )
         db_hint.setWordWrap(True)
@@ -1204,7 +1235,7 @@ class LookupWindow(QWidget):
             if rest:
                 parts.append("【核心】" + " › ".join(_fmt_item(i) for i in rest))
         if not parts:
-            parts.append("按 26.23 全英雄实测绑定胜率榜动态匹配")
+            parts.append("按全英雄实测绑定胜率榜动态匹配")
         self.sp_items_lbl.setText("\n".join(parts))
         self.sp_avoid_lbl.setText(f"出装要点：{e.avoid_note}")
         self.sp_tip_lbl.setText(f"打法思路：{e.playstyle_tip}")
@@ -1399,6 +1430,8 @@ class LookupWindow(QWidget):
         self.login_btn.clicked.connect(lambda: self._on_login_click and self._on_login_click())
         self.recharge_btn = HextechActionButton("补充算力", variant="gold", height=30)
         self.recharge_btn.clicked.connect(lambda: self._on_recharge_click and self._on_recharge_click())
+        if PAYMENT_AND_REG_SUSPENDED:
+            self.recharge_btn.hide()
         self.logout_btn = HextechActionButton("切换账号 / 退出", variant="gold", height=30)
         self.logout_btn.clicked.connect(lambda: self._on_logout_click and self._on_logout_click())
         self.logout_btn.hide()
@@ -1698,7 +1731,7 @@ class LookupWindow(QWidget):
     def _on_status_box_clicked(self, event) -> None:
         if event is not None and event.button() != Qt.MouseButton.LeftButton:
             return
-        if self._commercial:
+        if self._commercial and not PAYMENT_AND_REG_SUSPENDED:
             st = self._lifecycle.state if self._lifecycle is not None else None
             if st == CoreEnergyState.GUEST_UNCLAIMED:
                 self._emit_core_action("register")
@@ -1851,7 +1884,8 @@ class LookupWindow(QWidget):
         st = snapshot.state
         if self.newbie_welcome_bar is not None:
             show_nb = (
-                st == CoreEnergyState.GUEST_UNCLAIMED
+                not PAYMENT_AND_REG_SUSPENDED
+                and st == CoreEnergyState.GUEST_UNCLAIMED
                 and not self._cfg.newbie_banner_dismissed
                 and not snapshot.snoozed
                 and not self._is_full_locked
@@ -1861,6 +1895,27 @@ class LookupWindow(QWidget):
         if self.seal_shelf_wrap is None or self.seal_active_bar is None:
             return
         if self._domino_unseal_in_progress:
+            return
+
+        if PAYMENT_AND_REG_SUSPENDED and st in (
+            CoreEnergyState.GUEST_UNCLAIMED,
+            CoreEnergyState.CORRODED_TRIAL_END,
+            CoreEnergyState.CORRODED_RETURNING,
+        ):
+            self.seal_shelf_wrap.hide()
+            self.seal_active_bar.hide()
+            if hasattr(self, "cutoff_gate_bar"):
+                self.cutoff_gate_bar.show()
+            if st == CoreEnergyState.GUEST_UNCLAIMED:
+                self.coach_badge_lbl.setText("◇ 本地免费 · 已激活登录")
+                self.coach_badge_lbl.setStyleSheet(
+                    "border: none; background: transparent; color: #5EEAD4; font-size: 11px; font-weight: bold;"
+                )
+            else:
+                self.coach_badge_lbl.setText("◇ 本地免费 · 云端余额不足")
+                self.coach_badge_lbl.setStyleSheet(
+                    "border: none; background: transparent; color: #C8AA6E; font-size: 11px; font-weight: bold;"
+                )
             return
 
         if st in (CoreEnergyState.SYSTEM_GATE, CoreEnergyState.DISABLED_BY_USER, CoreEnergyState.SYNCING):
@@ -1941,7 +1996,9 @@ class LookupWindow(QWidget):
                 )
             elif st == CoreEnergyState.PAID_LOW:
                 self.seal_active_lbl.setText(
-                    f"✦ 云端 AI 三重参谋运行中（约剩 {snapshot.est_matches} 局 · 点击右上角或上方按钮随时续充）"
+                    f"✦ 云端 AI 三重参谋运行中（约剩 {snapshot.est_matches} 局）"
+                    if PAYMENT_AND_REG_SUSPENDED
+                    else f"✦ 云端 AI 三重参谋运行中（约剩 {snapshot.est_matches} 局 · 点击右上角或上方按钮随时续充）"
                 )
                 self.seal_active_lbl.setStyleSheet(
                     "border: none; background: transparent; color: #FDE68A; font-size: 10px; font-weight: bold;"
@@ -2069,9 +2126,14 @@ class LookupWindow(QWidget):
                 btn_txt = ""
                 show_btn = False
             else:
-                msg = reason or "当前账号算力额度不足，全功能已锁定 · 请补充算力后立即解锁"
-                btn_txt = "立即补充算力"
-                show_btn = True
+                if PAYMENT_AND_REG_SUSPENDED:
+                    msg = reason or SERVICE_SUSPENSION_NOTICE
+                    btn_txt = ""
+                    show_btn = False
+                else:
+                    msg = reason or "当前账号算力额度不足，全功能已锁定 · 请补充算力后立即解锁"
+                    btn_txt = "立即补充算力"
+                    show_btn = True
             self._hero_locked_desc_lbl.setText(msg)
             self._special_locked_desc_lbl.setText(msg)
             self._hero_locked_action_btn.setText(btn_txt)
@@ -2088,6 +2150,7 @@ class LookupWindow(QWidget):
         qq = resolve_community_qq_group(wallet) if unlocked else ""
         if unlocked and qq:
             if self.account_group_btn is not None:
+                self.account_group_btn.setVisible(True)
                 self.account_group_btn.setText(f"◈ 交流群：{qq}")
                 self.account_group_btn.setToolTip(
                     f"已解锁付费玩家交流群 QQ：{qq}（点击弹窗一键复制群号）"
@@ -2098,11 +2161,13 @@ class LookupWindow(QWidget):
                     "QPushButton:hover { background-color: rgba(10, 200, 185, 58); color: #FFFFFF; }"
                 )
             if self.community_group_btn is not None:
+                self.community_group_btn.setVisible(True)
                 self.community_group_btn.setToolTip(
                     f"已解锁付费玩家交流群 QQ：{qq}（点击弹窗查看与一键复制）"
                 )
         else:
             if self.account_group_btn is not None:
+                self.account_group_btn.setVisible(not PAYMENT_AND_REG_SUSPENDED)
                 self.account_group_btn.setText("🔒 交流群（付费解锁）")
                 self.account_group_btn.setToolTip(
                     "完成任意一笔算力充值即可解锁 QQ 交流群（无注册门槛防脚本刷群策略，点击查看详情）"
@@ -2113,6 +2178,7 @@ class LookupWindow(QWidget):
                     "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; background-color: rgba(18, 34, 58, 230); }"
                 )
             if self.community_group_btn is not None:
+                self.community_group_btn.setVisible(not PAYMENT_AND_REG_SUSPENDED)
                 self.community_group_btn.setToolTip(
                     "付费用户可解锁官方玩家交流群（点击查看说明）"
                 )
@@ -2193,16 +2259,24 @@ class LookupWindow(QWidget):
             self._cutoff_code = cutoff_code or "NOT_LOGGED_IN"
             full_locked = self._cutoff_policy == "lock_all"
             self.account_user_lbl.setText("账号：未登录")
-            self.account_balance_lbl.setText("初始晶核：注册即赠 450 积分（约 1.5-2 局体验）")
-            self.account_est_lbl.setText(
-                "当前策略要求登录后解锁全部功能"
-                if full_locked
-                else "国内节点直连 · 按量分摊算力 · 服务期内有效"
-            )
-            self.coach_page_status.setText("云端 AI 实时参谋 · 初始晶核待认领")
-            self.coach_badge_lbl.setText(
-                "● 未登录 · 功能已锁定" if full_locked else "◇ 领 450 积分体验 · 点击登录"
-            )
+            if PAYMENT_AND_REG_SUSPENDED:
+                self.account_balance_lbl.setText("云端通道：激活与注册暂时关闭（已激活账号可正常登录）")
+                self.account_est_lbl.setText("本地大数据与 3-4 卡识别永久免费，无需登录")
+                self.coach_page_status.setText("云端 AI 实时参谋 · 已激活账号登录")
+                self.coach_badge_lbl.setText(
+                    "● 未登录 · 功能已锁定" if full_locked else "◇ 本地免费 · 已激活登录"
+                )
+            else:
+                self.account_balance_lbl.setText("初始晶核：注册即赠 450 积分（约 1.5-2 局体验）")
+                self.account_est_lbl.setText(
+                    "当前策略要求登录后解锁全部功能"
+                    if full_locked
+                    else "国内节点直连 · 按量分摊算力 · 服务期内有效"
+                )
+                self.coach_page_status.setText("云端 AI 实时参谋 · 初始晶核待认领")
+                self.coach_badge_lbl.setText(
+                    "● 未登录 · 功能已锁定" if full_locked else "◇ 领 450 积分体验 · 点击登录"
+                )
             self.coach_badge_lbl.setStyleSheet(
                 f"border: none; background: transparent; color: {'#F59E0B' if full_locked else '#5EEAD4'}; font-size: 11px; font-weight: bold;"
             )
@@ -2212,10 +2286,14 @@ class LookupWindow(QWidget):
                 or (
                     "请先登录 HexHelper 账号以解锁全部功能"
                     if full_locked
-                    else "新用户 10 秒注册即赠 450 积分（约 2 局智能 AI）· 本地大数据引擎永久免费"
+                    else (
+                        SERVICE_SUSPENSION_NOTICE
+                        if PAYMENT_AND_REG_SUSPENDED
+                        else "新用户 10 秒注册即赠 450 积分（约 2 局智能 AI）· 本地大数据引擎永久免费"
+                    )
                 )
             )
-            self.cutoff_action_btn.setText("领 450 积分")
+            self.cutoff_action_btn.setText("已激活账号登录" if PAYMENT_AND_REG_SUSPENDED else "领 450 积分")
             self.cutoff_action_btn.setVisible(True)
             self.cutoff_banner.show()
             self._apply_lock_all_ui(
@@ -2268,13 +2346,17 @@ class LookupWindow(QWidget):
             )
             self._style_cutoff_banner(is_system_gate=(code == "ACCOUNT_DISABLED" or full_locked))
             suffix = (
-                "（当前策略已锁定全部功能，请补充算力后立即解锁）"
+                "（当前策略已锁定全部功能）"
                 if full_locked
-                else "（本地 5ms 大数据持续免费护航 · 充能后立即破封）"
+                else (
+                    "（本地 5ms 大数据持续永久免费护航）"
+                    if PAYMENT_AND_REG_SUSPENDED
+                    else "（本地 5ms 大数据持续免费护航 · 充能后立即破封）"
+                )
             )
             self.cutoff_banner_lbl.setText(f"{reason_txt}{suffix}")
             self.cutoff_action_btn.setText("立即补充算力")
-            self.cutoff_action_btn.setVisible(code != "ACCOUNT_DISABLED")
+            self.cutoff_action_btn.setVisible(code != "ACCOUNT_DISABLED" and not PAYMENT_AND_REG_SUSPENDED)
             self.cutoff_banner.show()
             self._apply_lock_all_ui(full_locked, reason=self.cutoff_banner_lbl.text(), code=code)
         else:
@@ -2440,16 +2522,21 @@ class LookupWindow(QWidget):
         self.combo_overlay_chk.setChecked(self._cfg.combo_overlay_enabled)
         self.force_mode_chk = QCheckBox("在所有大乱斗/自定义房间启用选人浮窗")
         self.force_mode_chk.setChecked(self._cfg.force_all_modes)
-        self.coach_auto_chk = QCheckBox("AI 参谋就绪时，在开局/选牌/阵亡自动推演")
+        self.coach_auto_chk = QCheckBox("AI 参谋就绪时，在开局/阵亡/质变卡自动推演")
         self.coach_auto_chk.setChecked(self._cfg.auto_trigger_coach)
         self.auto_first_prismatic_chk = QCheckBox("首棱彩局自动切换大数据")
         self.auto_first_prismatic_chk.setToolTip(
             "首轮三选一全为棱彩海克斯时自动秒切至「首次必棱彩」大数据胜率表，对局结束后自动切回默认模式"
         )
         self.auto_first_prismatic_chk.setChecked(self._cfg.auto_first_prismatic_mode)
-        self.smart_picker_gate_chk = QCheckBox("选卡明显首选时跳过冗余AI")
+        self.picker_auto_coach_chk = QCheckBox("选卡自动问AI(默认关)")
+        self.picker_auto_coach_chk.setToolTip(
+            "默认关闭以节省积分：选卡阶段由本地秒级大数据/联动引擎即时评判，纠结时可随时按 F6 手动呼叫 AI 参谋；勾选后将在选卡停留时自动发云端推演"
+        )
+        self.picker_auto_coach_chk.setChecked(bool(getattr(self._cfg, "auto_trigger_picker_coach", False)))
+        self.smart_picker_gate_chk = QCheckBox("明显首选跳过AI")
         self.smart_picker_gate_chk.setToolTip(
-            "本地 0ms 大数据已给出显著首选且无联动冲突时跳过自动云端调用以节省积分（仍可随时按 F6 手动询问）"
+            "开启选卡自动问 AI 时，本地大数据已给出断层首选且无联动冲突则跳过冗余调用以节省积分（仍可随时按 F6 手动询问）"
         )
         self.smart_picker_gate_chk.setChecked(self._cfg.smart_picker_ai_gate)
         self.telemetry_chk = QCheckBox("匿名对局数据改进")
@@ -2469,7 +2556,16 @@ class LookupWindow(QWidget):
         chk_grid.addWidget(self.force_mode_chk, 1, 0)
         chk_grid.addWidget(self.coach_auto_chk, 1, 1)
         chk_grid.addWidget(self.auto_first_prismatic_chk, 2, 0)
-        chk_grid.addWidget(self.smart_picker_gate_chk, 2, 1)
+        picker_ai_row = QHBoxLayout()
+        picker_ai_row.setContentsMargins(0, 0, 0, 0)
+        picker_ai_row.setSpacing(10)
+        picker_ai_row.addWidget(self.picker_auto_coach_chk)
+        picker_ai_row.addWidget(self.smart_picker_gate_chk)
+        picker_ai_row.addStretch(1)
+        chk_grid.addLayout(picker_ai_row, 2, 1)
+        self.coach_auto_chk.toggled.connect(self._sync_picker_coach_chk_states)
+        self.picker_auto_coach_chk.toggled.connect(self._sync_picker_coach_chk_states)
+        self._sync_picker_coach_chk_states()
 
         tel_row = QHBoxLayout()
         tel_row.setContentsMargins(0, 0, 0, 0)
@@ -2512,8 +2608,17 @@ class LookupWindow(QWidget):
         )
         self.data_band_hint_lbl = QLabel("")
         self.data_band_hint_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 10px;")
+        self.high_band_beta_chk = QCheckBox("高分模式 (Beta)")
+        self.high_band_beta_chk.setStyleSheet("color: #0AC8B9; font-size: 11px; font-weight: bold;")
+        self.high_band_beta_chk.setToolTip(HIGH_BAND_BETA_WARNING_BODY)
+        self.high_band_beta_chk.blockSignals(True)
+        self.high_band_beta_chk.setChecked(bool(getattr(self._cfg, "high_band_beta_enabled", False)))
+        self.high_band_beta_chk.blockSignals(False)
+        self.high_band_beta_chk.toggled.connect(self._on_high_band_beta_toggled)
+
         band_row.addWidget(band_lbl)
         band_row.addWidget(self.data_band_combo)
+        band_row.addWidget(self.high_band_beta_chk)
         band_row.addWidget(self.data_band_hint_lbl, 1)
         chk_grid.addLayout(band_row, 3, 1)
 
@@ -2742,6 +2847,10 @@ class LookupWindow(QWidget):
             self._on_switch_dataset(patch, mode, band)
 
     def _format_initial_key_hint(self) -> str:
+        if self._cfg.coach_mode == "antigravity":
+            return f"◇ 外部 Antigravity 桥接模式 (127.0.0.1:{self._cfg.bridge_port})，无需填写 Gemini API Key"
+        if self._cfg.coach_mode == "off":
+            return "◇ 已关闭 AI 参谋，当前仅运行本地 5ms 大数据引擎"
         eff_key = self._cfg.resolved_gemini_api_key()
         proxy_s = self._cfg.proxy_url or "直连（无代理）"
         if eff_key:
@@ -2762,12 +2871,20 @@ class LookupWindow(QWidget):
             self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
             self.toggle_key_btn.setText("显示")
 
+    def _sync_picker_coach_chk_states(self, *_args: object) -> None:
+        if hasattr(self, "picker_auto_coach_chk") and hasattr(self, "coach_auto_chk"):
+            auto_on = bool(self.coach_auto_chk.isChecked())
+            self.picker_auto_coach_chk.setEnabled(auto_on)
+            if hasattr(self, "smart_picker_gate_chk"):
+                self.smart_picker_gate_chk.setEnabled(auto_on and bool(self.picker_auto_coach_chk.isChecked()))
+
     def _collect_cfg_from_ui(self) -> AppConfig:
         self._cfg.lockfile_path = self.lockfile_edit.text().strip()
         self._cfg.auto_peek_on_death = self.peek_chk.isChecked()
         self._cfg.combo_overlay_enabled = self.combo_overlay_chk.isChecked()
         self._cfg.force_all_modes = self.force_mode_chk.isChecked()
         self._cfg.auto_trigger_coach = self.coach_auto_chk.isChecked()
+        self._cfg.auto_trigger_picker_coach = bool(self.picker_auto_coach_chk.isChecked())
         self._cfg.auto_first_prismatic_mode = self.auto_first_prismatic_chk.isChecked()
         self._cfg.smart_picker_ai_gate = self.smart_picker_gate_chk.isChecked()
         self._cfg.telemetry_enabled = self.telemetry_chk.isChecked()
@@ -2775,6 +2892,8 @@ class LookupWindow(QWidget):
         if hasattr(self, "data_band_combo") and self.data_band_combo is not None:
             band_val = str(self.data_band_combo.currentData() or "all").strip().lower()
             self._cfg.data_band_mode = band_val if band_val in DATA_BAND_MODES else "all"
+        if hasattr(self, "high_band_beta_chk") and self.high_band_beta_chk is not None:
+            self._cfg.high_band_beta_enabled = bool(self.high_band_beta_chk.isChecked())
         if hasattr(self, "client_locale_combo") and self.client_locale_combo is not None:
             self._cfg.client_locale = normalize_client_locale(self.client_locale_combo.currentData())
         if self._commercial:
@@ -2787,6 +2906,8 @@ class LookupWindow(QWidget):
             self._cfg.proxy_url = self.proxy_edit.text().strip()
         if self.coach_mode_combo is not None:
             self._cfg.coach_mode = str(self.coach_mode_combo.currentData() or "auto")
+            if self._cfg.coach_mode in ("auto", "antigravity"):
+                self._cfg.bridge_enabled = True
         if self.gemini_key_edit is not None:
             self._cfg.gemini_api_key = self.gemini_key_edit.text().strip()
         if self.gemini_model_combo is not None:
@@ -2805,8 +2926,13 @@ class LookupWindow(QWidget):
         if self._on_save_settings:
             self._on_save_settings(cfg)
         self.test_gemini_btn.setEnabled(False)
-        test_lbl = "自适应快速自检 low" if cfg.gemini_adaptive_thinking else cfg.gemini_thinking_level
-        self.gemini_conn_status_lbl.setText(f"⏳ 正在通过 {cfg.proxy_url or '直连'} 验证 {cfg.gemini_model} ({test_lbl}) 并预热长连接...")
+        if cfg.coach_mode == "antigravity":
+            self.gemini_conn_status_lbl.setText(
+                f"⏳ 正在检测外部本地桥接 (127.0.0.1:{cfg.bridge_port}) 与 Antigravity 轮巡心跳..."
+            )
+        else:
+            test_lbl = "自适应快速自检 low" if cfg.gemini_adaptive_thinking else cfg.gemini_thinking_level
+            self.gemini_conn_status_lbl.setText(f"⏳ 正在通过 {cfg.proxy_url or '直连'} 验证 {cfg.gemini_model} ({test_lbl}) 并预热长连接...")
         self.gemini_conn_status_lbl.setStyleSheet("border: none; background: transparent; color: #FBBF24; font-size: 11px;")
         if self._on_test_gemini:
             self._on_test_gemini(cfg)
@@ -2829,6 +2955,23 @@ class LookupWindow(QWidget):
             self.coach_badge_lbl.setText(badge_text or "● AI 参谋在线")
             self.coach_badge_lbl.setStyleSheet("border: none; background: transparent; color: #09C269; font-size: 11px; font-weight: bold;")
             self.coach_page_status.setText(banner_text or "AI 实时参谋 · ● 在线已就绪")
+            if (
+                not self._commercial
+                and self.gemini_conn_status_lbl is not None
+                and (
+                    self._cfg.coach_mode == "antigravity"
+                    or self.gemini_conn_status_lbl.text().startswith("✕ ")
+                )
+            ):
+                if self._cfg.coach_mode == "antigravity":
+                    self.gemini_conn_status_lbl.setText(
+                        f"✓ 外部 Antigravity 桥接 (127.0.0.1:{self._cfg.bridge_port}) 心跳在线，已就绪"
+                    )
+                else:
+                    self.gemini_conn_status_lbl.setText(self._format_initial_key_hint())
+                self.gemini_conn_status_lbl.setStyleSheet(
+                    "border: none; background: transparent; color: #09C269; font-size: 11px;"
+                )
         else:
             self.coach_badge_lbl.setText(badge_text or "● 本地 5ms 引擎运行中")
             self.coach_badge_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
@@ -2955,10 +3098,46 @@ class LookupWindow(QWidget):
             )
             self.locale_ocr_hint_lbl.setToolTip(msg)
 
+    def _on_high_band_beta_toggled(self, checked: bool) -> None:
+        if checked and not bool(getattr(self._cfg, "high_band_beta_acked", False)):
+            ans = QMessageBox.question(
+                self,
+                HIGH_BAND_BETA_WARNING_TITLE,
+                HIGH_BAND_BETA_WARNING_BODY,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._cfg.high_band_beta_acked = True
+            else:
+                self.high_band_beta_chk.blockSignals(True)
+                self.high_band_beta_chk.setChecked(False)
+                self.high_band_beta_chk.blockSignals(False)
+        self._refresh_data_band_hint()
+
     def _refresh_data_band_hint(self) -> None:
         if not hasattr(self, "data_band_hint_lbl") or self.data_band_hint_lbl is None:
             return
-        text, color, tooltip = resolve_lookup_band_hint(self._store)
+        if getattr(self, "high_band_beta_chk", None) is not None and self.high_band_beta_chk.isChecked():
+            has_self = bool(
+                self._store is not None
+                and callable(getattr(self._store, "has_self_high_items", None))
+                and self._store.has_self_high_items()
+            )
+            if has_self:
+                text, color, tooltip = (
+                    "Beta · 自研高分包已就绪",
+                    "#0AC8B9",
+                    "已载入自研高分出装 overlay；达到单英雄样本门槛自动生效，不足时实时回退全量",
+                )
+            else:
+                text, color, tooltip = (
+                    "Beta · 高分包积累中(全量回退)",
+                    "#FBBF24",
+                    "本地暂无达标自研高分 overlay，对局推荐将自动回退全量常态",
+                )
+        else:
+            text, color, tooltip = resolve_lookup_band_hint(self._store)
         self.data_band_hint_lbl.setText(text)
         self.data_band_hint_lbl.setStyleSheet(
             f"border: none; background: transparent; color: {color}; font-size: 10px;"
@@ -3133,6 +3312,13 @@ class LookupWindow(QWidget):
             sp_lbl.setMinimumWidth(0)
             sp_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
             title_col.addWidget(sp_lbl)
+        from hex_helper.data.hero_insights import get_hero_skill_order
+        from hex_helper.ui.tactical_hints_widgets import SkillOrderChip
+        _sk_order = get_hero_skill_order(hid)
+        if _sk_order is not None:
+            _sk_chip = SkillOrderChip()
+            _sk_chip.set_skill_order(_sk_order, compact_in_game=False)
+            title_col.addWidget(_sk_chip)
         bh.addLayout(title_col, 1)
 
         # Metallic KPI Tiles with sculpted Cinzel numerals (compact padding so 940px never clips!)
@@ -3285,8 +3471,31 @@ class LookupWindow(QWidget):
                 "border-radius: 2px; padding: 6px 10px; color: #F0E6D2; font-size: 11px;"
             )
             self.detail_lay.addWidget(sig_lbl)
+        from hex_helper.scoring.matchup_optimizer import _infer_static_default_profile
+        from hex_helper.scoring.trap_warnings import evaluate_trap_warnings
+        _lk_profile = _infer_static_default_profile(self._store, hid)
+        _lk_warns = evaluate_trap_warnings(
+            hero_id=hid,
+            profile=_lk_profile,
+            owned_items=(),
+            owned_complete_count=0,
+            selected_augments=(),
+            threat=None,
+            ally_ap_count=0,
+            candidate_ids=(),
+            max_warnings=2,
+        )
+        if _lk_warns:
+            _warn_txt = "  |  ".join(f"慎出{w.item_name}→改{w.alternative_name}({w.reason})" for w in _lk_warns)
+            _warn_lbl = QLabel(f"⚠ 常见陷阱：{ _warn_txt }")
+            _warn_lbl.setWordWrap(True)
+            _warn_lbl.setStyleSheet(
+                "background-color: rgba(68, 28, 18, 175); border: 1px solid rgba(248, 113, 113, 120); "
+                "border-radius: 2px; padding: 4px 8px; color: #FECACA; font-size: 10px;"
+            )
+            self.detail_lay.addWidget(_warn_lbl)
         if builds:
-            b_hdr = QLabel("◈  26.23 高胜率有序三件套")
+            b_hdr = QLabel("◈  高胜率有序三件套")
             b_hdr.setFont(display_font(11, bold=True, letter_spacing=1.5))
             b_hdr.setStyleSheet("color: #C8AA6E; padding-top: 2px;")
             self.detail_lay.addWidget(b_hdr)

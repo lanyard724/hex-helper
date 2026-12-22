@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +14,8 @@ from hex_helper.aram_elo.seed_crawler import (
     LcuMatchHistoryAdapter,
     inspect_cn_timeline_structure,
 )
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _build_minimal_game_detail(game_id: int, raw_puuid: str = "raw-probe-puuid-001") -> dict[str, Any]:
@@ -42,6 +46,15 @@ def _build_minimal_game_detail(game_id: int, raw_puuid: str = "raw-probe-puuid-0
             }
         ],
     }
+
+
+def _load_cli_module() -> Any:
+    script_path = PROJECT_ROOT / "scripts" / "run_m4_seed_pipeline.py"
+    spec = importlib.util.spec_from_file_location("run_m4_seed_pipeline", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_inspect_cn_timeline_structure_unavailable_inputs() -> None:
@@ -285,3 +298,42 @@ def test_lcu_probe_endpoints_with_game_id_compat_and_verdicts(monkeypatch: pytes
     offline_adapter = LcuMatchHistoryAdapter(preferred_lockfile="Z:/nonexistent/lockfile", min_interval_s=0.0)
     offline_rep = offline_adapter.probe_endpoints(game_id=12345)
     assert offline_rep["online"] is False
+
+
+def test_run_m4_seed_pipeline_cli_passes_game_id_to_probe_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli_mod = _load_cli_module()
+    captured_calls: list[int | None] = []
+
+    class _FakeAdapter:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def probe_endpoints(self, *, game_id: int | None = None) -> dict[str, Any]:
+            captured_calls.append(game_id)
+            return {
+                "online": False,
+                "reason": "offline",
+                "target_game_id": game_id,
+                "probes": {},
+                "contracts": [],
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "LcuMatchHistoryAdapter", _FakeAdapter)
+
+    rc_with_id = cli_mod.main(["--mode", "probe", "--game-id", "12345"])
+    assert rc_with_id == 0
+    out_with_id = json.loads(capsys.readouterr().out)
+    assert out_with_id["target_game_id"] == 12345
+
+    rc_default = cli_mod.main(["--mode", "probe"])
+    assert rc_default == 0
+    out_default = json.loads(capsys.readouterr().out)
+    assert out_default["target_game_id"] is None
+
+    assert captured_calls == [12345, None]

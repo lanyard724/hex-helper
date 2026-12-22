@@ -213,6 +213,7 @@ def test_controller_open_recharge_dialog_wires_modal_feedback_lifecycle(
                 return orig_exec(self_dlg)
 
             monkeypatch.setattr(RechargeDialog, "exec", _wrapped_recharge_exec)
+            monkeypatch.setattr(app_mod, "PAYMENT_AND_REG_SUSPENDED", False)
 
             ctrl.open_recharge_dialog()
 
@@ -230,7 +231,7 @@ def test_controller_open_recharge_dialog_wires_modal_feedback_lifecycle(
 
 
 def test_v1561_hotfix_version_and_worktree_isolation() -> None:
-    assert edition_mod.APP_VERSION == "1.5.8"
-    assert hex_helper.__version__ == "1.5.8"
+    assert edition_mod.APP_VERSION == "1.7.1.2"
+    assert hex_helper.__version__ == "1.7.1.2"
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.8"' in pyproject
+    assert 'version = "1.7.1.2"' in pyproject

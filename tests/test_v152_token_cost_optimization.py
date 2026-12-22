@@ -368,9 +368,9 @@ def test_augment_selected_15s_dedup_and_transformative_flag_and_prompt_sync(
         assert submit_spy.call_count == 1
 
         # Genuine transformative pivot sets transformative_overhaul=True and bypasses dedup
-        ctrl.sm.add_selected_augment("1048")
+        ctrl.sm.add_selected_augment("1152")
         ctrl.sm.allow_plan_overhaul = True
-        ctrl.sm.plan_overhaul_reason = "海克斯变阵：珠光护手"
+        ctrl.sm.plan_overhaul_reason = "海克斯变阵：钢化你心"
         req2 = ctrl.trigger_coach_request("augment_selected")
         assert req2 is not None
         assert req2.committed_build_plan["transformative_overhaul"] is True
@@ -467,3 +467,330 @@ def test_ground_coach_advice_normalizes_build_path_and_blocks_hallucinated_pipes
     assert grounded_slot1_blocked.next_items == []
     assert grounded_slot1_blocked.build_path == ["卢登的伙伴"]
     assert stats_slot1_blocked["invalid_route_blocked"] == 2
+
+
+def test_v162_augment_selected_advances_90s_warmup_cooldown(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hex_helper.data.provider import AugmentInfo
+    from hex_helper.vision.detector import DetectedCard, PickerDetectionResult
+
+    fake_now = [100.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: fake_now[0])
+
+    store = _make_store(tmp_path)
+    sm = HexStateMachine(store=store)
+    enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 8, 1, 0, 1, ("3071",))
+    me_alive = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 1, 0, 2, ("1058",))
+
+    eff0 = sm.on_live_snapshot(LiveMatchSnapshot(100.0, me_alive, (me_alive,), (enemy,), 1400.0), "99", now_mono=100.0, store=store)
+    assert eff0.coach_trigger == "game_start"
+
+    # Simulate picker open -> click slot 0 -> close debounce -> augment_selected at t=195.0
+    cards = (
+        DetectedCard(0, AugmentInfo("1001", "海克斯1", "silver"), 0.9, (0, 0, 100, 100), "silver"),
+        DetectedCard(1, AugmentInfo("1002", "海克斯2", "gold"), 0.9, (120, 0, 220, 100), "gold"),
+        DetectedCard(2, AugmentInfo("1048", "珠光护手", "prismatic"), 0.9, (240, 0, 340, 100), "prismatic"),
+    )
+    fake_now[0] = 190.0
+    sm.on_picker_result(PickerDetectionResult(True, True, False, cards), clicked_slot=None, now_mono=190.0)
+    t_close_start = 195.0 - float(sm.PICKER_CLOSE_DEBOUNCE_S) - 0.1
+    fake_now[0] = t_close_start
+    sm.on_picker_result(PickerDetectionResult(False, False, False, ()), clicked_slot=0, now_mono=t_close_start)
+    fake_now[0] = 195.0
+    eff_pick = sm.on_picker_result(PickerDetectionResult(False, False, False, ()), clicked_slot=None, now_mono=195.0)
+    assert eff_pick.coach_trigger == "augment_selected"
+    assert sm._last_warmup_coach_mono == 195.0
+
+    # Within 90s of augment_selected (t=200 & t=250) -> pre_death_warmup stays suppressed
+    for t_s in (200.0, 250.0):
+        fake_now[0] = t_s
+        eff_sup = sm.on_live_snapshot(
+            LiveMatchSnapshot(t_s, me_alive, (me_alive,), (enemy,), 2200.0),
+            "99",
+            now_mono=t_s,
+            store=store,
+        )
+        assert eff_sup.coach_trigger == ""
+
+    # After 90s cooldown expires (t=290.0) -> pre_death_warmup fires normally
+    fake_now[0] = 290.0
+    eff_warm = sm.on_live_snapshot(
+        LiveMatchSnapshot(290.0, me_alive, (me_alive,), (enemy,), 2200.0),
+        "99",
+        now_mono=290.0,
+        store=store,
+    )
+    assert eff_warm.coach_trigger == "pre_death_warmup"
+
+    # Controller trigger_coach_request("augment_selected") also advances sm._last_warmup_coach_mono
+    ctrl, _submit_spy = _make_controller(qapp, tmp_path, monkeypatch, "appdata_v162_aug_cd")
+    try:
+        ctrl.sm.state = GameState.IN_GAME
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(120.0, me_alive, (me_alive,), (enemy,), 1500.0))
+        fake_now[0] = 350.0
+        ctrl.sm.add_selected_augment("1002")
+        ctrl.trigger_coach_request("augment_selected")
+        assert ctrl.sm._last_warmup_coach_mono >= 350.0
+    finally:
+        _cleanup(ctrl, qapp)
+
+
+def test_v162_short_20s_warmup_reuse_relaxes_gold_and_checks_core_threats(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_now = [100.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: fake_now[0])
+
+    ctrl, submit_spy = _make_controller(qapp, tmp_path, monkeypatch, "appdata_v162_short_win")
+    try:
+        ctrl.store.static.items["3031"] = ItemStaticInfo(
+            "3031", "无尽之刃", 3400, ("Damage", "CriticalStrike"), {"FlatPhysicalDamageMod": 70.0}, category="complete_equipment"
+        )
+        ctrl.store.static.items["3075"] = ItemStaticInfo(
+            "3075", "荆棘之甲", 2450, ("Armor", "Health"), {"FlatArmorMod": 75.0}, has_grievous=True, category="complete_equipment"
+        )
+        monkeypatch.setattr(ctrl, "_should_defer_death_coach", lambda _s: False)
+
+        enemy_base = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 8, 2, 1, 1, ("3071",))
+        me_alive = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 2, 0, 3, ("1058",))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(120.0, me_alive, (me_alive,), (enemy_base,), 1200.0))
+        submit_spy.reset_mock()
+
+        base_enemy_sig = ctrl.sm._enemy_build_signature(
+            LiveMatchSnapshot(190.0, me_alive, (me_alive,), (enemy_base,), 1200.0),
+            store=ctrl.store,
+        )
+        ctrl._latest_advice = CoachAdvicePayload(request_id="req-warm-short", tactical_summary="预热建议")
+
+        # 1. Age=10s (<20s), +1100G surge crossing locked_cost AND enemy adding non-core offense (3031 IE) -> STILL REUSES CACHE!
+        fake_now[0] = 200.0
+        ctrl._last_warmup_advice_mono = 190.0
+        ctrl._last_warmup_advice_enemy_sig = base_enemy_sig
+        ctrl._last_warmup_advice_items_sig = ("1058",)
+        ctrl._last_warmup_advice_gold = 1200.0
+        ctrl._last_warmup_advice_locked_cost = 1700
+        enemy_offense = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 9, 3, 1, 1, ("3071", "3031"))
+        me_dead1 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 9, 2, 5, 3, ("1058",))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(200.0, me_dead1, (me_dead1,), (enemy_offense,), 2300.0))
+        assert submit_spy.call_count == 0
+
+        # Respawn alive
+        fake_now[0] = 220.0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(220.0, me_alive, (me_alive,), (enemy_offense,), 2300.0))
+
+        # 2. Age=10s (<20s), enemy adds core defense/GW item (3075 Thornmail) -> INVALIDATES cache and dispatches!
+        fake_now[0] = 300.0
+        ctrl.sm._last_death_coach_mono = 100.0
+        ctrl._last_warmup_advice_mono = 290.0
+        ctrl._last_warmup_advice_enemy_sig = ctrl.sm._enemy_build_signature(
+            LiveMatchSnapshot(290.0, me_alive, (me_alive,), (enemy_offense,), 1500.0),
+            store=ctrl.store,
+        )
+        enemy_core_def = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 10, 4, 1, 2, ("3071", "3031", "3075"))
+        me_dead2 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 10, 2, 6, 3, ("1058",))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(300.0, me_dead2, (me_dead2,), (enemy_core_def,), 1500.0))
+        assert submit_spy.call_count == 1
+        assert submit_spy.call_args.args[0].trigger_reason == "death_enemy_build_changed"
+
+        # Respawn alive
+        fake_now[0] = 320.0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(320.0, me_alive, (me_alive,), (enemy_core_def,), 1500.0))
+
+        # 3. Age=10s (<20s), own items changed ("1058" -> "1058","3020") while falling behind -> INVALIDATES cache!
+        fake_now[0] = 400.0
+        ctrl.sm._last_death_coach_mono = 100.0
+        ctrl._last_warmup_advice_mono = 390.0
+        ctrl._last_warmup_advice_enemy_sig = ctrl.sm._enemy_build_signature(
+            LiveMatchSnapshot(390.0, me_alive, (me_alive,), (enemy_core_def,), 1500.0),
+            store=ctrl.store,
+        )
+        ctrl._last_warmup_advice_items_sig = ("1058",)
+        me_dead3 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 10, 2, 7, 3, ("1058", "3020"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(400.0, me_dead3, (me_dead3,), (enemy_core_def,), 1500.0))
+        assert submit_spy.call_count == 2
+    finally:
+        _cleanup(ctrl, qapp)
+
+
+def test_v162_routine_death_local_short_circuit_preserves_50s_cooldown(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_now = [100.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: fake_now[0])
+
+    ctrl, submit_spy = _make_controller(qapp, tmp_path, monkeypatch, "appdata_v162_short_circuit")
+    try:
+        ctrl.store.static.items["4645"] = ItemStaticInfo(
+            "4645", "影焰", 3200, ("SpellDamage",), {"FlatMagicDamageMod": 115.0}, category="complete_equipment", components=("1058",)
+        )
+        monkeypatch.setattr(ctrl, "_should_defer_death_coach", lambda _s: False)
+
+        enemy_base = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 8, 2, 1, 1, ("3071",))
+        me_2comp_boots = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 2, 0, 3, ("6655", "3089", "3020", "1058"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(100.0, me_2comp_boots, (me_2comp_boots,), (enemy_base,), 1200.0))
+        submit_spy.reset_mock()
+        ctrl._latest_advice = CoachAdvicePayload(request_id="req-lock-ok", tactical_summary="按核心出装推进")
+        prev_cd_anchor = float(ctrl.sm._last_death_coach_mono)
+
+        # 1. t=200s: enemy unchanged, KDA 2/2/3 (not falling behind), gold=1800G, 2 complete (<5) + T2 boots -> 0ms short-circuit!
+        fake_now[0] = 200.0
+        me_dead1 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 8, 2, 2, 3, ("6655", "3089", "3020", "1058"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(200.0, me_dead1, (me_dead1,), (enemy_base,), 1800.0))
+        assert submit_spy.call_count == 0
+        assert ctrl.sm._last_death_coach_mono == prev_cd_anchor
+
+        # Respawn alive
+        fake_now[0] = 210.0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(210.0, me_2comp_boots, (me_2comp_boots,), (enemy_base,), 1800.0))
+
+        # 2. t=220s (only 20s later, <50s cooldown): enemy completes 3084 -> MUST NOT be blocked by short-circuit cooldown!
+        fake_now[0] = 220.0
+        enemy_changed = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 9, 4, 1, 2, ("3071", "3084"))
+        me_dead2 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 9, 2, 3, 3, ("6655", "3089", "3020", "1058"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(220.0, me_dead2, (me_dead2,), (enemy_changed,), 1800.0))
+        assert submit_spy.call_count == 1
+        assert submit_spy.call_args.args[0].trigger_reason == "death_enemy_build_changed"
+
+        # Respawn alive and reset cooldown >=50s
+        fake_now[0] = 290.0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(290.0, me_2comp_boots, (me_2comp_boots,), (enemy_changed,), 1800.0))
+
+        # 3. t=300s: falling_behind (1/6/2) bypasses short-circuit even with unchanged enemy & <5 complete
+        fake_now[0] = 300.0
+        me_behind = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 9, 1, 6, 2, ("6655", "3089", "3020", "1058"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(300.0, me_behind, (me_behind,), (enemy_changed,), 900.0))
+        assert submit_spy.call_count == 2
+
+        # Respawn alive and advance >=50s
+        fake_now[0] = 390.0
+        me_5comp = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 16, 10, 6, 8, ("6655", "3089", "3135", "4645", "3084"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(390.0, me_5comp, (me_5comp,), (enemy_changed,), 1500.0))
+
+        # 4. t=400s: 5 complete items bypasses routine short-circuit even when enemy unchanged & not falling behind
+        fake_now[0] = 400.0
+        me_5comp_dead = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 16, 10, 7, 8, ("6655", "3089", "3135", "4645", "3084"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(400.0, me_5comp_dead, (me_5comp_dead,), (enemy_changed,), 1500.0))
+        assert submit_spy.call_count == 3
+    finally:
+        _cleanup(ctrl, qapp)
+
+
+def test_v162_commercial_default_tier_a_and_explicit_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hex_helper.config import AppConfig, _default_coach_tier
+
+    monkeypatch.setenv("HEX_EDITION", "commercial")
+    assert _default_coach_tier() == "a"
+    assert AppConfig().coach_tier == "a"
+    assert AppConfig.from_dict({}).coach_tier == "a"
+    assert AppConfig.from_dict({"coach_tier": "auto"}).coach_tier == "auto"
+    assert AppConfig.from_dict({"coach_tier": "b"}).coach_tier == "b"
+
+
+def test_v162_anti_shuffle_advice_suggestion_keeps_committed_plan_and_renders_pivot_banner(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hex_helper.bridge.protocol import CoachAdviceItem
+
+    ctrl, _submit_spy = _make_controller(qapp, tmp_path, monkeypatch, "appdata_v162_anti_shuffle")
+    try:
+        ctrl.store.static.items["4645"] = ItemStaticInfo(
+            "4645", "影焰", 3200, ("SpellDamage",), {"FlatMagicDamageMod": 115.0}, category="complete_equipment", components=("1058",)
+        )
+        ctrl.store.static.items["3165"] = ItemStaticInfo(
+            "3165", "莫雷洛秘典", 2200, ("SpellDamage",), {"FlatMagicDamageMod": 75.0}, has_grievous=True, category="complete_equipment"
+        )
+        enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 10, 4, 1, 2, ("3071",))
+        me = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 10, 2, 1, 3, ("6655", "1058"))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(200.0, me, (me,), (enemy,), 1200.0))
+
+        ctrl.sm.locked_next_item = "4645"
+        ctrl.sm.committed_plan = ["4645", "3089", "3135"]
+        ctrl.edge_drawer.set_committed_plan(ctrl.sm.committed_plan, ctrl.sm.locked_next_item, "")
+        adv = CoachAdvicePayload(
+            request_id=ctrl._latest_request_id or "req-anti-shuffle",
+            next_items=[
+                CoachAdviceItem("4645", "影焰", "下件必出", "已买散件先合完"),
+                CoachAdviceItem("3165", "莫雷洛秘典", "更换建议", "先合完影焰再补：重伤限亚托克斯回复"),
+            ],
+            build_path=["影焰", "灭世者的死亡之帽", "虚空之杖"],
+            tactical_summary="优先挂重伤限制亚托克斯回复续航",
+        )
+        ctrl._on_coach_advice(adv, 400)
+        qapp.processEvents()
+
+        # 更换建议 MUST NOT mutate or shuffle committed_plan or replace locked next item
+        assert ctrl.sm.locked_next_item == "4645"
+        assert ctrl.sm.committed_plan == ["4645", "3089", "3135"]
+        assert "影焰" in ctrl.edge_drawer.next_item_title_lbl.text()
+        assert not ctrl.edge_drawer.pivot_banner_lbl.isHidden()
+        assert "莫雷洛秘典" in ctrl.edge_drawer.pivot_banner_lbl.text()
+        assert "更换建议" in ctrl.edge_drawer.pivot_banner_lbl.text()
+
+        # trigger_coach_request MUST compute sunk_gold when components of locked_next_item are owned
+        req = ctrl.trigger_coach_request("manual_f6")
+        assert req is not None
+        locked_payload = req.committed_build_plan.get("locked_next_item")
+        assert isinstance(locked_payload, dict)
+        assert locked_payload["sunk_gold"] == 1200
+        assert locked_payload["total_gold"] == 3200
+    finally:
+        _cleanup(ctrl, qapp)
+
+
+def test_v162_midgame_owned_swap_banner_renders_refund_and_keeps_primary_next_item(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hex_helper.bridge.protocol import CoachAdviceItem
+    from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path / "appdata_v162_swap_banner"))
+    store = _make_store(tmp_path)
+    store.static.items.update(
+        {
+            "6676": ItemStaticInfo("6676", "收集者", 3000, ("Damage",), {"FlatPhysicalDamageMod": 50.0}, category="complete_equipment"),
+            "3036": ItemStaticInfo("3036", "多米尼克领主的致意", 3100, ("Damage",), {"FlatPhysicalDamageMod": 35.0}, category="complete_equipment"),
+            "3033": ItemStaticInfo("3033", "凡性的提醒", 3200, ("Damage",), {"FlatPhysicalDamageMod": 35.0}, has_grievous=True, category="complete_equipment"),
+            "6697": ItemStaticInfo("6697", "育恩塔尔荒野箭", 3000, ("Damage",), {"FlatPhysicalDamageMod": 50.0}, category="complete_equipment"),
+            "3031": ItemStaticInfo("3031", "无尽之刃", 3400, ("Damage",), {"FlatPhysicalDamageMod": 70.0}, category="complete_equipment"),
+        }
+    )
+    drawer = EdgeBuildDrawer()
+    try:
+        drawer.set_expanded(True)
+        drawer.show()
+        my_items = ("6697", "3031", "3036", "3071")  # 4 complete items, not full build
+        drawer.set_committed_plan(["6676", "6655"], "6676", "")
+        adv = CoachAdvicePayload(
+            request_id="req-mid-swap",
+            next_items=[
+                CoachAdviceItem("6676", "收集者", "下件必出", "稳推核心，盯防蒙多"),
+                CoachAdviceItem("3033", "凡性的提醒", "更换建议", "卖多米尼克领主的致意换凡性的提醒：补重伤限回复"),
+            ],
+            build_path=["收集者"],
+            tactical_summary="换装针对蒙多，保持阵型反打",
+            swap_sell_id="3036",
+        )
+        drawer.set_coach_advice(adv, allow_auto_expand=False)
+        drawer.refresh_match_view(store, "99", [], my_items, 1200.0, None, [], next_plan=None)
+        qapp.processEvents()
+
+        assert "收集者" in drawer.next_item_title_lbl.text()
+        assert not drawer.pivot_banner_lbl.isHidden()
+        banner = drawer.pivot_banner_lbl.text()
+        assert "卖【多米尼克领主的致意】→换【凡性的提醒】" in banner
+        assert "退2170G" in banner
+        assert "净需1030G" in banner
+    finally:
+        drawer.close()
+        qapp.processEvents()

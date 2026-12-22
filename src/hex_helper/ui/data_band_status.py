@@ -6,6 +6,14 @@ from typing import Any
 
 _HIGH_BAND_MODES: frozenset[str] = frozenset({"high", "blended"})
 
+HIGH_BAND_BETA_WARNING_TITLE = "高分模式 (Beta) 实验性风险提示"
+HIGH_BAND_BETA_WARNING_BODY = (
+    "高分模式（Beta）基于 HexHelper 玩家社区真实高分段样本（个人非躺赢高分样本与高均分整局）独立训练生成，默认处于关闭状态。\n\n"
+    "1. 当前仍处于实验验证期，覆盖英雄数量随每日对局持续扩充；\n"
+    "2. 若本局所用英雄暂未满足高分有效样本门槛，客户端与 AI 参谋将实时自动回退至全量常态出装，绝不虚构凑数；\n"
+    "3. 建议仅在高节奏对抗或尝试高分段节奏打法时开启，确认后可随时取消勾选恢复默认。"
+)
+
 _LOOKUP_HINT_FULL: tuple[str, str, str] = (
     "✓ 支持高分 Top5%",
     "#0AC8B9",
@@ -96,6 +104,13 @@ def resolve_champ_select_band_header(
     """Return ``(text, style_sheet, tooltip)`` for ChampSelectOverlay's header patch label."""
     prefix = str(ver_prefix or "").strip()
     eff_band = str(band_mode or "all").strip().lower()
+    if eff_band == "high_beta":
+        txt = f"{prefix} · Beta(选人全量)" if prefix else "Beta(选人全量)"
+        return (
+            txt,
+            "color: #A09B8C; font-size: 10px; font-weight: bold;",
+            "高分模式（Beta）仅影响局内达标英雄出装，选人胜率与海克斯维持全量数据",
+        )
     if eff_band not in _HIGH_BAND_MODES:
         return (prefix, "color: #C8AA6E; font-size: 11px;", "")
 
@@ -118,3 +133,38 @@ def resolve_champ_select_band_header(
             "选人及海克斯基于高分分段统计，局内出装自动回退全量数据",
         )
     return (hi_txt, hi_css, "当前选人胜率与推荐基于高分分段统计")
+
+
+def resolve_hero_high_band_badge(
+    store: Any,
+    hero_id: str | int,
+    *,
+    beta_enabled: bool,
+    band_mode: str = "all",
+) -> tuple[bool, str, str, str]:
+    """Return (visible, text, style_sheet, tooltip) for hero-level Beta high-band overlay status."""
+    _ = band_mode
+    if not beta_enabled:
+        return (False, "", "", "")
+    hid = str(hero_id or "").strip()
+    samples = 0
+    if store is not None and hid:
+        fn = getattr(store, "get_high_band_hero_sample_count", None)
+        if callable(fn):
+            try:
+                samples = max(0, int(fn(hid) or 0))
+            except (TypeError, ValueError):
+                samples = 0
+    if samples > 0:
+        return (
+            True,
+            f"Beta · 自研高分（样本 {samples}）",
+            "color: #0AC8B9; font-size: 10px; font-weight: bold;",
+            f"当前英雄已启用自研高分出装叠加（有效样本 {samples} 场，低样本区间平滑融合全量）",
+        )
+    return (
+        True,
+        "⚠ 该英雄高分样本积累中 · 已回退全量",
+        "color: #FDE68A; font-size: 10px; font-weight: bold;",
+        "当前英雄尚未达到高分有效样本门槛，局内推荐与 AI 参谋已自动回退全量常态数据",
+    )

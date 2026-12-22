@@ -8,8 +8,10 @@ import json
 import math
 from pathlib import Path
 import random
-import sqlite3
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    import sqlite3
 
 from hex_helper.aram_elo.engine import DEFAULT_LOGISTIC_SCALE_D, _glicko_g, _sigmoid, spearman_correlation
 from hex_helper.aram_elo.protocol import MAX_VALID_DURATION_S, MAYHEM_VALID_QUEUE_IDS, MIN_VALID_DURATION_S, hash_puuid
@@ -85,7 +87,7 @@ class RatingLabConfig:
     init_rd: float = 300.0
     min_rd: float = 110.0
     max_rd: float = 350.0
-    high_band_min_rating: float = 3600.0
+    high_band_min_rating: float = 3200.0
     high_band_min_rated_players: int = 4
     allow_anonymous_high: bool = False
     min_hero_picks: int = 5
@@ -117,11 +119,15 @@ class WarehouseParticipantSample:
     assists: int = 0
     damage_to_champions: int = 0
     gold_earned: int = 0
+    damage_taken: int = 0
+    ally_heal_shield: int = 0
+    cc_time_s: int = 0
     rank_prior: int = 0
     aram_wr: float = 0.0
     aram_games: int = 0
     prior_kda: float = 0.0
     hidden_history: bool = False
+    premade_size: int = 1
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "puuid_hash", str(self.puuid_hash or "").strip().lower())
@@ -130,12 +136,13 @@ class WarehouseParticipantSample:
         object.__setattr__(self, "won", 1 if int(self.won) == 1 else 0)
         for attr in ("final_items", "slot1_2_3_items", "selected_augments"):
             object.__setattr__(self, attr, tuple(str(x).strip() for x in (getattr(self, attr) or ()) if str(x).strip()))
-        for attr in ("kills", "deaths", "assists", "damage_to_champions", "gold_earned", "aram_games"):
+        for attr in ("kills", "deaths", "assists", "damage_to_champions", "gold_earned", "damage_taken", "ally_heal_shield", "cc_time_s", "aram_games"):
             object.__setattr__(self, attr, max(0, int(getattr(self, attr))))
         object.__setattr__(self, "rank_prior", max(0, min(5000, int(self.rank_prior))))
         object.__setattr__(self, "aram_wr", _clamp(float(self.aram_wr), 0.0, 1.0))
         object.__setattr__(self, "prior_kda", max(0.0, float(self.prior_kda)))
         object.__setattr__(self, "hidden_history", bool(self.hidden_history))
+        object.__setattr__(self, "premade_size", max(1, min(5, int(self.premade_size))))
 
 
 @dataclass(frozen=True)
@@ -253,6 +260,12 @@ class RatingLabReport:
     test_outcomes: tuple[int, ...] = ()
     tier_summary: dict[str, Any] = field(default_factory=dict)
     spearman_with_prior: float = 0.0
+    calibration_temp: float = 1.0
+    hero_adjusted_roc_auc: float = 0.5
+    hero_adjusted_brier: float = 0.25
+    role_perf_spread: float = 0.0
+    universal_rating_gate: dict[str, Any] = field(default_factory=dict)
+    high_band_builds_gate: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, *, include_raw_predictions: bool = False) -> dict[str, Any]:
         keys = (
@@ -262,10 +275,13 @@ class RatingLabReport:
             "model_brier", "baseline_brier", "model_log_loss", "baseline_log_loss",
             "roc_auc", "test_accuracy", "calibration_ece", "high_band_qualified_matches",
             "high_band_qualified_heroes", "build_separation_jsd", "spearman_with_prior",
+            "calibration_temp", "hero_adjusted_roc_auc", "hero_adjusted_brier", "role_perf_spread",
         )
         payload: dict[str, Any] = {k: getattr(self, k) for k in keys}
         payload["rating_quantiles"] = dict(self.rating_quantiles)
         payload["wave4_readiness_gate"] = dict(self.wave4_readiness_gate)
+        payload["universal_rating_gate"] = dict(self.universal_rating_gate)
+        payload["high_band_builds_gate"] = dict(self.high_band_builds_gate)
         payload["tier_summary"] = dict(self.tier_summary)
         if include_raw_predictions:
             payload["test_predictions"] = list(self.test_predictions)
@@ -274,37 +290,89 @@ class RatingLabReport:
 
 
 def compute_player_contribution(
-    participant: WarehouseParticipantSample, team_kills: int, team_damage: int, duration_s: int,
+    participant: WarehouseParticipantSample,
+    team_kills: int,
+    team_damage: int,
+    duration_s: int,
+    *,
+    team_damage_taken: int = 0,
 ) -> PlayerContributionMetrics:
-    """Compute per-match combat share, AFK/poisoned detection, carried-outlier flag, and perf z-score."""
+    """Compute role-aware combat share, AFK/poisoned detection, carried-outlier flag, and perf z-score."""
     k, a = max(0, int(participant.kills)), max(0, int(participant.assists))
     dmg, gold = max(0, int(participant.damage_to_champions)), max(0, int(participant.gold_earned))
+    dt = max(0, int(getattr(participant, "damage_taken", 0)))
+    ahs = max(0, int(getattr(participant, "ally_heal_shield", 0)))
+    cc_s = max(0, int(getattr(participant, "cc_time_s", 0)))
     won = 1 if int(participant.won) == 1 else 0
     tk, td, dur_s = max(1, int(team_kills)), max(1, int(team_damage)), max(0, int(duration_s))
+    dur_min = max(1.0, dur_s / 60.0)
 
     kp, dmg_share, gold_eff = (k + a) / tk, dmg / td, dmg / max(1, gold)
-    dpm = dmg / max(1.0, dur_s / 60.0)
-    is_afk = (dmg == 0) or (dur_s >= 480 and dmg < 1500 and (k + a) <= 1) or (len(participant.final_items) == 0)
-    is_carried = is_afk or (won == 1 and kp < 0.35 and dmg_share < 0.12 and a < 0.50 * tk)
-    perf_z = _clamp(0.45 * (kp - 0.55) / 0.20 + 0.40 * (dmg_share - 0.20) / 0.08 + 0.15 * (gold_eff - 1.50) / 0.60, -2.0, 2.0)
-    return PlayerContributionMetrics(kp=kp, dmg_share=dmg_share, gold_eff=gold_eff, dpm=dpm, perf_zscore=perf_z, is_afk_or_poisoned=is_afk, is_carried_outlier=is_carried)
+    dpm = dmg / dur_min
+    dt_share = (dt / max(1, int(team_damage_taken))) if (team_damage_taken > 0 and dt > 0) else 0.0
+    ahs_per_min = ahs / dur_min
+    cc_per_min = cc_s / dur_min
+
+    is_afk = (
+        (dmg == 0 and ahs == 0)
+        or (dur_s >= 480 and dmg < 1500 and ahs < 1000 and (k + a) <= 1)
+        or (len(participant.final_items) == 0)
+    )
+    enchanter_active = ahs >= 4000 or a >= 0.50 * tk
+    tank_active = dt_share >= 0.24 and cc_s >= 20
+    is_carried = is_afk or (
+        won == 1 and kp < 0.35 and dmg_share < 0.12 and not enchanter_active and not tank_active
+    )
+
+    base_z = 0.45 * (kp - 0.55) / 0.20 + 0.40 * (dmg_share - 0.20) / 0.08 + 0.15 * (gold_eff - 1.50) / 0.60
+    has_ext = (team_damage_taken > 0 and dt > 0) or ahs > 0 or cc_s > 0
+    if has_ext:
+        dt_z = ((dt_share - 0.20) / 0.08) if (team_damage_taken > 0 and dt > 0) else 0.0
+        ahs_z = ((ahs_per_min - 150.0) / 300.0) if ahs > 0 else 0.0
+        cc_z = ((cc_per_min - 1.5) / 1.5) if cc_s > 0 else 0.0
+        ext_z = 0.35 * dt_z + 0.40 * ahs_z + 0.25 * cc_z
+        perf_z = _clamp(0.75 * base_z + 0.25 * ext_z, -2.0, 2.0)
+    else:
+        perf_z = _clamp(base_z, -2.0, 2.0)
+    return PlayerContributionMetrics(
+        kp=kp,
+        dmg_share=dmg_share,
+        gold_eff=gold_eff,
+        dpm=dpm,
+        perf_zscore=perf_z,
+        is_afk_or_poisoned=is_afk,
+        is_carried_outlier=is_carried,
+    )
 
 
 def estimate_prior_rating_5000(
-    aram_wr: float, aram_games: int, rank_prior: int, hidden_history: bool, cfg: RatingLabConfig,
+    aram_wr: float,
+    aram_games: int,
+    rank_prior: int,
+    hidden_history: bool,
+    cfg: RatingLabConfig,
+    *,
+    prior_kda: float = 0.0,
 ) -> tuple[float, float]:
-    """Estimate objective 5000-scale pre-game prior (rating, confidence) with zero login inflation."""
+    """Estimate objective 5000-scale pre-game prior (rating, confidence) incorporating KDA, WR, and rank."""
     center = float(cfg.scale_center)
     eff_games = 0 if hidden_history else max(0, int(aram_games))
     clean_wr = _clamp(float(aram_wr), 0.0, 1.0)
     clean_rank = max(0, int(rank_prior))
+    clean_kda = 0.0 if hidden_history else _clamp(float(prior_kda or 0.0), 0.0, 8.0)
 
     wr_shrink = (eff_games * clean_wr + 10.0 * 0.5) / (eff_games + 10.0) if eff_games > 0 else 0.5
-    wr_prior = center + (wr_shrink - 0.5) * 3200.0
-    rank_mapped = center + (clean_rank - 2200.0) * 0.85 if clean_rank > 0 else center
+    wr_prior = center + (wr_shrink - 0.5) * 2400.0
+    rank_mapped = center + (clean_rank - 2200.0) * 0.45 if clean_rank > 0 else center
+    kda_shrink = (eff_games * clean_kda + 5.0 * 2.8) / (eff_games + 5.0) if (eff_games > 0 and clean_kda > 0.0) else 2.8
+    kda_prior = center + (kda_shrink - 2.8) * 320.0
 
-    if eff_games > 0 and clean_rank > 0:
-        prior_r = 0.65 * wr_prior + 0.35 * rank_mapped
+    if eff_games > 0 and clean_kda > 0.0 and clean_rank > 0:
+        prior_r = 0.55 * kda_prior + 0.30 * wr_prior + 0.15 * rank_mapped
+    elif eff_games > 0 and clean_kda > 0.0:
+        prior_r = 0.65 * kda_prior + 0.35 * wr_prior
+    elif eff_games > 0 and clean_rank > 0:
+        prior_r = 0.70 * wr_prior + 0.30 * rank_mapped
     elif eff_games > 0:
         prior_r = wr_prior
     elif clean_rank > 0:
@@ -338,9 +406,17 @@ def _compute_match_contributions(match: WarehouseMatchSample) -> dict[str, Playe
     out: dict[str, PlayerContributionMetrics] = {}
     for tid in (100, 200):
         team_players = [p for p in match.participants if p.team_id == tid]
-        tk, td = sum(p.kills for p in team_players), sum(p.damage_to_champions for p in team_players)
+        tk = sum(p.kills for p in team_players)
+        td = sum(p.damage_to_champions for p in team_players)
+        tdt = sum(getattr(p, "damage_taken", 0) for p in team_players)
         for p in team_players:
-            out[p.puuid_hash] = compute_player_contribution(p, tk, td, match.duration_s)
+            out[p.puuid_hash] = compute_player_contribution(
+                p,
+                tk,
+                td,
+                match.duration_s,
+                team_damage_taken=tdt,
+            )
     return out
 
 
@@ -358,8 +434,9 @@ def _resolve_participant_prior(
     aram_wr = participant.aram_wr if (participant.aram_games > 0 or participant.aram_wr > 0.0) else _safe_float(lp.get("aram_wr"), 0.0)
     aram_games = participant.aram_games if participant.aram_games > 0 else _safe_int(lp.get("aram_games"), 0)
     rank_prior = participant.rank_prior if participant.rank_prior > 0 else _safe_int(lp.get("rank_prior"), 0)
+    prior_kda = participant.prior_kda if participant.prior_kda > 0.0 else _safe_float(lp.get("kda"), 0.0)
     hidden = bool(participant.hidden_history or lp.get("hidden_history", False))
-    return estimate_prior_rating_5000(aram_wr, aram_games, rank_prior, hidden, cfg)
+    return estimate_prior_rating_5000(aram_wr, aram_games, rank_prior, hidden, cfg, prior_kda=prior_kda)
 
 
 def _optimize_bt_map(
@@ -481,6 +558,11 @@ def calibrate_5000_ratings(
         return idx
 
     valid_matches: list[tuple[tuple[int, ...], tuple[int, ...], float, float]] = []
+    match_contribs_list: list[tuple[list[WarehouseParticipantSample], list[WarehouseParticipantSample], dict[str, PlayerContributionMetrics]]] = []
+    hero_z_sum: dict[str, float] = defaultdict(float)
+    hero_z_cnt: dict[str, int] = defaultdict(int)
+    global_z_sum = 0.0
+    global_z_cnt = 0
     seen_keys: set[str] = set()
     for m in matches:
         if not _is_valid_match(m) or m.match_key in seen_keys:
@@ -491,6 +573,7 @@ def calibrate_5000_ratings(
         t200_p = [p for p in m.participants if p.team_id == 200]
         valid_matches.append((tuple(_intern(p.puuid_hash) for p in t100_p), tuple(_intern(p.puuid_hash) for p in t200_p), 1.0 if t100_p[0].won == 1 else 0.0, w_m))
         lobby_map, contribs = _index_lobby_priors(m.lobby_prior), _compute_match_contributions(m)
+        match_contribs_list.append((t100_p, t200_p, contribs))
 
         for p in m.participants:
             i = pid_to_idx[p.puuid_hash]
@@ -503,15 +586,31 @@ def calibrate_5000_ratings(
             cur_conf, cur_ts, _ = best_prior_obs[i]
             if (pr_conf > cur_conf) or (pr_conf == cur_conf and m.played_at_ms >= cur_ts):
                 best_prior_obs[i] = (pr_conf, m.played_at_ms, pr_r)
+            cm = contribs[p.puuid_hash]
+            if not cm.is_afk_or_poisoned:
+                hero_z_sum[p.hero_id] += cm.perf_zscore
+                hero_z_cnt[p.hero_id] += 1
+                global_z_sum += cm.perf_zscore
+                global_z_cnt += 1
 
+    global_mean_z = (global_z_sum / global_z_cnt) if global_z_cnt > 0 else 0.0
+    hero_baseline_z = {
+        hid: (hero_z_sum[hid] + 10.0 * global_mean_z) / (hero_z_cnt[hid] + 10.0)
+        for hid in hero_z_cnt
+    }
+    for t100_p, t200_p, contribs in match_contribs_list:
         for team_players in (t100_p, t200_p):
             active = [p for p in team_players if not contribs[p.puuid_hash].is_afk_or_poisoned]
             if len(active) >= 2:
-                team_mean_z = sum(contribs[p.puuid_hash].perf_zscore for p in active) / len(active)
-                for p in active:
+                adj_vals = [
+                    contribs[p.puuid_hash].perf_zscore - hero_baseline_z.get(p.hero_id, global_mean_z)
+                    for p in active
+                ]
+                team_mean_z = sum(adj_vals) / len(active)
+                for p, adj_z in zip(active, adj_vals):
                     i = pid_to_idx[p.puuid_hash]
                     valid_perf_games[i] += 1
-                    perf_z_sum[i] += contribs[p.puuid_hash].perf_zscore - team_mean_z
+                    perf_z_sum[i] += adj_z - team_mean_z
 
     for seed_pid in anchors:
         _intern(seed_pid)
@@ -562,7 +661,7 @@ def _player_has_confidence(r: CalibratedPlayerRating | None, cfg: RatingLabConfi
 def select_qualified_high_band_samples(
     matches: Sequence[WarehouseMatchSample], ratings: Mapping[str, CalibratedPlayerRating], config: RatingLabConfig | None = None,
 ) -> tuple[list[WarehouseMatchSample], dict[str, list[tuple[str, int]]]]:
-    """Select strict >=3600 high-band logged-in matches and non-outlier hero final item counts."""
+    """Select strict >= cfg.high_band_min_rating (default 3200) high-band logged-in matches and non-outlier hero final item counts."""
     cfg = config or RatingLabConfig()
     qualified: list[WarehouseMatchSample] = []
     hero_item_counters: dict[str, Counter[str]] = defaultdict(Counter)
@@ -587,6 +686,28 @@ def select_qualified_high_band_samples(
 
     ranked_items = {hid: sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0])) for hid, cnt in sorted(hero_item_counters.items())}
     return qualified, ranked_items
+
+
+def _collect_cohort_build_metrics(
+    sorted_matches: Sequence[WarehouseMatchSample],
+    full_ratings: Mapping[str, CalibratedPlayerRating],
+    all_item_counters: Mapping[str, Mapping[str, int]],
+    min_hero_picks: int,
+) -> tuple[int, float, float]:
+    from hex_helper.aram_elo.high_band_builder import select_high_band_cohort_samples
+
+    cohort_rows, hero_counts = select_high_band_cohort_samples(sorted_matches, full_ratings)
+    if not cohort_rows:
+        return 0, 0.0, 0.0
+    cohort_items: dict[str, Counter[str]] = defaultdict(Counter)
+    slot_ok = 0
+    for row in cohort_rows:
+        if row["slot1_2_3_items"]:
+            slot_ok += 1
+        for iid in dict.fromkeys(row["final_items"]):
+            cohort_items[row["hero_id"]][iid] += 1
+    cohort_jsd = compute_build_jsd(cohort_items, all_item_counters, min_hero_picks=min_hero_picks)
+    return len(hero_counts), round(cohort_jsd, 4), round(slot_ok / len(cohort_rows), 4)
 
 
 def _normalize_item_count_map(raw_counts: Mapping[str, int] | Sequence[tuple[str, int]]) -> dict[str, int]:
@@ -670,8 +791,11 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float:
     return float(sorted_vals[lo] * (1.0 - (pos - lo)) + sorted_vals[hi] * (pos - lo))
 
 
-def _predict_match_prob(
-    match: WarehouseMatchSample, ratings: Mapping[str, CalibratedPlayerRating], anchors: Mapping[str, float], cfg: RatingLabConfig,
+def _raw_match_logit(
+    match: WarehouseMatchSample,
+    ratings: Mapping[str, CalibratedPlayerRating],
+    anchors: Mapping[str, float],
+    cfg: RatingLabConfig,
 ) -> float:
     c, lobby_map = cfg.glicko_scale_c, _index_lobby_priors(match.lobby_prior)
 
@@ -688,7 +812,55 @@ def _predict_match_prob(
     t200_rp = [_rp(p) for p in match.participants if p.team_id == 200]
     avg100, avg200 = sum(r for r, _ in t100_rp) / 5.0, sum(r for r, _ in t200_rp) / 5.0
     mean_phi_sq = (sum(phi * phi for _, phi in t100_rp) + sum(phi * phi for _, phi in t200_rp)) / 10.0
-    return _sigmoid(_glicko_g(math.sqrt(max(0.0, mean_phi_sq))) * (avg100 - avg200) / c)
+    return _glicko_g(math.sqrt(max(0.0, mean_phi_sq))) * (avg100 - avg200) / c
+
+
+def _predict_match_prob(
+    match: WarehouseMatchSample,
+    ratings: Mapping[str, CalibratedPlayerRating],
+    anchors: Mapping[str, float],
+    cfg: RatingLabConfig,
+    *,
+    temperature: float = 1.0,
+) -> float:
+    temp = max(0.1, float(temperature))
+    return _sigmoid(_raw_match_logit(match, ratings, anchors, cfg) / temp)
+
+
+def fit_temperature_scale(
+    matches: Sequence[WarehouseMatchSample],
+    ratings: Mapping[str, CalibratedPlayerRating] | None = None,
+    anchors: Mapping[str, float] | None = None,
+    cfg: RatingLabConfig | None = None,
+) -> float:
+    """Fit post-hoc calibration temperature strictly on an inner chronological train split (zero test leakage)."""
+    _ = ratings  # Deliberately unused so inner validation never leaks full train_slice targets
+    conf = cfg or RatingLabConfig()
+    clean_anchors = anchors or {}
+    valid = sorted(
+        (m for m in matches if _is_valid_match(m)),
+        key=lambda m: (m.played_at_ms, m.ingested_at, m.match_key),
+    )
+    if len(valid) < 40:
+        return 2.5
+
+    inner_split = max(1, min(len(valid) - 1, int(len(valid) * 0.75)))
+    inner_train, inner_val = valid[:inner_split], valid[inner_split:]
+    inner_ratings = calibrate_5000_ratings(inner_train, seed_anchors=clean_anchors, config=conf)
+    raw_logits = [_raw_match_logit(m, inner_ratings, clean_anchors, conf) for m in inner_val]
+    outcomes = [1 if m.winning_team_id == 100 else 0 for m in inner_val]
+    if not raw_logits:
+        return 2.5
+
+    best_t, best_obj = 2.5, float("inf")
+    for step_idx in range(43):
+        t = round(0.8 + step_idx * 0.1, 2)
+        brier = sum((_sigmoid(lg / t) - y) ** 2 for lg, y in zip(raw_logits, outcomes)) / len(outcomes)
+        obj = brier + 0.0005 * ((t - 2.0) ** 2)
+        if obj < best_obj:
+            best_obj = obj
+            best_t = t
+    return best_t
 
 
 def _build_wave4_gate(
@@ -749,8 +921,10 @@ def evaluate_rating_lab_backtest(
     train_slice, test_slice = sorted_matches[:split_idx], sorted_matches[split_idx:]
     train_ratings = calibrate_5000_ratings(train_slice, seed_anchors=anchors, config=cfg) if train_slice else {}
     full_ratings = calibrate_5000_ratings(sorted_matches, seed_anchors=anchors, config=cfg) if sorted_matches else {}
+    calibration_temp = fit_temperature_scale(train_slice, train_ratings, anchors, cfg) if train_slice else 2.5
 
-    preds = [_predict_match_prob(m, train_ratings, anchors, cfg) for m in test_slice]
+    raw_logits = [_raw_match_logit(m, train_ratings, anchors, cfg) for m in test_slice]
+    preds = [_sigmoid(lg / max(0.1, calibration_temp)) for lg in raw_logits]
     outcomes = [1 if m.winning_team_id == 100 else 0 for m in test_slice]
     eval_n = len(outcomes)
     if eval_n > 0:
@@ -761,10 +935,59 @@ def evaluate_rating_lab_backtest(
         roc_auc = compute_roc_auc(outcomes, preds)
         test_accuracy = sum(1 for p, y in zip(preds, outcomes) if (p >= 0.5 and y == 1) or (p < 0.5 and y == 0)) / eval_n
         calibration_ece = compute_calibration_ece(outcomes, preds, num_bins=10)
+
+        hero_gw_train: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for m in train_slice:
+            for p in m.participants:
+                if p.hero_id:
+                    hero_gw_train[p.hero_id][0] += 1
+                    hero_gw_train[p.hero_id][1] += p.won
+        hero_logit_map: dict[str, float] = {}
+        for hid, (g, w) in hero_gw_train.items():
+            wr = _clamp((w + 20.0 * 0.5) / (g + 20.0), 0.05, 0.95)
+            hero_logit_map[hid] = math.log(wr / (1.0 - wr))
+        hero_preds: list[float] = []
+        for m, lg in zip(test_slice, raw_logits):
+            h_diff = sum(hero_logit_map.get(p.hero_id, 0.0) for p in m.participants if p.team_id == 100) - sum(
+                hero_logit_map.get(p.hero_id, 0.0) for p in m.participants if p.team_id == 200
+            )
+            hero_preds.append(_sigmoid(lg / max(0.1, calibration_temp) + 0.25 * h_diff))
+        hero_adjusted_roc_auc = compute_roc_auc(outcomes, hero_preds)
+        hero_adjusted_brier = sum((p - y) ** 2 for p, y in zip(hero_preds, outcomes)) / eval_n
     else:
         model_brier, baseline_brier, model_log_loss, baseline_log_loss, roc_auc, test_accuracy, calibration_ece = (
             0.25, 0.25, math.log(2.0), math.log(2.0), 0.5, 0.0, 0.0,
         )
+        hero_adjusted_roc_auc, hero_adjusted_brier = 0.5, 0.25
+
+    # Out-of-sample role fairness spread on test_slice using train_slice hero baselines (zero circular self-fit)
+    train_hero_z: dict[str, list[float]] = defaultdict(list)
+    train_active_z: list[float] = []
+    for m in train_slice:
+        contribs = _compute_match_contributions(m)
+        for p in m.participants:
+            cm = contribs[p.puuid_hash]
+            if not cm.is_afk_or_poisoned and p.hero_id:
+                train_hero_z[p.hero_id].append(cm.perf_zscore)
+                train_active_z.append(cm.perf_zscore)
+    g_mean_train = (sum(train_active_z) / len(train_active_z)) if train_active_z else 0.0
+    hero_base_train = {
+        hid: (sum(vals) + 10.0 * g_mean_train) / (len(vals) + 10.0)
+        for hid, vals in train_hero_z.items()
+    }
+    test_hero_adj_z: dict[str, list[float]] = defaultdict(list)
+    for m in test_slice:
+        contribs = _compute_match_contributions(m)
+        for p in m.participants:
+            cm = contribs[p.puuid_hash]
+            if not cm.is_afk_or_poisoned and p.hero_id:
+                test_hero_adj_z[p.hero_id].append(cm.perf_zscore - hero_base_train.get(p.hero_id, g_mean_train))
+    oos_hero_means = [
+        sum(vals) / len(vals)
+        for vals in test_hero_adj_z.values()
+        if len(vals) >= 5
+    ]
+    role_perf_spread = round(max(oos_hero_means) - min(oos_hero_means), 4) if len(oos_hero_means) >= 2 else 0.0
 
     rated_list = [r for r in full_ratings.values() if r.is_rated]
     pool_q = sorted(r.rating for r in (rated_list if rated_list else full_ratings.values()))
@@ -778,20 +1001,49 @@ def evaluate_rating_lab_backtest(
 
     qualified_high, high_item_counts = select_qualified_high_band_samples(sorted_matches, full_ratings, cfg)
     build_jsd = compute_build_jsd(high_item_counts, all_item_counters, min_hero_picks=cfg.min_hero_picks)
+    cohort_heroes, cohort_jsd, cohort_slot_cov = _collect_cohort_build_metrics(
+        sorted_matches,
+        full_ratings,
+        all_item_counters,
+        cfg.min_hero_picks,
+    )
+    eff_jsd = cohort_jsd if cohort_heroes > 0 else build_jsd
+    eff_high_heroes = cohort_heroes
 
     below_2500 = [r.rating for r in full_ratings.values() if r.rating < 2500.0]
     mid_band = [r.rating for r in full_ratings.values() if 2500.0 <= r.rating < cfg.high_band_min_rating]
     high_band = [r.rating for r in full_ratings.values() if r.rating >= cfg.high_band_min_rating]
     tier_summary = {
-        "players_below_2500": len(below_2500), "players_2500_to_3599": len(mid_band), "players_3600_plus": len(high_band),
+        "high_band_min_rating": float(cfg.high_band_min_rating),
+        "players_below_2500": len(below_2500),
+        "players_mid_band": len(mid_band),
+        "players_high_band": len(high_band),
         "mean_rating_below_2500": round(sum(below_2500) / len(below_2500), 2) if below_2500 else 0.0,
         "mean_rating_mid": round(sum(mid_band) / len(mid_band), 2) if mid_band else 0.0,
-        "mean_rating_high_3600_plus": round(sum(high_band) / len(high_band), 2) if high_band else 0.0,
+        "mean_rating_high_band": round(sum(high_band) / len(high_band), 2) if high_band else 0.0,
         "max_rating": round(max((r.rating for r in full_ratings.values()), default=0.0), 2),
     }
 
     prior_paired = [(r.prior_rating, r.rating) for r in full_ratings.values() if r.prior_confidence > 0.0]
     spearman_prior = spearman_correlation([x for x, _ in prior_paired], [y for _, y in prior_paired]) if len(prior_paired) >= 2 else 0.0
+    from hex_helper.aram_elo.high_band_builder import build_high_band_builds_gate, build_universal_rating_gate
+
+    gate_a = build_universal_rating_gate(
+        total_matches=total_matches,
+        rated_players=len(rated_list),
+        eval_n=eval_n,
+        roc_auc=roc_auc,
+        model_brier=model_brier,
+        baseline_brier=baseline_brier,
+        calibration_ece=calibration_ece,
+        role_perf_spread=role_perf_spread,
+    )
+    gate_b = build_high_band_builds_gate(
+        qualified_heroes_count=cohort_heroes,
+        build_jsd=cohort_jsd,
+        item_coverage_rate=item_coverage_rate,
+        slot_coverage_rate=cohort_slot_cov,
+    )
     wave4_gate = _build_wave4_gate(
         total_matches=total_matches, rated_count=len(rated_list), eval_n=eval_n, roc_auc=roc_auc,
         model_brier=model_brier, baseline_brier=baseline_brier, high_matches_count=len(qualified_high),
@@ -806,10 +1058,16 @@ def evaluate_rating_lab_backtest(
         model_brier=model_brier, baseline_brier=baseline_brier, model_log_loss=model_log_loss,
         baseline_log_loss=baseline_log_loss, roc_auc=roc_auc, test_accuracy=test_accuracy,
         calibration_ece=calibration_ece, rating_quantiles=rating_quantiles,
-        high_band_qualified_matches=len(qualified_high), high_band_qualified_heroes=len(high_item_counts),
-        build_separation_jsd=build_jsd, wave4_readiness_gate=wave4_gate,
+        high_band_qualified_matches=len(qualified_high), high_band_qualified_heroes=eff_high_heroes,
+        build_separation_jsd=eff_jsd, wave4_readiness_gate=wave4_gate,
         test_predictions=tuple(preds), test_outcomes=tuple(outcomes), tier_summary=tier_summary,
         spearman_with_prior=round(spearman_prior, 4),
+        calibration_temp=calibration_temp,
+        hero_adjusted_roc_auc=round(hero_adjusted_roc_auc, 6),
+        hero_adjusted_brier=round(hero_adjusted_brier, 6),
+        role_perf_spread=role_perf_spread,
+        universal_rating_gate=gate_a,
+        high_band_builds_gate=gate_b,
     )
 
 
@@ -827,6 +1085,8 @@ def load_warehouse_matches(db_path: Path | str, *, dataset_patch: str = "", data
     clean_mode_filter = str(dataset_mode or "").strip().lower()
     if clean_mode_filter and clean_mode_filter not in ("normal", "first-prismatic"):
         clean_mode_filter = "normal"
+
+    import sqlite3
 
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -846,7 +1106,7 @@ def load_warehouse_matches(db_path: Path | str, *, dataset_patch: str = "", data
         where_sql = " WHERE dataset_patch = ?" if (clean_patch and "dataset_patch" in m_cols) else ""
         raw_matches = conn.execute(f"SELECT {', '.join(sel_m)} FROM {match_table}{where_sql}{order_sql};", [clean_patch] if where_sql else []).fetchall()
 
-        sel_l = [c for c in ("match_key", "puuid_hash", "team_id", "hero_id", "won", "slot1_item", "slot2_item", "slot3_item", "final_items_json", "kills", "deaths", "assists", "damage_to_champions", "gold_earned", "selected_augments_json") if c in l_cols]
+        sel_l = [c for c in ("match_key", "puuid_hash", "team_id", "hero_id", "won", "slot1_item", "slot2_item", "slot3_item", "final_items_json", "kills", "deaths", "assists", "damage_to_champions", "gold_earned", "damage_taken", "ally_heal_shield", "cc_time_s", "selected_augments_json") if c in l_cols]
         raw_ledger = conn.execute(f"SELECT {', '.join(sel_l)} FROM {ledger_table} ORDER BY match_key ASC, team_id ASC, puuid_hash ASC;").fetchall()
     finally:
         conn.close()
@@ -885,9 +1145,13 @@ def load_warehouse_matches(db_path: Path | str, *, dataset_patch: str = "", data
                     selected_augments=tuple(str(x).strip() for x in _parse_json_value(lr.get("selected_augments_json"), list) if str(x).strip()),
                     kills=_safe_int(lr.get("kills"), 0), deaths=_safe_int(lr.get("deaths"), 0), assists=_safe_int(lr.get("assists"), 0),
                     damage_to_champions=_safe_int(lr.get("damage_to_champions"), 0), gold_earned=_safe_int(lr.get("gold_earned"), 0),
+                    damage_taken=_safe_int(lr.get("damage_taken"), 0),
+                    ally_heal_shield=_safe_int(lr.get("ally_heal_shield"), 0),
+                    cc_time_s=_safe_int(lr.get("cc_time_s"), 0),
                     rank_prior=_safe_int(lp.get("rank_prior"), 0), aram_wr=_safe_float(lp.get("aram_wr"), 0.0),
                     aram_games=_safe_int(lp.get("aram_games"), 0), prior_kda=_safe_float(lp.get("kda"), 0.0),
                     hidden_history=bool(lp.get("hidden_history", False)),
+                    premade_size=_safe_int(lp.get("premade_size"), 1),
                 )
             )
         samples.append(

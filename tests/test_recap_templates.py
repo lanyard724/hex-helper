@@ -140,11 +140,19 @@ def test_template_registry_and_config_roundtrip(tmp_path: Path) -> None:
 
     assert DEFAULT_RECAP_TEMPLATE == CFG_DEFAULT_TEMPLATE == "editorial_glass"
     assert tuple(RECAP_TEMPLATE_ORDER) == tuple(CFG_RECAP_TEMPLATES)
-    assert len(RECAP_TEMPLATE_ORDER) == 10
+    assert len(RECAP_TEMPLATE_ORDER) == 18
     assert CARD_DEFAULT_WIDTH == 760 and CARD_DEFAULT_HEIGHT == 480
 
-    # Aliases and invalid normalization
+    # Aliases and invalid normalization (backward compatible + collector aliases)
     assert normalize_recap_template("endfield_split") == "endfield_split"
+    assert normalize_recap_template("c01") == "c01_artbook_spread"
+    assert normalize_recap_template("f01") == "f01_museum_ticket"
+    assert normalize_recap_template("g01") == "g01_aurora_sleeve"
+    assert normalize_recap_template("a01") == "a01_editorial_stamp"
+    assert normalize_recap_template("c02") == "c02_artbook_cover"
+    assert normalize_recap_template("f02") == "f02_museum_ticket_v"
+    assert normalize_recap_template("g02") == "g02_aurora_sleeve_v"
+    assert normalize_recap_template("a02") == "a02_editorial_stamp_v"
     assert normalize_recap_template("l02") == "l02_endfield_slash"
     assert normalize_recap_template("p02") == "p02_fullbleed_poster"
     assert normalize_recap_template("VARIANT_B") == "cinematic_banner"
@@ -153,6 +161,9 @@ def test_template_registry_and_config_roundtrip(tmp_path: Path) -> None:
     assert normalize_recap_template("nonexistent_tpl") == DEFAULT_RECAP_TEMPLATE
     assert normalize_recap_template(None) == DEFAULT_RECAP_TEMPLATE
 
+    assert get_recap_template_spec("c01_artbook_spread").logical_width == 1160
+    assert get_recap_template_spec("c02_artbook_cover").logical_height == 1200
+    assert get_recap_template_spec("f02_museum_ticket_v").logical_width == 675
     assert get_recap_template_spec("l02_endfield_slash").logical_width == 1160
     assert get_recap_template_spec("p02_fullbleed_poster").logical_height == 1200
     assert get_recap_template_spec("endfield_split").logical_width == 820
@@ -243,6 +254,11 @@ def test_all_four_templates_render_distinctly_and_safely(tmp_path: Path) -> None
         assert im_min.size() == img.size()
 
     # Same-dimension templates must differ visibly
+    assert rendered_full["c01_artbook_spread"].constBits().tobytes() != rendered_full["f01_museum_ticket"].constBits().tobytes()
+    assert rendered_full["g01_aurora_sleeve"].constBits().tobytes() != rendered_full["a01_editorial_stamp"].constBits().tobytes()
+    assert rendered_full["c01_artbook_spread"].constBits().tobytes() != rendered_full["l02_endfield_slash"].constBits().tobytes()
+    assert rendered_full["c02_artbook_cover"].constBits().tobytes() != rendered_full["f02_museum_ticket_v"].constBits().tobytes()
+    assert rendered_full["g02_aurora_sleeve_v"].constBits().tobytes() != rendered_full["a02_editorial_stamp_v"].constBits().tobytes()
     assert rendered_full["endfield_split"].constBits().tobytes() != rendered_full["diagonal_hologram"].constBits().tobytes()
     assert rendered_full["l02_endfield_slash"].constBits().tobytes() != rendered_full["l03_kinetic_blade"].constBits().tobytes()
     assert rendered_full["p02_fullbleed_poster"].constBits().tobytes() != rendered_full["p03_magazine_cover"].constBits().tobytes()
@@ -268,19 +284,37 @@ def test_dialog_interactive_template_switching_and_export(tmp_path: Path) -> Non
         assert dlg.current_template == "editorial_glass"
         assert tuple(dlg.template_buttons.keys()) == RECAP_TEMPLATE_ORDER
         assert dlg.template_buttons["editorial_glass"].isChecked() is True
+        assert dlg.classic_series_btn.isChecked() is True
+        assert dlg.collector_series_btn.isChecked() is False
         assert (dlg.card_image.width(), dlg.card_image.height()) == (760 * 2, 480 * 2)
 
         # Zero Web Tactile Orange in dialog QSS
         all_qss = dlg.styleSheet() + " ".join(w.styleSheet() for w in dlg.findChildren(QWidget))
         assert "#FF5A1F" not in all_qss.upper()
 
-        # Click through legacy + new landscape + 9:16 portrait templates and verify DPR & preview clamping
-        for tpl_id in ("endfield_split", "cinematic_banner", "diagonal_hologram", "l02_endfield_slash", "p02_fullbleed_poster"):
+        # Click through collector + legacy + landscape + 9:16 portrait templates and verify series sync, DPR & clamping
+        switch_seq = (
+            "c01_artbook_spread",
+            "f01_museum_ticket",
+            "g01_aurora_sleeve",
+            "a01_editorial_stamp",
+            "c02_artbook_cover",
+            "endfield_split",
+            "cinematic_banner",
+            "diagonal_hologram",
+            "l02_endfield_slash",
+            "p02_fullbleed_poster",
+        )
+        for tpl_id in switch_seq:
             dlg.template_buttons[tpl_id].click()
             app.processEvents()
             spec = RECAP_TEMPLATES[tpl_id]
+            expect_collector = tpl_id.startswith(("c0", "f0", "g0", "a0"))
             assert dlg.current_template == tpl_id
+            assert dlg.collector_series_btn.isChecked() is expect_collector
+            assert dlg.classic_series_btn.isChecked() is (not expect_collector)
             assert dlg.template_buttons[tpl_id].isChecked() is True
+            assert dlg.width() <= 1020
             assert (dlg.card_image.width(), dlg.card_image.height()) == (spec.logical_width * 2, spec.logical_height * 2)
             assert str(spec.logical_width * 2) in dlg.template_size_label.text()
             pm = dlg.preview_label.pixmap()
@@ -296,7 +330,7 @@ def test_dialog_interactive_template_switching_and_export(tmp_path: Path) -> Non
             reloaded = QImage(str(out_file))
             assert (reloaded.width(), reloaded.height()) == (spec.logical_width * 2, spec.logical_height * 2)
 
-        assert changed_events == ["endfield_split", "cinematic_banner", "diagonal_hologram", "l02_endfield_slash", "p02_fullbleed_poster"]
+        assert changed_events == list(switch_seq)
 
         # Async update_data MUST preserve the user's selected template
         dlg.set_template("cinematic_banner", emit_change=False)

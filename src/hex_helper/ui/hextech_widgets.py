@@ -6,6 +6,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QPointF,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     QVariantAnimation,
@@ -13,6 +14,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QFontMetrics,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -431,7 +433,20 @@ class HextechModeTab(_AnimatedHextechButton):
         super().__init__(text, parent)
         self._active = active
         self.setFixedHeight(32)
-        self.setMinimumWidth(len(text) * 12 + 34)
+        self._sync_width_for_text(text)
+
+    def _sync_width_for_text(self, text: str) -> None:
+        fm = QFontMetrics(display_font(10, bold=True, letter_spacing=0.6))
+        width = max(72, fm.horizontalAdvance(text or "") + 36)
+        self.setMinimumWidth(width)
+        self.updateGeometry()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        self._sync_width_for_text(text)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self.minimumWidth(), self.height())
 
     def set_active(self, active: bool) -> None:
         self._active = active

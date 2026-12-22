@@ -23,6 +23,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
+from hex_helper.aram_elo.live_slot_tracker import LiveSlotOrderTracker
 from hex_helper.aram_elo.protocol import MAYHEM_VALID_QUEUE_IDS
 from hex_helper.bridge.protocol import (
     CoachAdvicePayload,
@@ -46,7 +47,9 @@ from hex_helper.config import (
     save_config,
 )
 from hex_helper.data.aram_balance import get_aram_balance
-from hex_helper.data.aramhex_sync import AramHexSyncer
+from hex_helper.data.dataset_sync import DatasetSyncer
+from hex_helper.data.overlay_sync import FlywheelOverlaySyncer
+from hex_helper.data.augment_mechanics import get_augment_short_mechanic
 from hex_helper.data.hero_signatures import get_hero_signature_db
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.recap_history import RecapHistoryStore
@@ -56,9 +59,24 @@ from hex_helper.data.locale_pack import (
     normalize_client_locale,
 )
 from hex_helper.data.special_builds import get_special_augment_db
+from hex_helper.scoring.item_plan_guards import is_heartsteel_midgame_blocked
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
-from hex_helper.edition import APP_VERSION, is_commercial_edition, is_devlab_allowed
+from hex_helper.cloud.release_notes import (
+    has_pending_update_notes_for,
+    normalize_version_str,
+    resolve_release_notes,
+    save_pending_update_notes,
+    should_show_whats_new,
+)
+from hex_helper.edition import (
+    APP_VERSION,
+    PAYMENT_AND_REG_SUSPENDED,
+    REGISTRATION_UPGRADING_NOTICE,
+    SERVICE_SUSPENSION_NOTICE,
+    is_commercial_edition,
+    is_devlab_allowed,
+)
 from hex_helper.setup.preflight import check_locale_ocr_readiness, extract_bundled_seed_cache
 
 if TYPE_CHECKING:
@@ -85,6 +103,12 @@ from hex_helper.scoring.build_synergy import (
     item_is_owned,
     normalize_item_id,
 )
+from hex_helper.scoring.death_gate import (
+    count_owned_complete_items,
+    has_core_enemy_threat_item_change,
+    should_short_circuit_routine_death,
+)
+from hex_helper.scoring.plan_reconcile_rules import should_skip_1204_overhaul_for_crit_hero
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items, summarize_destiny_card_hint
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
@@ -109,6 +133,12 @@ from hex_helper.scoring.matchup_optimizer import (
     reconcile_match_build_plan,
     reconcile_match_build_plan_with_trace,
     resolve_item_id_by_name,
+)
+from hex_helper.scoring.threat_analyzer import (
+    ALL_GW_ITEM_IDS,
+    SLOT1_COMPLETE_GW_IDS,
+    count_team_ap_champions,
+    normalize_gw_override,
 )
 from hex_helper.scoring.team_comp import TeamCompAnalysis, analyze_champ_select_pool
 from hex_helper.scoring.tier import (
@@ -137,9 +167,13 @@ from hex_helper.ui.match_recap_card import (
 from hex_helper.ui.theme import load_app_icon
 from hex_helper.ui.win32_window import (
     GlobalHotkeyManager,
+    OverlayVisibilityTracker,
     UiBridgeInvoker,
+    ensure_overlay_above_target,
+    ensure_overlays_above_target,
     normalize_hotkey,
     physical_rect_to_logical,
+    poll_wake_event,
     restore_foreground_window,
     screen_for_physical_rect,
 )
@@ -151,6 +185,7 @@ from hex_helper.vision.capture import (
     find_lcu_window,
     get_primary_screen_rect,
     is_game_or_overlay_foreground,
+    is_game_window_minimized,
     is_hwnd_foreground,
 )
 from hex_helper.vision.click_tracker import ClickTracker, build_slot_hit_boxes
@@ -172,7 +207,7 @@ _ORIG_WINRT_OCR_ENGINE = WinRtOcrEngine
 MAX_AUGMENT_SLOTS: int = 6
 _STAT_ANVIL_IDS: frozenset[str] = frozenset({"1402", "1403", "1404"})
 _BONUS_EVENT_CHOICE_IDS: frozenset[str] = frozenset({"3170", "3171", "3172", "3173"})
-_NON_AUGMENT_CHOICE_IDS: frozenset[str] = _STAT_ANVIL_IDS | _BONUS_EVENT_CHOICE_IDS
+_NON_AUGMENT_CHOICE_IDS: frozenset[str] = _BONUS_EVENT_CHOICE_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -353,6 +388,7 @@ class HexStateMachine:
         self.allow_plan_overhaul: bool = False
         self.plan_overhaul_reason: str = ""
         self.manual_profile_override: str = ""
+        self.manual_gw_override: str = "auto"
         self.active_cards: tuple[DetectedCard, ...] = ()
         self.last_offered_cards: tuple[DetectedCard, ...] = ()
         self._active_card_ids: tuple[str, ...] = ()
@@ -374,6 +410,7 @@ class HexStateMachine:
 
     def reset_match(self) -> None:
         self.current_hero_id = None
+        self.manual_hero_override = None
         self.selected_augments.clear()
         self.manual_owned_items.clear()
         self.visual_owned_items.clear()
@@ -386,6 +423,7 @@ class HexStateMachine:
         self.allow_plan_overhaul = False
         self.plan_overhaul_reason = ""
         self.manual_profile_override = ""
+        self.manual_gw_override = "auto"
         self.active_cards = ()
         self.last_offered_cards = ()
         self._active_card_ids = ()
@@ -677,7 +715,6 @@ class HexStateMachine:
 
         if resolved_hero_id:
             self.current_hero_id = resolved_hero_id
-            self.manual_hero_override = None
 
         enemy_sig = self._enemy_build_signature(snap, store=store)
 
@@ -795,7 +832,12 @@ class HexStateMachine:
         self._was_dead = is_dead
         return eff
 
-    def _is_stat_anvil_offer(self, cards: tuple[DetectedCard, ...] | list[DetectedCard]) -> bool:
+    def _is_stat_anvil_offer(
+        self,
+        cards: tuple[DetectedCard, ...] | list[DetectedCard],
+        *,
+        selected_count: int | None = None,
+    ) -> bool:
         if not cards:
             return False
         unique_ids = {c.augment.augment_id for c in cards}
@@ -803,8 +845,11 @@ class HexStateMachine:
             return True
         if "1404" in unique_ids and len(unique_ids) < len(cards):
             return True
+        if len(cards) < 3 and "1404" in unique_ids:
+            return True
         anvil_cnt = sum(1 for c in cards if c.augment.augment_id in _STAT_ANVIL_IDS)
-        return anvil_cnt >= 2 or (len(self.selected_augments) >= 4 and anvil_cnt >= 1)
+        eff_sel_cnt = len(self.selected_augments) if selected_count is None else int(selected_count)
+        return anvil_cnt >= 2 or (eff_sel_cnt >= 4 and anvil_cnt >= 1)
 
     @staticmethod
     def _is_bonus_event_offer(cards: tuple[DetectedCard, ...] | list[DetectedCard]) -> bool:
@@ -834,7 +879,6 @@ class HexStateMachine:
         elapsed_s = max(0.0, float(now_mono) - float(snap_mono))
         if (
             elapsed_s <= self.PHANTOM_ROLLBACK_WINDOW_S
-            and snap_aid in new_id_set
             and len(new_id_set & snap_offered) >= 2
             and self.selected_augments
             and self.selected_augments[-1] == snap_aid
@@ -929,6 +973,7 @@ class HexStateMachine:
                         eff.transmute_started = True
                     else:
                         eff.coach_trigger = "augment_selected"
+                        self._last_warmup_coach_mono = max(self._last_warmup_coach_mono, now_mono)
                 else:
                     self._last_auto_commit_snapshot = None
                 self.state = GameState.IN_GAME
@@ -1118,7 +1163,8 @@ class HexHelperController:
     PENDING_EOG_TIMEOUT_S = 18.0
     LIVE_DISCONNECT_DEBOUNCE_FAILS = 3
     LCU_2999_DEGRADED_GRACE_FAILURES = 12
-    WARMUP_COVERS_DEATH_WINDOW_S = 120.0
+    WARMUP_COVERS_DEATH_WINDOW_S = 22.0
+    WARMUP_SHORT_REUSE_WINDOW_S = 20.0
     WARMUP_INFLIGHT_REUSE_WINDOW_S = 15.0
 
     # Safe class-level defaults for lightweight unit tests instantiating via __new__
@@ -1158,8 +1204,15 @@ class HexHelperController:
     _last_manual_f6_mono: float = 0.0
     _last_warmup_advice_mono: float = 0.0
     _last_warmup_advice_enemy_sig: str = ""
+    _last_warmup_advice_items_sig: tuple[str, ...] | None = None
+    _last_warmup_advice_gold: float = 0.0
+    _last_warmup_advice_locked_cost: int = 0
     _last_warmup_dispatched_mono: float = 0.0
     _last_warmup_dispatched_enemy_sig: str = ""
+    _last_warmup_dispatched_items_sig: tuple[str, ...] | None = None
+    _last_warmup_dispatched_gold: float = 0.0
+    _last_warmup_dispatched_locked_cost: int = 0
+    _transmute_assessed_ids: Any = None
     _last_augment_selected_sig: tuple[Any, ...] | None = None
     _last_augment_selected_mono: float = 0.0
     _augment_remove_coach_timer: QTimer | None = None
@@ -1172,6 +1225,10 @@ class HexHelperController:
     _port_2999_conflict_detected: bool = False
     _port_2999_conflict_probed: bool = False
     _item_vote_tracker: VisualSlotVoteTracker | None = None
+    _drawer_hidden_by_user: bool = False
+    _wake_event_handle: int | None = None
+    _wake_timer: QTimer | None = None
+    _overlay_vis_tracker: OverlayVisibilityTracker | None = None
     _aug_vote_tracker: VisualSlotVoteTracker | None = None
     _last_plan_b_scan_mono: float = 0.0
     _hud_scale: float = 1.0
@@ -1242,8 +1299,12 @@ class HexHelperController:
         devlab_enabled: bool | None = None,
         devlab_roi_snapshots: bool | None = None,
         devlab_debug_log: bool | None = None,
+        wake_event_handle: int | None = None,
+        elevation_warning: str = "",
     ) -> None:
         self.qt_app = qt_app
+        self._elevation_warning: str = str(elevation_warning or "")
+        self.safe_quick_bar: Any = None
         self._commercial = is_commercial_edition()
         self.data_dir = get_app_data_dir()
         self.log_ring = install_match_log_handler(data_dir=self.data_dir)
@@ -1281,14 +1342,25 @@ class HexHelperController:
                 proxy_url="",
                 mirror_base_url=mirror_base,
             )
-            self.syncer = AramHexSyncer(
+            self.syncer = DatasetSyncer(
                 self.data_dir / "cache",
                 proxy_url="",
                 base_url=mirror_base,
             )
         else:
+            dev_cloud_base = (self.cfg.cloud_api_base or "").strip().rstrip("/")
+            dev_dataset_base = f"{dev_cloud_base}/v1/updates/dataset" if dev_cloud_base else ""
             self.static_assets = StaticAssetsManager(self.data_dir / "cache", proxy_url=self.cfg.proxy_url)
-            self.syncer = AramHexSyncer(self.data_dir / "cache", proxy_url=self.cfg.proxy_url)
+            self.syncer = DatasetSyncer(
+                self.data_dir / "cache",
+                proxy_url=self.cfg.proxy_url,
+                base_url=dev_dataset_base,
+            )
+        self.overlay_syncer = FlywheelOverlaySyncer(
+            self.data_dir / "cache",
+            base_url=(self.cfg.resolved_cloud_api_base() if self._commercial else (self.cfg.cloud_api_base or "").strip()),
+            proxy_url="" if self._commercial else self.cfg.proxy_url,
+        )
         self.cfg.client_locale = normalize_client_locale(getattr(self.cfg, "client_locale", "zh_cn"))
         self.store = DataStore(self.static_assets)
         self.store.set_client_locale(self.cfg.client_locale)
@@ -1306,6 +1378,9 @@ class HexHelperController:
         self._last_next_plan: NextBuyPlan | None = None
         self._applied_data_band_mode: str = self._current_data_band_mode()
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
+        self._wake_event_handle = wake_event_handle
+        self._overlay_vis_tracker = OverlayVisibilityTracker(logger)
 
         # Vision (WS-1: offload ScreenCapturer/WinRT OCR/Plan B onto persistent MTA HexVisionWorker)
         self._is_mocked_vision = (ScreenCapturer is not _ORIG_SCREEN_CAPTURER) or (
@@ -1334,6 +1409,7 @@ class HexHelperController:
             logger.debug("ItemIconMatcher init skipped: %s", exc)
         self._item_vote_tracker = VisualSlotVoteTracker(confirm_frames=2, drop_misses=3)
         self._aug_vote_tracker = VisualSlotVoteTracker(confirm_frames=3, drop_misses=6)
+        self._live_slot_tracker = LiveSlotOrderTracker()
         self._hud_scale: float = read_lol_hud_scale(
             getattr(self.cfg, "lol_install_dir", ""),
             getattr(self.cfg, "lockfile_path", ""),
@@ -1345,6 +1421,8 @@ class HexHelperController:
         self._vision_consec_black: int = 0
         self._vision_ocr_ready: bool = False
         self._visual_is_dead: bool | None = None
+        self._visual_dead_pending: bool | None = None
+        self._visual_dead_pending_streak: int = 0
         self._vision_worker: HexVisionWorker | None = None
         self._last_fast_vanish_diffs: dict[int, float] = {}
         self._vision_window_start_mono: float = time.monotonic()
@@ -1423,6 +1501,8 @@ class HexHelperController:
         self._wallet_retry_backoff_s: int = 8
         self._startup_update_timer: QTimer | None = None
         self._update_prompt_open: bool = False
+        self._whats_new_dialog_open: bool = False
+        self._deferred_whats_new: tuple[str, str] | None = None
         self._milestone_gift_dialog_open: bool = False
         self._update_check_in_flight: bool = False
         self._update_check_manual_pending: bool = False
@@ -1511,11 +1591,20 @@ class HexHelperController:
         self._last_manual_f6_mono: float = 0.0
         self._last_warmup_advice_mono: float = 0.0
         self._last_warmup_advice_enemy_sig: str = ""
+        self._last_warmup_advice_items_sig: tuple[str, ...] | None = None
+        self._last_warmup_advice_gold: float = 0.0
+        self._last_warmup_advice_locked_cost: int = 0
         self._last_warmup_dispatched_mono: float = 0.0
         self._last_warmup_dispatched_enemy_sig: str = ""
+        self._last_warmup_dispatched_items_sig: tuple[str, ...] | None = None
+        self._last_warmup_dispatched_gold: float = 0.0
+        self._last_warmup_dispatched_locked_cost: int = 0
+        self._transmute_assessed_ids: set[str] = set()
         self._last_augment_selected_sig: tuple[Any, ...] | None = None
         self._last_augment_selected_mono: float = 0.0
         self._pending_manual_f6_after_plan_b: bool = False
+        self._picker_coach_pending_req_id: str = ""
+        self._last_champ_select_info_sig: tuple[Any, ...] | None = None
         self._hotkey_conflict_toast_shown: bool = False
         self._port_2999_conflict_detected: bool = False
         self._match_telemetry_sent_key: str = ""
@@ -1626,6 +1715,7 @@ class HexHelperController:
             on_switch_dataset=self._on_switch_dataset,
             on_manual_hero=self._on_manual_hero,
             on_select_archetype=self._on_select_archetype,
+            on_cycle_gw_override=self._on_cycle_gw_override,
             on_closed_by_user=self._on_drawer_closed_by_user,
             on_switch_tier=self._on_switch_tier,
             on_recharge_click=self.open_recharge_dialog,
@@ -1670,6 +1760,7 @@ class HexHelperController:
             on_open_feedback=self.open_feedback_dialog,
             on_open_community_group=self.open_community_group_dialog,
             on_reset_overlay_sizes=self._reset_overlay_sizes,
+            on_open_whats_new=self._open_whats_new_dialog,
             devlab_active=(self._devlab_active and not self._commercial),
             on_devlab_badge_clicked=(self._open_devlab_folder if self._devlab_active else None),
             on_search_settled=(self._on_lookup_search_settled if self._devlab_active else None),
@@ -1688,11 +1779,25 @@ class HexHelperController:
         if self._devlab_active and not self._commercial:
             self._install_devlab_ui_observers()
 
-        # Tray & global hotkeys
+        # Tray & global hotkeys (with W2-1 safe_no_hotkey_mode & SafeQuickBar fallback)
         self._setup_tray()
+        from hex_helper.ui.safe_quick_bar import SafeQuickBar
+        self.safe_quick_bar = SafeQuickBar(
+            parent=None,
+            on_toggle_drawer=self._toggle_drawer_hotkey,
+            on_call_coach=lambda: self.trigger_coach_request("manual_f6"),
+            on_calibrate=self.open_calibrator,
+            on_open_lookup=self._show_lookup,
+            allow_screen_recording=bool(self.cfg.allow_screen_recording_overlays),
+        )
+        if self._elevation_warning and hasattr(self.lookup_window, "elevation_warning_banner"):
+            self.lookup_window.elevation_warning_banner.set_warning_text(self._elevation_warning)
+            self.lookup_window.elevation_warning_banner.show()
         self.hotkeys = GlobalHotkeyManager()
         self.qt_app.installNativeEventFilter(self.hotkeys)
         self._register_hotkeys()
+        if bool(getattr(self.cfg, "safe_no_hotkey_mode", False)):
+            self.safe_quick_bar.show_safely()
 
         # Instant boot from cached dataset (extract bundled seed first if needed)
         self._load_cached_on_startup()
@@ -1743,6 +1848,12 @@ class HexHelperController:
             self._startup_update_timer.timeout.connect(self._check_updates_on_startup)
             self._startup_update_timer.start()
 
+        self._startup_whats_new_timer = QTimer()
+        self._startup_whats_new_timer.setSingleShot(True)
+        self._startup_whats_new_timer.setInterval(1200)
+        self._startup_whats_new_timer.timeout.connect(self._maybe_show_whats_new_on_startup)
+        self._startup_whats_new_timer.start()
+
         if self._devlab_active and not self._commercial:
             self._devlab_badge_timer = QTimer()
             self._devlab_badge_timer.setInterval(2000)
@@ -1785,9 +1896,15 @@ class HexHelperController:
         self._icon_verify_timer.setSingleShot(True)
         self._icon_verify_timer.setInterval(self.ICON_VERIFY_DELAY_MS)
         self._icon_verify_timer.timeout.connect(self._on_delayed_icon_verify)
+        if self._wake_event_handle:
+            self._wake_timer = QTimer()
+            self._wake_timer.setInterval(350)
+            self._wake_timer.timeout.connect(self._poll_external_wake_event)
+            self._wake_timer.start()
 
         self._sync_screen_recording_overlays(bool(getattr(self.cfg, "allow_screen_recording_overlays", False)))
 
+        self._show_lookup_on_start = bool(show_lookup_on_start)
         if show_lookup_on_start:
             self.lookup_window.show()
         self._refresh_non_overlay_hwnds_cache()
@@ -2479,7 +2596,7 @@ class HexHelperController:
             self._tray_act_community_group.triggered.connect(
                 _tray_wrap("open_community_group", self.open_community_group_dialog)
             )
-        act_sync = QAction("检查 26.23 数据更新", menu)
+        act_sync = QAction("检查最新数据更新", menu)
         act_sync.triggered.connect(_tray_wrap("sync_dataset", self.start_async_sync))
         act_quit = QAction("退出 HexHelper", menu)
         act_quit.triggered.connect(_tray_wrap("quit", self.shutdown))
@@ -2564,6 +2681,10 @@ class HexHelperController:
     def _reload_hotkeys(self) -> dict[str, str]:
         hk = self.cfg.hotkeys
         self.hotkeys.unregister_all()
+        if bool(getattr(self.cfg, "safe_no_hotkey_mode", False)):
+            self._hotkey_os_occupied = {}
+            logger.info("safe_no_hotkey_mode enabled -> 0 RegisterHotKey calls")
+            return {}
 
         def _force_scan_cb() -> None:
             self._record_manual_trigger("force_rescan_f2")
@@ -2651,12 +2772,20 @@ class HexHelperController:
             os_occupied=self._hotkey_os_occupied,
             probe_available=getattr(self.hotkeys, "probe_available", None),
             on_suspend_hotkeys=self._set_hotkeys_suspended_for_capture,
+            safe_no_hotkey_mode=bool(getattr(self.cfg, "safe_no_hotkey_mode", False)),
             parent=self._modal_dialog_parent(),
         )
         if dlg.exec() == int(QDialog.DialogCode.Accepted) and dlg.result_hotkeys is not None:
             self.cfg.hotkeys = dlg.result_hotkeys
+            self.cfg.safe_no_hotkey_mode = bool(getattr(dlg, "result_safe_no_hotkey_mode", False))
             save_config(self.cfg)
             self._reload_hotkeys()
+            sqb = getattr(self, "safe_quick_bar", None)
+            if sqb is not None:
+                if self.cfg.safe_no_hotkey_mode:
+                    sqb.show_safely()
+                else:
+                    sqb.hide()
             self._refresh_diagnostics()
 
     def _build_feedback_diag_snapshot(self) -> dict[str, Any]:
@@ -2757,6 +2886,7 @@ class HexHelperController:
                 self.combo_overlay.set_expanded(False)
             return
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
         self.edge_drawer.set_expanded(True)
         if not self.edge_drawer.isVisible():
             self._mark_overlay_open("edge_drawer", "hotkey_show")
@@ -2784,37 +2914,34 @@ class HexHelperController:
 
     def _show_lookup(self) -> None:
         self._refresh_diagnostics()
+        if self.lookup_window.isMinimized():
+            self.lookup_window.showNormal()
         self.lookup_window.show()
         self.lookup_window.raise_()
         self.lookup_window.activateWindow()
         self._refresh_non_overlay_hwnds_cache()
         self._refresh_devlab_badge_if_visible()
 
-    def _toggle_drawer_from_tray(self) -> None:
-        self._overlays_hidden_by_user = False
+    def _toggle_drawer_visibility(self, hide_src: str, show_src: str) -> None:
         if self.edge_drawer.isVisible():
-            self._mark_overlay_close("edge_drawer", "tray_hide")
+            self._drawer_hidden_by_user = True
+            self._mark_overlay_close("edge_drawer", hide_src)
             self.edge_drawer.hide()
+            logger.info("Edge drawer hidden by user (%s)", hide_src)
         else:
-            self._mark_overlay_open("edge_drawer", "tray_show")
+            self._overlays_hidden_by_user = False
+            self._drawer_hidden_by_user = False
+            self._mark_overlay_open("edge_drawer", show_src)
             self.edge_drawer.set_expanded(True)
             self.edge_drawer.show_overlay()
 
+    def _toggle_drawer_from_tray(self) -> None:
+        self._toggle_drawer_visibility("tray_hide", "tray_show")
+
     def _toggle_drawer_from_lookup(self) -> None:
         if self._devlab_active:
-            self._emit_devlab(
-                "ui",
-                "ui_hotkey_and_tray_dispatch",
-                {"source": "lookup_ui", "action": "toggle_drawer"},
-            )
-        self._overlays_hidden_by_user = False
-        if self.edge_drawer.isVisible():
-            self._mark_overlay_close("edge_drawer", "lookup_btn_hide")
-            self.edge_drawer.hide()
-        else:
-            self._mark_overlay_open("edge_drawer", "lookup_btn")
-            self.edge_drawer.set_expanded(True)
-            self.edge_drawer.show_overlay()
+            self._emit_devlab("ui", "ui_hotkey_and_tray_dispatch", {"source": "lookup_ui", "action": "toggle_drawer"})
+        self._toggle_drawer_visibility("lookup_btn_hide", "lookup_btn")
 
     def _toggle_combo_from_lookup(self) -> None:
         if self._devlab_active:
@@ -2839,6 +2966,7 @@ class HexHelperController:
 
     def _toggle_drawer_hotkey(self) -> None:
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
         if not self.edge_drawer.isVisible():
             self._mark_overlay_open("edge_drawer", "hotkey_show")
             self.edge_drawer.set_expanded(True)
@@ -2861,8 +2989,9 @@ class HexHelperController:
         save_config(self.cfg)
 
     def _on_drawer_closed_by_user(self) -> None:
-        self._overlays_hidden_by_user = True
+        self._drawer_hidden_by_user = True
         self._mark_overlay_close("edge_drawer", "user_close")
+        logger.info("Edge drawer hidden by user (close button); augment & combo overlays remain active")
 
     def _toggle_combo_from_tray(self) -> None:
         if self._is_full_locked():
@@ -2935,6 +3064,7 @@ class HexHelperController:
 
     def _toggle_all_overlays(self) -> None:
         self._overlays_hidden_by_user = not self._overlays_hidden_by_user
+        logger.info("All overlays %s by user hotkey (toggle_all)", "hidden" if self._overlays_hidden_by_user else "restored")
         if self._overlays_hidden_by_user:
             self._mark_overlay_close("champ_select", "hotkey_hide")
             self._mark_overlay_close("augment_badges", "hotkey_hide")
@@ -2945,6 +3075,7 @@ class HexHelperController:
             self.edge_drawer.hide()
             self.combo_overlay.hide()
         else:
+            self._drawer_hidden_by_user = False
             self._champ_closed_by_user_in_session = False
             if self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING):
                 self._mark_overlay_open("edge_drawer", "hotkey_show")
@@ -2952,9 +3083,39 @@ class HexHelperController:
                 if self.cfg.combo_overlay_enabled and not self._combo_hidden_by_user and not self._is_full_locked():
                     self._mark_overlay_open("combo_overlay", "hotkey_show")
                     self.combo_overlay.show_overlay()
+                if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards and not self._is_full_locked():
+                    self._render_augment_badges(self.sm.active_cards)
             elif self.sm.state == GameState.CHAMP_SELECT and self._last_cs is not None and not self._is_full_locked():
                 self._mark_overlay_open("champ_select", "hotkey_show")
                 self.champ_overlay.show_overlay()
+
+    def _poll_external_wake_event(self) -> None:
+        if poll_wake_event(getattr(self, "_wake_event_handle", None)):
+            self._on_external_instance_wake()
+
+    def _raise_overlays_above_game(self, game_hwnd: int) -> None:
+        raised = ensure_overlays_above_target((("edge_drawer", self.edge_drawer, False), ("combo_overlay", self.combo_overlay, False), ("augment_overlay", self.augment_overlay, True)), game_hwnd)
+        if raised:
+            vis_trk = getattr(self, "_overlay_vis_tracker", None)
+            if vis_trk is not None:
+                vis_trk.note_reraise(raised, game_hwnd)
+            else:
+                logger.info("Re-raised buried overlay(s) %s above game_hwnd=%s", ",".join(raised), game_hwnd)
+
+    def _on_external_instance_wake(self) -> None:
+        self._overlays_hidden_by_user = self._drawer_hidden_by_user = self._combo_hidden_by_user = self._champ_closed_by_user_in_session = False
+        game_rect = find_game_window() if self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING) else None
+        in_game_fg = bool(game_rect is not None and self._is_game_or_overlay_foreground(int(game_rect.hwnd)))
+        logger.info("External instance wake received (state=%s, in_game_fg=%s)", self.sm.state.value, in_game_fg)
+        if not (in_game_fg and game_rect is not None):
+            self._show_lookup()
+            return
+        self.edge_drawer.show_overlay()
+        if self.cfg.combo_overlay_enabled and not self._is_full_locked():
+            self.combo_overlay.show_overlay()
+        if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards and not self._is_full_locked():
+            self._render_augment_badges(self.sm.active_cards, game_rect)
+        self._raise_overlays_above_game(int(game_rect.hwnd))
 
     def _preload_first_prismatic_from_cache(self, desc: DatasetDescriptor | None, ddir: Path | None) -> bool:
         if not self.cfg.auto_first_prismatic_mode or self.store.has_first_prismatic:
@@ -2979,6 +3140,11 @@ class HexHelperController:
                     return True
         return False
 
+    def _sync_live_slot_catalog(self) -> None:
+        tracker = getattr(self, "_live_slot_tracker", None)
+        if tracker is not None and self.store.is_loaded:
+            tracker.set_catalog(self._build_flywheel_item_catalog())
+
     def _load_cached_on_startup(self) -> None:
         cached = self.syncer.find_any_cached_dataset()
         if cached is None:
@@ -2989,6 +3155,7 @@ class HexHelperController:
             desc, ddir = cached
             self.store.load_from_dir(desc, ddir, band=self.cfg.dataset_band)
             self._preload_first_prismatic_from_cache(desc, ddir)
+            self._sync_live_slot_catalog()
             ocr_augs = self.store.build_ocr_augments(self.cfg.client_locale)
             self.matcher.update_catalog(ocr_augs)
             if self.transmute_watcher is not None:
@@ -3031,9 +3198,16 @@ class HexHelperController:
                     mode=self.cfg.dataset_mode,
                     band=self.cfg.dataset_band,
                 )
+                try:
+                    self.overlay_syncer.sync_high_overlay(desc.patch, desc.mode)
+                    if self.cfg.auto_first_prismatic_mode and desc.mode == "normal":
+                        self.overlay_syncer.sync_high_overlay(desc.patch, "first-prismatic")
+                except Exception as ov_exc:
+                    logger.debug("Optional flywheel overlay sync skipped: %s", ov_exc)
                 self.store.load_from_dir(desc, ddir, band=self.cfg.dataset_band)
                 self.static_assets.sync_all(dataset_item_meta=self.store.get_dataset_item_meta())
                 self.store.load_from_dir(desc, ddir, band=self.cfg.dataset_band)
+                self._sync_live_slot_catalog()
                 if self.cfg.auto_first_prismatic_mode and desc.mode == "normal":
                     if not self._preload_first_prismatic_from_cache(desc, ddir):
                         fp_desc = next(
@@ -3042,6 +3216,7 @@ class HexHelperController:
                         )
                         if fp_desc is not None:
                             try:
+                                self.overlay_syncer.sync_high_overlay(fp_desc.patch, "first-prismatic")
                                 _, fp_dir = self.syncer.sync_dataset(
                                     patch=fp_desc.patch,
                                     mode="first-prismatic",
@@ -3095,17 +3270,24 @@ class HexHelperController:
             cfg.devlab_debug_log = False
             if cfg.coach_mode != "off":
                 cfg.coach_mode = "cloud"
+        else:
+            if str(cfg.coach_mode) not in ("auto", "gemini", "antigravity", "off"):
+                cfg.coach_mode = "auto"
+            if cfg.coach_mode in ("auto", "antigravity"):
+                cfg.bridge_enabled = True
         raw_band = str(getattr(cfg, "data_band_mode", "all") or "all").strip().lower()
         cfg.data_band_mode = raw_band if raw_band in DATA_BAND_MODES else "all"
-        band_mode_changed = cfg.data_band_mode != prev_band_mode
         cfg.client_locale = normalize_client_locale(getattr(cfg, "client_locale", "zh_cn"))
         locale_changed = cfg.client_locale != prev_locale
         self.cfg = cfg
-        self._applied_data_band_mode = cfg.data_band_mode
+        eff_band = self._current_data_band_mode()
+        band_mode_changed = eff_band != prev_band_mode
+        self._applied_data_band_mode = eff_band
         self._applied_client_locale = cfg.client_locale
         save_config(cfg)
         self.syncer.proxy_url = "" if self._commercial else cfg.proxy_url
         self.static_assets.proxy_url = "" if self._commercial else cfg.proxy_url
+        self.overlay_syncer.proxy_url = "" if self._commercial else cfg.proxy_url
         with self._get_lcu_lock():
             self.lcu.preferred_lockfile = cfg.lockfile_path
             self.lcu.force_all_modes = cfg.force_all_modes
@@ -3156,10 +3338,10 @@ class HexHelperController:
             if hasattr(self.combo_overlay, "set_locale_store"):
                 self.combo_overlay.set_locale_store(self.store)
             if hasattr(self.champ_overlay, "set_data_band_mode"):
-                self.champ_overlay.set_data_band_mode(cfg.data_band_mode)
+                self.champ_overlay.set_data_band_mode(eff_band)
             if self._last_cs is not None and self.champ_overlay.isVisible():
                 try:
-                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=cfg.data_band_mode)
+                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=eff_band)
                 except TypeError:
                     self.champ_overlay.update_state(self._last_cs, self.store)
             if self.sm.is_degraded_2999:
@@ -3167,10 +3349,10 @@ class HexHelperController:
         if band_mode_changed or locale_changed:
             self._last_drawer_refresh_sig = None
             if hasattr(self.champ_overlay, "set_data_band_mode"):
-                self.champ_overlay.set_data_band_mode(cfg.data_band_mode)
+                self.champ_overlay.set_data_band_mode(eff_band)
             if band_mode_changed and self._last_cs is not None and self.champ_overlay.isVisible():
                 try:
-                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=cfg.data_band_mode)
+                    self.champ_overlay.update_state(self._last_cs, self.store, data_band_mode=eff_band)
                 except TypeError:
                     self.champ_overlay.update_state(self._last_cs, self.store)
             if hasattr(self.lookup_window, "_refresh_data_band_hint"):
@@ -3198,12 +3380,49 @@ class HexHelperController:
             if not self.combo_overlay.isVisible():
                 self.combo_overlay.show_overlay()
         self._sync_screen_recording_overlays(bool(getattr(cfg, "allow_screen_recording_overlays", False)))
+        if not self._commercial and self.bridge is not None and cfg.bridge_enabled and not getattr(self.bridge, "is_running", False):
+            try:
+                self.bridge.start()
+                logger.info("Hot-started local agent bridge on 127.0.0.1:%s", self.bridge.bound_port)
+            except Exception as exc:
+                logger.warning("Bridge hot-start failed on port %s: %s", cfg.bridge_port, exc)
         self._reload_hotkeys()
         self._refresh_coach_online_ui()
         self._refresh_diagnostics()
 
     def _on_test_gemini_connection(self, cfg: AppConfig) -> None:
-        if self._commercial or self._gemini_client is None:
+        if self._commercial:
+            return
+        if cfg.coach_mode == "off":
+            self.lookup_window.set_test_connection_result(False, "当前已关闭 AI 参谋，如需测试请先切换参谋模式")
+            return
+        if cfg.coach_mode == "antigravity":
+            if self.bridge is None:
+                self.lookup_window.set_test_connection_result(False, "当前版本未初始化外部本地桥接模块")
+                return
+            if not getattr(self.bridge, "is_running", False):
+                try:
+                    self.bridge.start()
+                except Exception as exc:
+                    self.lookup_window.set_test_connection_result(
+                        False,
+                        f"外部桥接 127.0.0.1:{cfg.bridge_port} 启动失败：{exc}",
+                    )
+                    return
+            port = self.bridge.bound_port
+            if self.bridge.is_coach_online():
+                self.lookup_window.set_test_connection_result(
+                    True,
+                    f"外部桥接 127.0.0.1:{port} 已启动，Antigravity 轮巡心跳在线",
+                )
+            else:
+                self.lookup_window.set_test_connection_result(
+                    False,
+                    f"外部桥接 127.0.0.1:{port} 已监听，尚未收到 Antigravity 轮巡心跳（请确认已挂起 coach_relay.py）",
+                )
+            self._refresh_coach_online_ui()
+            return
+        if self._gemini_client is None:
             return
         def worker() -> None:
             ok, msg, _ms = self._gemini_client.test_connection(
@@ -3249,8 +3468,12 @@ class HexHelperController:
         self.calibrator.open_calibrator()
 
     def _on_manual_hero(self, hero_id: str) -> None:
-        self.sm.manual_hero_override = hero_id
+        clean_hid = str(hero_id or "").strip()
+        self.sm.manual_hero_override = None if clean_hid in ("", "__auto__") else clean_hid
         self.sm.manual_profile_override = ""
+        self.sm.manual_gw_override = "auto"
+        self._last_drawer_refresh_sig = None
+        self.edge_drawer.set_gw_override_mode("auto")
         self._rollback_plan_and_advice_for_augment_correction()
         self._refresh_drawer_view()
 
@@ -3342,6 +3565,38 @@ class HexHelperController:
         ):
             self.trigger_coach_request("archetype_switched")
 
+    def _on_cycle_gw_override(self, mode: str) -> None:
+        norm = normalize_gw_override(mode)
+        self.sm.manual_gw_override = norm
+        ed = getattr(self, "edge_drawer", None)
+        if ed is not None and hasattr(ed, "set_gw_override_mode"):
+            ed.set_gw_override_mode(norm)
+        hid = self._active_hero_id()
+        locked_norm = canonicalize_item_id(self.sm.locked_next_item) if self.sm.locked_next_item else ""
+        if norm == "suppress":
+            if locked_norm and locked_norm in ALL_GW_ITEM_IDS:
+                self.sm.locked_next_item = ""
+            self.sm.committed_plan = [
+                cid for cid in self.sm.committed_plan if canonicalize_item_id(cid) not in ALL_GW_ITEM_IDS
+            ]
+        elif norm == "force":
+            self.sm.invalidate_build_plan(reason="手动标记：急需重伤")
+        self._latest_advice = None
+        self._mark_coach_invalidated()
+        if ed is not None:
+            ed.set_coach_advice(None)
+        self._last_drawer_refresh_sig = None
+        self._save_match_state()
+        self._refresh_drawer_view()
+        if (
+            self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING)
+            and hid
+            and self._is_any_coach_online()
+            and self._last_live is not None
+            and self._last_live.enemies
+        ):
+            self.trigger_coach_request("gw_override_changed")
+
     def _recompute_overhaul_reason_from_selected(self) -> str:
         """Derive active overhaul label strictly from currently owned augments (drops removed/corrected ones)."""
         hid = self._active_hero_id()
@@ -3360,6 +3615,37 @@ class HexHelperController:
         self._mark_coach_invalidated()
         self.edge_drawer.set_coach_advice(None)
 
+    def _maybe_expand_drawer_after_transformative_pick(self, aug_id: str) -> None:
+        aid = str(aug_id or "").strip()
+        if not aid or is_transmute_augment(aid):
+            return
+        store = getattr(self, "store", None)
+        if store is None or not is_transformative_augment(
+            store,
+            aid,
+            hero_id=self._active_hero_id(),
+            band_mode=self._current_data_band_mode(),
+        ):
+            return
+        if getattr(self, "_overlays_hidden_by_user", False) or getattr(self, "_drawer_hidden_by_user", False) or self._is_full_locked():
+            return
+        drawer = getattr(self, "edge_drawer", None)
+        if drawer is None or bool(getattr(drawer, "is_expanded", False)):
+            return
+        eff_me_fn = getattr(self, "_effective_my_player", None)
+        eff_me = (
+            eff_me_fn()
+            if callable(eff_me_fn)
+            else getattr(getattr(self, "_last_live", None), "my_player", None)
+        )
+        if not (eff_me and getattr(eff_me, "is_dead", False)):
+            return
+        mark_open = getattr(self, "_mark_overlay_open", None)
+        if callable(mark_open):
+            mark_open("edge_drawer", "auto_transformative_dead_expand")
+        if callable(getattr(drawer, "set_expanded", None)):
+            drawer.set_expanded(True)
+
     def _flag_if_transformative_augment(self, aug_id: str) -> None:
         hid = self._active_hero_id()
         band_mode = self._current_data_band_mode()
@@ -3374,7 +3660,10 @@ class HexHelperController:
             if self.store.is_loaded
             else 0
         )
-        if is_transformative_augment(self.store, aug_id, hero_id=hid, band_mode=band_mode):
+        skip_1204_crit = str(aug_id) == "1204" and should_skip_1204_overhaul_for_crit_hero(
+            hid, my_items_now, self.store
+        )
+        if is_transformative_augment(self.store, aug_id, hero_id=hid, band_mode=band_mode) and not skip_1204_crit:
             aug = self.store.get_augment(aug_id)
             reason = f"海克斯变阵：{aug.name if aug else aug_id}"
             self.sm.invalidate_build_plan(reason=reason)
@@ -3382,6 +3671,14 @@ class HexHelperController:
             self._mark_coach_invalidated()
             self.edge_drawer.set_coach_advice(None)
             logger.info("Transformative augment acquired -> rolling build plan overhaul: %s", reason)
+        elif skip_1204_crit:
+            self.sm.allow_plan_overhaul = True
+            self.sm.plan_overhaul_reason = self._recompute_overhaul_reason_from_selected()
+            self._last_drawer_refresh_sig = None
+            logger.info(
+                "1204 Stackosaurus Rex skipped transformative overhaul to preserve crit curve (hero=%s)",
+                hid,
+            )
         elif str(aug_id) == DESTINY_AUGMENT_ID or (
             get_special_augment_db().resolve_for_hero(self.store, aug_id, hid, band_mode=band_mode) is not None
         ):
@@ -3648,11 +3945,28 @@ class HexHelperController:
                 badge_text="● 外部参谋在线",
                 banner_text="外部本地桥接 (18421) · ● 在线已联通",
             )
+        elif self.cfg.coach_mode == "antigravity":
+            bridge_up = bool(self.bridge is not None and getattr(self.bridge, "is_running", False))
+            port = self.bridge.bound_port if self.bridge is not None else self.cfg.bridge_port
+            if bridge_up:
+                mode_tip = f"外部桥接 (127.0.0.1:{port}) 已监听 · 等待 Antigravity 轮巡连接"
+                banner_txt = f"外部本地桥接 ({port}) · 等待 Antigravity 轮巡连接"
+                drawer_lbl = "● 等待外部桥接"
+            else:
+                mode_tip = f"外部桥接 ({port}) 未启动 · 请点「保存配置」拉起"
+                banner_txt = f"外部本地桥接 ({port}) · 未启动，请点「保存配置」拉起"
+                drawer_lbl = "● 桥接未启动"
+            self.edge_drawer.set_coach_online(False, label=drawer_lbl, ready_hint=mode_tip)
+            self.lookup_window.set_coach_online(
+                False,
+                badge_text="● 本地 5ms 引擎运行中",
+                banner_text=banner_txt,
+            )
         else:
             mode_tip = (
                 "已关闭 AI 参谋 · 纯本地 5ms 大数据引擎"
                 if self.cfg.coach_mode == "off"
-                else "尚未填入 Gemini API Key（可在「AI 参谋」页填入后独立运行）"
+                else "尚未填入 Gemini API Key（可在「对局与参谋」页填入后独立运行）"
             )
             self.edge_drawer.set_coach_online(False, label="● 参谋未配置" if self.cfg.coach_mode != "off" else "● 纯本地引擎", ready_hint=mode_tip)
             self.lookup_window.set_coach_online(
@@ -4136,6 +4450,7 @@ class HexHelperController:
         gate_seq: int | None = None,
     ) -> None:
         self.edge_drawer.set_coach_pending(False)
+        self._clear_picker_coach_pending(force=True)
         if code in ("SERVICE_LOCKED", "CLIENT_UPDATE_REQUIRED"):
             payload = wallet if isinstance(wallet, dict) else {}
             svc_lock = payload.get("service_lock") if isinstance(payload.get("service_lock"), dict) else None
@@ -4170,21 +4485,38 @@ class HexHelperController:
 
     def _on_cloud_error(self, request_id: str, err: str) -> None:
         stale = self._is_stale_coach_reply(request_id)
+        req_meta = (getattr(self, "_last_coach_req_meta", None) or {}).get(request_id or "", {})
+        err_trig = str(req_meta.get("trigger_reason") or "").strip()
+        cleared_picker = self._clear_picker_coach_pending(request_id)
+        logger.warning(
+            "Cloud coach error callback (req=%s, stale=%s): %s",
+            str(request_id or "")[:24],
+            stale,
+            str(err or "")[:200],
+        )
         if getattr(self, "_devlab_active", False):
-            req_meta = (getattr(self, "_last_coach_req_meta", None) or {}).get(request_id or "", {})
             self._emit_devlab(
                 "coach",
                 "ai_coach_turn_telemetry",
                 {
                     "request_id": str(request_id or ""),
-                    "trigger_reason": str(req_meta.get("trigger_reason") or self._latest_request_trigger or ""),
+                    "trigger_reason": str(err_trig or self._latest_request_trigger or ""),
                     "error": str(err or "")[:200],
                     "stale_dropped": stale,
                 },
             )
         if stale:
+            if (
+                cleared_picker
+                and self.sm.state == GameState.AUGMENT_PICKING
+                and self.sm.active_cards
+                and not self._overlays_hidden_by_user
+                and not self._is_full_locked()
+            ):
+                self._render_augment_badges(self.sm.active_cards)
             return
-        self.edge_drawer.set_coach_error(err)
+        if err_trig != "augment_picking":
+            self.edge_drawer.set_coach_error(err)
         if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards and not self._overlays_hidden_by_user and not self._is_full_locked():
             self._render_augment_badges(self.sm.active_cards)
         self._refresh_diagnostics()
@@ -4273,6 +4605,26 @@ class HexHelperController:
         if not self._commercial:
             return
         act = (action or "").strip().lower()
+        if PAYMENT_AND_REG_SUSPENDED and act == "register":
+            from hex_helper.ui.account_dialogs import show_hextech_notice_dialog
+
+            show_hextech_notice_dialog(
+                self._modal_dialog_parent(),
+                REGISTRATION_UPGRADING_NOTICE,
+                REGISTRATION_UPGRADING_NOTICE,
+                SERVICE_SUSPENSION_NOTICE,
+            )
+            return
+        if PAYMENT_AND_REG_SUSPENDED and act in ("recharge", "preview"):
+            from hex_helper.ui.account_dialogs import show_hextech_notice_dialog
+
+            show_hextech_notice_dialog(
+                self._modal_dialog_parent(),
+                "服务公告",
+                "云端激活功能暂时关闭",
+                SERVICE_SUSPENSION_NOTICE,
+            )
+            return
         if act == "register":
             self.open_login_dialog(initial_mode="register")
         elif act == "login":
@@ -4314,10 +4666,25 @@ class HexHelperController:
     def open_login_dialog(self, initial_mode: str | None = None) -> None:
         if not self._commercial or self.cloud_client is None:
             return
-        from hex_helper.ui.account_dialogs import LoginRegisterDialog, SignupBonusDialog
+        from hex_helper.ui.account_dialogs import (
+            LoginRegisterDialog,
+            SignupBonusDialog,
+            show_hextech_notice_dialog,
+        )
+
+        if PAYMENT_AND_REG_SUSPENDED and initial_mode == "register":
+            show_hextech_notice_dialog(
+                self._modal_dialog_parent(),
+                REGISTRATION_UPGRADING_NOTICE,
+                REGISTRATION_UPGRADING_NOTICE,
+                SERVICE_SUSPENSION_NOTICE,
+            )
+            return
 
         mode = initial_mode
-        if mode is None:
+        if PAYMENT_AND_REG_SUSPENDED:
+            mode = "login"
+        elif mode is None:
             mode = "login" if self.cloud_client.current_username else "register"
         dlg = LoginRegisterDialog(
             self.cloud_client,
@@ -4354,6 +4721,16 @@ class HexHelperController:
 
     def open_recharge_dialog(self) -> None:
         if not self._commercial or self.cloud_client is None:
+            return
+        if PAYMENT_AND_REG_SUSPENDED:
+            from hex_helper.ui.account_dialogs import show_hextech_notice_dialog
+
+            show_hextech_notice_dialog(
+                self._modal_dialog_parent(),
+                "服务公告",
+                "云端激活功能暂时关闭",
+                SERVICE_SUSPENSION_NOTICE,
+            )
             return
         if not self.cloud_client.is_logged_in:
             self.open_login_dialog(initial_mode="register")
@@ -4535,6 +4912,7 @@ class HexHelperController:
 
         if result == QDialog.DialogCode.Accepted and artifact is not None:
             try:
+                save_pending_update_notes(self.data_dir, info.latest_version, info.changelog)
                 launch_update_installer(artifact, self._resolve_app_dir(), os.getpid())
                 self.shutdown()
             except Exception as exc:
@@ -4547,6 +4925,79 @@ class HexHelperController:
         elif info.latest_version:
             self._dismissed_optional_version = info.latest_version
 
+    def _open_whats_new_dialog(self, *, title: str = "", changelog: str = "") -> None:
+        if self._stop_event.is_set() or self._whats_new_dialog_open:
+            return
+        if not changelog:
+            title_r, text_r, _src = resolve_release_notes(
+                self.data_dir, APP_VERSION, consume_pending=False
+            )
+            title = title or title_r
+            changelog = text_r
+        if not changelog:
+            changelog = "包含体验优化、对局数据更新与稳定性修复。"
+        self._whats_new_dialog_open = True
+        try:
+            from hex_helper.ui.whats_new_dialog import WhatsNewDialog
+
+            dlg = WhatsNewDialog(
+                APP_VERSION,
+                changelog,
+                title=title,
+                important_notice=SERVICE_SUSPENSION_NOTICE if PAYMENT_AND_REG_SUSPENDED else "",
+                parent=self._modal_dialog_parent(),
+            )
+            dlg.exec()
+        finally:
+            self._whats_new_dialog_open = False
+
+    def _maybe_show_whats_new_on_startup(self) -> None:
+        if self._stop_event.is_set():
+            return
+        has_pending = has_pending_update_notes_for(self.data_dir, APP_VERSION)
+        cur_norm = normalize_version_str(APP_VERSION)
+        prev_norm = normalize_version_str(self.cfg.last_seen_version)
+        force_notice = bool(
+            PAYMENT_AND_REG_SUSPENDED
+            and cur_norm
+            and prev_norm != cur_norm
+            and getattr(self, "_show_lookup_on_start", True)
+        )
+        if not force_notice and not should_show_whats_new(
+            self.cfg.last_seen_version,
+            APP_VERSION,
+            has_pending_notes=has_pending,
+            first_run_completed=bool(getattr(self.cfg, "first_run_completed", False)),
+        ):
+            if not str(self.cfg.last_seen_version or "").strip() and not getattr(self.cfg, "first_run_completed", False):
+                self.cfg.last_seen_version = APP_VERSION
+                save_config(self.cfg)
+            return
+        title, text, _src = resolve_release_notes(
+            self.data_dir, APP_VERSION, consume_pending=True
+        )
+        if not text:
+            self.cfg.last_seen_version = APP_VERSION
+            save_config(self.cfg)
+            return
+        if self._is_in_active_match():
+            self._deferred_whats_new = (title, text)
+            return
+        self.cfg.last_seen_version = APP_VERSION
+        save_config(self.cfg)
+        self._open_whats_new_dialog(title=title, changelog=text)
+
+    def _flush_deferred_whats_new(self) -> None:
+        if self._stop_event.is_set() or self._deferred_whats_new is None:
+            return
+        if self._is_in_active_match():
+            return
+        title, text = self._deferred_whats_new
+        self._deferred_whats_new = None
+        self.cfg.last_seen_version = APP_VERSION
+        save_config(self.cfg)
+        self._open_whats_new_dialog(title=title, changelog=text)
+
     def _on_gemini_advice(self, advice: CoachAdvicePayload, stats: GeminiCallStats) -> None:
         self._on_coach_advice(advice, latency_ms=stats.latency_ms, stats=stats)
         if self._latest_request_id == advice.request_id or not self._is_stale_coach_reply(advice.request_id):
@@ -4558,23 +5009,41 @@ class HexHelperController:
 
     def _on_gemini_error(self, request_id: str, err: str) -> None:
         stale = self._is_stale_coach_reply(request_id)
+        meta = (getattr(self, "_last_coach_req_meta", None) or {}).get(request_id or "", {})
+        err_trig = str(meta.get("trigger_reason") or "").strip()
+        cleared_picker = self._clear_picker_coach_pending(request_id)
         if getattr(self, "_devlab_active", False):
-            meta = (getattr(self, "_last_coach_req_meta", None) or {}).get(request_id, {})
             self._emit_devlab(
                 "coach",
                 "ai_coach_turn_telemetry",
                 {
                     "request_id": str(request_id or ""),
-                    "trigger_reason": str(meta.get("trigger_reason") or self._latest_request_trigger or ""),
+                    "trigger_reason": str(err_trig or self._latest_request_trigger or ""),
                     "model": str(self.cfg.gemini_model or ""),
                     "stale_dropped": stale,
                     "error": str(err or "")[:160],
                 },
             )
         if stale:
+            if (
+                cleared_picker
+                and self.sm.state == GameState.AUGMENT_PICKING
+                and self.sm.active_cards
+                and not self._overlays_hidden_by_user
+                and not self._is_full_locked()
+            ):
+                self._render_augment_badges(self.sm.active_cards)
             return
-        self.edge_drawer.set_coach_error(err)
+        if err_trig != "augment_picking":
+            self.edge_drawer.set_coach_error(err)
         self.lookup_window.set_test_connection_result(False, err)
+        if (
+            self.sm.state == GameState.AUGMENT_PICKING
+            and self.sm.active_cards
+            and not self._overlays_hidden_by_user
+            and not self._is_full_locked()
+        ):
+            self._render_augment_badges(self.sm.active_cards)
         self._refresh_diagnostics()
 
     def _on_gemini_coach_superseded(self, req: CoachRequestPayload, stats: GeminiCallStats) -> None:
@@ -4612,7 +5081,26 @@ class HexHelperController:
             rects.append(cr)
         return rects
 
+    def _clear_transmute_assessed_ids(self) -> None:
+        assessed = getattr(self, "_transmute_assessed_ids", None)
+        if isinstance(assessed, set):
+            assessed.clear()
+        else:
+            self._transmute_assessed_ids = set()
+
+    def _assess_transmute_batch_once(self, augment_ids: Sequence[str]) -> None:
+        assessed = getattr(self, "_transmute_assessed_ids", None)
+        if not isinstance(assessed, set):
+            assessed = set()
+            self._transmute_assessed_ids = assessed
+        for aid in dict.fromkeys(str(a).strip() for a in augment_ids if str(a).strip()):
+            if aid in assessed:
+                continue
+            assessed.add(aid)
+            self._flag_if_transformative_augment(aid)
+
     def _on_resolve_transmute_augment(self, new_aug_id: str, source: str = "ocr") -> None:
+        pt_before = self.sm.pending_transmute
         accepted, completed = self.sm.resolve_transmute_augment(new_aug_id)
         if not accepted:
             return
@@ -4630,7 +5118,15 @@ class HexHelperController:
                     "completed": bool(completed),
                 },
             )
-        self._flag_if_transformative_augment(new_aug_id)
+        if pt_before is not None and pt_before.expected_count >= 2 and not completed:
+            pass
+        elif completed:
+            batch_ids = list(
+                dict.fromkeys([*(pt_before.resolved_ids if pt_before is not None else []), new_aug_id])
+            )
+            self._assess_transmute_batch_once(batch_ids)
+        else:
+            self._assess_transmute_batch_once([new_aug_id])
         aug = self.store.get_augment(new_aug_id)
         logger.info(
             "Transmute secondary-resolved via %s: %s (completed=%s, selected=%s)",
@@ -4675,6 +5171,7 @@ class HexHelperController:
                     },
                 )
             if is_transmute_augment(aug_id):
+                self._clear_transmute_assessed_ids()
                 self.sm.start_transmute_if_applicable(aug_id, now_mono=time.monotonic())
                 if self.transmute_watcher is not None:
                     self.transmute_watcher.reset()
@@ -4756,6 +5253,7 @@ class HexHelperController:
             logger.info("Augment swapped by user to: %s", aug.name if aug else aug_id)
             self._rollback_plan_and_advice_for_augment_correction()
             if is_transmute_augment(aug_id):
+                self._clear_transmute_assessed_ids()
                 fading = tuple(c.augment.augment_id for c in self.sm.last_offered_cards if c.augment.augment_id != aug_id)
                 self.sm.start_transmute_if_applicable(aug_id, now_mono=time.monotonic(), fading_ids=fading)
                 if self.transmute_watcher is not None:
@@ -4796,6 +5294,8 @@ class HexHelperController:
         if isinstance(src_map, dict):
             src_map.clear()
         self._visual_is_dead = None
+        self._visual_dead_pending = None
+        self._visual_dead_pending_streak = 0
         self._last_advice_mono = 0.0
         self._match_last_my_stats = {}
         self._last_drawer_refresh_sig = None
@@ -4803,8 +5303,15 @@ class HexHelperController:
         self._last_manual_f6_mono = 0.0
         self._last_warmup_advice_mono = 0.0
         self._last_warmup_advice_enemy_sig = ""
+        self._last_warmup_advice_items_sig = None
+        self._last_warmup_advice_gold = 0.0
+        self._last_warmup_advice_locked_cost = 0
         self._last_warmup_dispatched_mono = 0.0
         self._last_warmup_dispatched_enemy_sig = ""
+        self._last_warmup_dispatched_items_sig = None
+        self._last_warmup_dispatched_gold = 0.0
+        self._last_warmup_dispatched_locked_cost = 0
+        self._clear_transmute_assessed_ids()
         self._last_augment_selected_sig = None
         self._last_augment_selected_mono = 0.0
         self._cancel_augment_remove_coach_defer("reset")
@@ -5135,6 +5642,7 @@ class HexHelperController:
             eff_model = "agent_bridge"
 
         # Timeline sync guard + late picker close guard: drop superseded or post-close picker replies!
+        cleared_picker = self._clear_picker_coach_pending(advice.request_id)
         is_superseded = self._is_stale_coach_reply(advice.request_id, trigger_reason=trig_reason)
         is_late_picker = bool(trig_reason == "augment_picking" and self.sm.state != GameState.AUGMENT_PICKING)
         if is_superseded or is_late_picker:
@@ -5162,6 +5670,14 @@ class HexHelperController:
                 if trig_reason == "augment_picking":
                     stale_payload["arrived_before_pick"] = False
                 self._emit_devlab("coach", "ai_coach_turn_telemetry", stale_payload)
+            if (
+                cleared_picker
+                and self.sm.state == GameState.AUGMENT_PICKING
+                and self.sm.active_cards
+                and not getattr(self, "_overlays_hidden_by_user", False)
+                and not (hasattr(self, "_is_full_locked") and self._is_full_locked())
+            ):
+                self._render_augment_badges(self.sm.active_cards)
             return
 
         # Dedicated picker-lane isolation: NEVER lock/reconcile items or overwrite opening_brief/midgame advice!
@@ -5212,8 +5728,6 @@ class HexHelperController:
                         recommended_augment_id=rec_aug_id,
                         latency_ms=float(eff_latency_ms),
                     )
-            if hasattr(self.edge_drawer, "set_coach_pending"):
-                self.edge_drawer.set_coach_pending(False)
             if (
                 self.sm.state == GameState.AUGMENT_PICKING
                 and self.sm.active_cards
@@ -5224,10 +5738,13 @@ class HexHelperController:
             return
 
         # Reconcile Coach's proposed items against our Committed Match Build Plan (strict DDragon complete items only!)
-        my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+        eff_me_adv = self._effective_my_player()
+        my_items = eff_me_adv.item_ids if eff_me_adv is not None else ()
         proposed_ids: list[str] = []
         shown_next_ids: list[str] = []
         for it in advice.next_items:
+            if "更换建议" in str(getattr(it, "priority", "") or ""):
+                continue
             iid = canonicalize_item_id(it.item_id) if it.item_id else ""
             if (not iid or not is_valid_plan_item(self.store, iid)) and it.name:
                 iid = resolve_item_id_by_name(self.store, it.name, require_valid_plan=True)
@@ -5318,6 +5835,14 @@ class HexHelperController:
                 if self._last_live is not None
                 else ""
             )
+            raw_w_items = req_meta.get("warmup_items_sig") if isinstance(req_meta, dict) else None
+            self._last_warmup_advice_items_sig = tuple(raw_w_items) if raw_w_items is not None else None
+            self._last_warmup_advice_gold = (
+                float(req_meta.get("warmup_gold", 0.0) or 0.0) if isinstance(req_meta, dict) else 0.0
+            )
+            self._last_warmup_advice_locked_cost = (
+                int(req_meta.get("warmup_locked_cost", 0) or 0) if isinstance(req_meta, dict) else 0
+            )
 
         if devlab_on:
             local_top_item = str(req_meta.get("local_top_item_id") or "")
@@ -5392,6 +5917,7 @@ class HexHelperController:
         allow_brief_expand = (
             trig_reason != "pre_death_warmup"
             and not self._overlays_hidden_by_user
+            and not getattr(self, "_drawer_hidden_by_user", False)
             and not self._is_full_locked()
             and self.sm.state != GameState.AUGMENT_PICKING
         )
@@ -5413,8 +5939,22 @@ class HexHelperController:
     def _active_hero_id(self) -> str | None:
         return self.sm.manual_hero_override or self.sm.current_hero_id
 
+    def _effective_my_player(self, live_snap: LiveMatchSnapshot | None = None) -> Any | None:
+        snap = live_snap if live_snap is not None else getattr(self, "_last_live", None)
+        if snap is None:
+            return None
+        override_hid = str(getattr(self.sm, "manual_hero_override", "") or "").strip()
+        if override_hid and getattr(self, "store", None) is not None and self.store.is_loaded:
+            for ally in getattr(snap, "allies", ()) or ():
+                h_obj = self._resolve_hero_from_live_player(ally)
+                if h_obj is not None and str(h_obj.hero_id) == override_hid:
+                    return ally
+        return getattr(snap, "my_player", None)
+
     def _current_data_band_mode(self) -> str:
         cfg = getattr(self, "cfg", None)
+        if bool(getattr(cfg, "high_band_beta_enabled", False)):
+            return "high_beta"
         raw = str(getattr(cfg, "data_band_mode", "all") or "all").strip().lower()
         return raw if raw in DATA_BAND_MODES else "all"
 
@@ -5532,7 +6072,7 @@ class HexHelperController:
         if live is None:
             return (), ()
         bmode = band_mode or self._current_data_band_mode()
-        my_p = getattr(live, "my_player", None)
+        my_p = self._effective_my_player(live)
         my_hid = self._active_hero_id()
         my_stats = self._current_my_stats()
 
@@ -5706,6 +6246,7 @@ class HexHelperController:
                 "locked_next_item": self.sm.locked_next_item,
                 "plan_overhaul_reason": self.sm.plan_overhaul_reason,
                 "manual_profile_override": getattr(self.sm, "manual_profile_override", ""),
+                "manual_gw_override": normalize_gw_override(getattr(self.sm, "manual_gw_override", "auto")),
                 "saved_at": time.time(),
             }
             self._match_state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5765,6 +6306,9 @@ class HexHelperController:
             restored_prof = str(data.get("manual_profile_override") or "").strip().upper()
             if restored_prof and not self.sm.manual_profile_override:
                 self.sm.manual_profile_override = restored_prof
+            restored_gw = normalize_gw_override(data.get("manual_gw_override"))
+            if restored_gw != "auto" and normalize_gw_override(getattr(self.sm, "manual_gw_override", "auto")) == "auto":
+                self.sm.manual_gw_override = restored_gw
             self.sm.plan_overhaul_reason = self._recompute_overhaul_reason_from_selected()
             logger.info(
                 "Restored live match state across restart: augs=%s plan=%s",
@@ -5808,6 +6352,8 @@ class HexHelperController:
         self._active_game_id = 0
         self._active_queue_id = 0
         self._match_is_non_mayhem = False
+        if getattr(self, "_live_slot_tracker", None) is not None:
+            self._live_slot_tracker.reset()
         self._match_game_mode = ""
         self._match_session_seq = int(getattr(self, "_match_session_seq", 0) or 0) + 1
         self._hud_wide_diag_saved_this_match = False
@@ -5827,6 +6373,9 @@ class HexHelperController:
         self._active_picker_coach_req_id = ""
         self._active_picker_coach_arrived = False
         self._active_picker_coach_aug_advice = ""
+        self._picker_coach_pending_req_id = ""
+        self._last_champ_select_info_sig = None
+        self._clear_transmute_assessed_ids()
         self._last_picker_partial_open = False
         self._last_picker_expected_slots = 0
         for attr in ("_last_ocr_anomaly_mono", "_last_coach_req_meta", "_aug_source_by_id"):
@@ -5976,8 +6525,70 @@ class HexHelperController:
     def _on_game_start_coach_defer_timeout(self) -> None:
         self._flush_pending_game_start_coach(self._active_match_key, source="timeout")
 
+    def _log_champ_select_comp_summary(self, cs: Any, comp_analysis: Any) -> None:
+        """Emit deduplicated, zero-PII INFO summary during CHAMP_SELECT for commercial ticket replay."""
+        if comp_analysis is None:
+            return
+        bs = comp_analysis.best_swap
+        bs_id = str(bs.hero_id) if bs is not None else "none"
+        bs_delta = float(bs.score_delta) if bs is not None else 0.0
+        bs_reason = str(bs.reason or "") if bs is not None else ""
+        needed_sorted = tuple(sorted(str(r) for r in comp_analysis.needed_roles))
+        cs_info_sig = (
+            str(cs.my_hero_id or ""),
+            tuple(str(x) for x in cs.team_hero_ids),
+            tuple(str(x) for x in cs.bench_hero_ids),
+            bs_id,
+            round(bs_delta, 1),
+            bs_reason,
+            needed_sorted,
+            str(comp_analysis.goal_mode or ""),
+        )
+        if cs_info_sig != getattr(self, "_last_champ_select_info_sig", None):
+            self._last_champ_select_info_sig = cs_info_sig
+            logger.info(
+                "ChampSelect comp summary: my=%s team=%s bench=%s best_swap=%s(%+.1f %s) needed=%s mode=%s",
+                str(cs.my_hero_id or ""),
+                list(cs.team_hero_ids),
+                list(cs.bench_hero_ids),
+                bs_id,
+                bs_delta,
+                bs_reason,
+                list(needed_sorted),
+                str(comp_analysis.goal_mode or ""),
+            )
+
+    def _is_picker_coach_pending(self) -> bool:
+        """Strictly report whether an in-flight picker-lane coach request is awaiting reply (isolated from edge_drawer)."""
+        if str(getattr(self, "_picker_coach_pending_req_id", "") or ""):
+            return True
+        for worker_attr in ("cloud_coach", "gemini_coach", "bridge"):
+            worker = getattr(self, worker_attr, None)
+            fn = getattr(worker, "has_inflight_trigger", None) if worker is not None else None
+            if callable(fn):
+                try:
+                    if fn("augment_picking") is True:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _clear_picker_coach_pending(self, req_id: str = "", *, force: bool = False) -> bool:
+        """Clear active picker pending req_id strictly on exact match (or explicit force); return True if cleared."""
+        cur = str(getattr(self, "_picker_coach_pending_req_id", "") or "")
+        if not cur:
+            return False
+        if force or (req_id and str(req_id) == cur):
+            self._picker_coach_pending_req_id = ""
+            return True
+        return False
+
     def _schedule_picker_coach_trigger(self, *, after_reroll: bool = False) -> None:
-        if not self.cfg.auto_trigger_coach or not self._is_any_coach_online():
+        if (
+            not self.cfg.auto_trigger_coach
+            or not bool(getattr(self.cfg, "auto_trigger_picker_coach", False))
+            or not self._is_any_coach_online()
+        ):
             return
         delay_ms = self.PICKER_COACH_REROLL_DEBOUNCE_MS if after_reroll else self.PICKER_COACH_DEBOUNCE_MS
         self._picker_coach_debounce_timer.start(delay_ms)
@@ -5990,6 +6601,7 @@ class HexHelperController:
     def _cancel_inflight_picker_coach(self) -> None:
         """Immediately stop pending picker debounce and cancel dying in-flight augment_picking HTTP calls."""
         self._cancel_picker_coach_debounce()
+        self._clear_picker_coach_pending(force=True)
         for worker_attr in ("gemini_coach", "cloud_coach"):
             worker = getattr(self, worker_attr, None)
             cancel_fn = getattr(worker, "cancel_pending", None) if worker is not None else None
@@ -6020,7 +6632,11 @@ class HexHelperController:
             and frozen_src in ("click", "")
         ):
             return
-        if not self.cfg.auto_trigger_coach or not self._is_any_coach_online():
+        if (
+            not self.cfg.auto_trigger_coach
+            or not bool(getattr(self.cfg, "auto_trigger_picker_coach", False))
+            or not self._is_any_coach_online()
+        ):
             return
         self.trigger_coach_request("augment_picking")
 
@@ -6078,6 +6694,7 @@ class HexHelperController:
         self._last_smart_gate_eval.update(
             {
                 "top1_id": top1_card.augment.augment_id,
+                "top1_name": str(top1_sc.name or ""),
                 "top2_id": top2_card.augment.augment_id,
                 "top1_delta": round(top1_sc.delta, 4),
                 "top2_delta": round(top2_sc.delta, 4),
@@ -6091,15 +6708,12 @@ class HexHelperController:
             return False, ""
 
         last_live = getattr(self, "_last_live", None)
-        my_items = last_live.my_player.item_ids if (last_live and getattr(last_live, "my_player", None)) else ()
+        eff_me_gate = self._effective_my_player(last_live)
+        my_items = eff_me_gate.item_ids if eff_me_gate is not None else ()
         band_mode = self._current_data_band_mode() if hasattr(self, "_current_data_band_mode") else "all"
         my_stats = self._current_my_stats() if hasattr(self, "_current_my_stats") else None
         gt_s = float(self._current_game_time_s() or 0.0) if hasattr(self, "_current_game_time_s") else 0.0
-        my_lvl = (
-            int(getattr(last_live.my_player, "level", 0) or 0)
-            if (last_live and getattr(last_live, "my_player", None))
-            else 0
-        )
+        my_lvl = int(getattr(eff_me_gate, "level", 0) or 0) if eff_me_gate is not None else 0
         my_gold = float(getattr(last_live, "current_gold", 0.0) or 0.0) if last_live is not None else 0.0
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         selected_augs = getattr(self.sm, "selected_augments", ())
@@ -6184,6 +6798,11 @@ class HexHelperController:
             else 0.0
         )
         self._last_smart_gate_eval["hex_gap"] = hex_gap
+
+        is_s_tier = str(getattr(top1_sc, "tier", "") or "").upper().startswith("S")
+        if not (top1_sc.delta >= 0.015 or is_s_tier):
+            self._last_smart_gate_eval["reason"] = "low_gain_no_skip"
+            return False, ""
 
         is_decisive_gap = delta_gap >= self.SMART_PICKER_GATE_DELTA_GAP
         is_decisive_top1 = (
@@ -6295,17 +6914,19 @@ class HexHelperController:
     def _schedule_delayed_icon_verify(self, committed_id: str, pick_confidence: float) -> None:
         if self.icon_matcher is None or not self.sm.last_offered_cards:
             return
+        target_slot = (len(self.sm.selected_augments) - 1) if committed_id else len(self.sm.selected_augments)
+        if target_slot >= MAX_AUGMENT_SLOTS:
+            return
+        if self.sm._is_stat_anvil_offer(self.sm.last_offered_cards, selected_count=target_slot):
+            return
         cand_ids = tuple(
             c.augment.augment_id
             for c in self.sm.last_offered_cards
-            if c.augment.augment_id not in ("1402", "1403", "1404")
+            if c.augment.augment_id and c.augment.augment_id not in _NON_AUGMENT_CHOICE_IDS
         )
         if not cand_ids:
             return
-        if committed_id:
-            slot_hint = max(0, min(3, len(self.sm.selected_augments) - 1))
-        else:
-            slot_hint = max(0, min(3, len(self.sm.selected_augments)))
+        slot_hint = max(0, target_slot)
         self._pending_icon_verify_candidates = cand_ids
         self._pending_icon_verify_committed_id = committed_id
         self._pending_icon_verify_slot_hint = slot_hint
@@ -6482,6 +7103,15 @@ class HexHelperController:
                 slot_index_hint=slot_index_hint,
             )
         if hit is None:
+            diag_fn = getattr(self.icon_matcher, "last_verify_diagnostics", None)
+            if callable(diag_fn):
+                vdiag_chk = dict(diag_fn() or {})
+                if vdiag_chk.get("outcome") == "extra_slot_uncalibrated":
+                    logger.info(
+                        "Extra augment slot %s HUD icon verification deferred (uncalibrated beyond 2x2 ROI; committed=%s)",
+                        slot_index_hint,
+                        committed_id or "none",
+                    )
             self._emit_icon_verify_devlab(
                 frame_bgr,
                 game_rect,
@@ -6534,6 +7164,7 @@ class HexHelperController:
                 )
                 self._rollback_plan_and_advice_for_augment_correction()
                 if is_transmute_augment(hit.augment_id):
+                    self._clear_transmute_assessed_ids()
                     fading = tuple(c.augment.augment_id for c in self.sm.last_offered_cards if c.augment.augment_id != hit.augment_id)
                     self.sm.start_transmute_if_applicable(hit.augment_id, now_mono=time.monotonic(), fading_ids=fading)
                     if self.transmute_watcher is not None:
@@ -6543,6 +7174,7 @@ class HexHelperController:
                     self._flag_if_transformative_augment(hit.augment_id)
                 self._save_match_state()
                 self._refresh_drawer_view()
+                self._maybe_expand_drawer_after_transformative_pick(hit.augment_id)
                 self.edge_drawer.flash_new_augment(hit.augment_id)
                 self.edge_drawer.set_recent_offered(
                     [c.augment for c in self.sm.last_offered_cards],
@@ -6564,7 +7196,7 @@ class HexHelperController:
             return hit
 
         # ClickTracker returned None -> recover missed augment directly from HUD icon!
-        if hit.augment_id not in ("1402", "1403", "1404") and self.sm.add_selected_augment(hit.augment_id):
+        if not self.sm._is_stat_anvil_offer(self.sm.last_offered_cards) and self.sm.add_selected_augment(hit.augment_id):
             logger.info(
                 "HUD icon matcher recovered missed augment pick: %s (score=%.3f, slot=%d)",
                 hit.augment_id,
@@ -6581,6 +7213,7 @@ class HexHelperController:
                 hit=hit,
             )
             if is_transmute_augment(hit.augment_id):
+                self._clear_transmute_assessed_ids()
                 fading = tuple(c.augment.augment_id for c in self.sm.last_offered_cards if c.augment.augment_id != hit.augment_id)
                 self.sm.start_transmute_if_applicable(hit.augment_id, now_mono=time.monotonic(), fading_ids=fading)
                 if self.transmute_watcher is not None:
@@ -6590,6 +7223,7 @@ class HexHelperController:
                 self._flag_if_transformative_augment(hit.augment_id)
             self._save_match_state()
             self._refresh_drawer_view()
+            self._maybe_expand_drawer_after_transformative_pick(hit.augment_id)
             self.edge_drawer.flash_new_augment(hit.augment_id)
             self.edge_drawer.set_recent_offered(
                 [c.augment for c in self.sm.last_offered_cards],
@@ -6696,8 +7330,12 @@ class HexHelperController:
             "dataset_patch": str(patch_str)[:32],
             "dataset_mode": str(mode_str)[:32],
             "is_first_prismatic": is_first_prismatic,
-            "data_band_mode": self._current_data_band_mode(),
-            "overlay_version": "",
+            "data_band_mode": "high" if self._current_data_band_mode() == "high_beta" else self._current_data_band_mode(),
+            "overlay_version": (
+                self.store.get_self_high_overlay_version()[:64]
+                if callable(getattr(self.store, "get_self_high_overlay_version", None))
+                else ""
+            ),
             "selected_augments": [str(a) for a in self.sm.selected_augments[:12]],
             "ocr_missed_cards": min(100, max(0, ocr_missed)),
             "user_swapped_count": min(100, max(0, int(self.user_swapped_this_match))),
@@ -6729,6 +7367,21 @@ class HexHelperController:
                         complete_ids.add(cid)
             return CompletedItemCatalog(complete_ids=frozenset(complete_ids))
         return CompletedItemCatalog.default()
+
+    def _record_live_slot_order(self, live_snap: LiveMatchSnapshot) -> None:
+        """Passively feed 2999 10-player completed items to LiveSlotOrderTracker."""
+        tracker = getattr(self, "_live_slot_tracker", None)
+        if tracker is None or not self.store.is_loaded:
+            return
+        batch: list[tuple[int, str, tuple[str, ...]]] = []
+        for p in (*(getattr(live_snap, "allies", ()) or ()), *(getattr(live_snap, "enemies", ()) or ())):
+            hero_obj = self._resolve_hero_from_live_player(p)
+            if hero_obj is None or not str(hero_obj.hero_id or "").strip():
+                continue
+            tid = 200 if str(getattr(p, "team", "") or "").strip().upper() == "CHAOS" else 100
+            batch.append((tid, str(hero_obj.hero_id), tuple(getattr(p, "item_ids", ()) or ())))
+        if batch:
+            tracker.observe_players(batch, float(live_snap.game_time or 0.0))
 
     def _collect_flywheel_match_payload(
         self,
@@ -6783,6 +7436,11 @@ class HexHelperController:
 
         try:
             catalog = self._build_flywheel_item_catalog()
+            slot_fallback = (
+                self._live_slot_tracker.export_slot1_2_3_map()
+                if getattr(self, "_live_slot_tracker", None) is not None
+                else None
+            )
             rec, reason = extract_flywheel_match_from_lcu(
                 game_detail,
                 timeline=timeline,
@@ -6790,6 +7448,7 @@ class HexHelperController:
                 catalog=catalog,
                 dataset_mode=dataset_mode,
                 lobby_prior=lobby_prior,
+                live_slot_fallback=slot_fallback,
             )
         except Exception as exc:
             logger.debug("Flywheel match extraction failed (ignored): %s", exc)
@@ -6849,6 +7508,9 @@ class HexHelperController:
                     )
                     if isinstance(fw_payload, dict):
                         record["queue_id"] = int(fw_payload.get("queue_id") or resolved_qid)
+                        fw_key = str(fw_payload.get("match_key") or "").strip()
+                        if fw_key:
+                            record["match_key"] = fw_key[:128]
                         record["flywheel_match"] = fw_payload
                 client.submit_match_telemetry(record)
             except Exception as exc:
@@ -7022,7 +7684,7 @@ class HexHelperController:
         patch_disp = (
             format_display_patch(self.store.descriptor.patch).split("（")[0]
             if self.store.descriptor
-            else "26.23"
+            else "26.24"
         )
         won_val = int(won) if int(won) in (-1, 0, 1) else -1
         if won_val not in (0, 1) and isinstance(eog_snap, dict) and int(eog_snap.get("won", -1)) in (0, 1):
@@ -7217,7 +7879,7 @@ class HexHelperController:
             item_entries=tuple(item_entries),
             item_ids=tuple(kept_item_ids),
             ai_highlight=ai_hl,
-            dataset_patch=patch_disp or "26.23",
+            dataset_patch=patch_disp or "26.24",
             augment_icon_paths=tuple(augment_icon_paths),
             final_stats=final_stats,
             damage_dealt=damage_dealt,
@@ -8083,6 +8745,8 @@ class HexHelperController:
             self._port_2999_conflict_detected = False
             self._port_2999_conflict_probed = False
             self._visual_is_dead = None
+            self._visual_dead_pending = None
+            self._visual_dead_pending_streak = 0
             self.sm.is_degraded_2999 = False
             self.sm.manual_owned_items.clear()
             self.sm.visual_owned_items.clear()
@@ -8129,13 +8793,17 @@ class HexHelperController:
         if cur_level > 0:
             self._last_live_level = cur_level
 
+        prev_death_coach_mono = float(getattr(self.sm, "_last_death_coach_mono", -999.0))
         eff = self.sm.on_live_snapshot(live_snap, resolved_hid, time.monotonic(), store=self.store)
         if degraded_2999:
             self.sm.is_degraded_2999 = True
         if eff.state_changed and self.sm.state == GameState.IN_GAME:
             self._overlays_hidden_by_user = False
+            self._drawer_hidden_by_user = False
             self._combo_hidden_by_user = False
             self._champ_closed_by_user_in_session = False
+            if getattr(self, "_overlay_vis_tracker", None) is not None:
+                self._overlay_vis_tracker.reset()
             self._latest_advice = None
             self._mark_coach_invalidated()
             self._last_combo_verdict = None
@@ -8150,7 +8818,11 @@ class HexHelperController:
             self._last_live_level = cur_level
             if self.detector is not None:
                 self.detector.reset_match_metrics()
+            self.sm.manual_hero_override = None
             self.edge_drawer.reset_opening_brief_state()
+            reset_hero_fn = getattr(self.edge_drawer, "reset_manual_hero_selection", None)
+            if callable(reset_hero_fn):
+                reset_hero_fn()
             self._lobby_scout = None
             self._lobby_scout_match_key = ""
             self._lobby_scout_in_flight = False
@@ -8174,6 +8846,8 @@ class HexHelperController:
                 live_snap = self._hydrate_degraded_snapshot(live_snap)
                 self._last_live = live_snap
 
+        if not degraded_2999 and self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING):
+            self._record_live_slot_order(live_snap)
         self._match_max_game_time_s = max(self._match_max_game_time_s, float(live_snap.game_time or 0.0))
         if live_snap.game_end_result in (0, 1):
             self._match_won_result = int(live_snap.game_end_result)
@@ -8229,9 +8903,11 @@ class HexHelperController:
                     is_degraded_2999=bool(self.sm.is_degraded_2999),
                 )
 
+        eff_me = self._effective_my_player(live_snap)
+        eff_cur_level = int(eff_me.level or 0) if eff_me is not None else 0
         self.lookup_window.set_game_active(True)
         self.edge_drawer.set_live_vital_state(
-            is_dead=bool(live_snap.my_player and live_snap.my_player.is_dead),
+            is_dead=bool(eff_me and eff_me.is_dead),
             game_time_s=float(live_snap.game_time or 0.0),
         )
         if self.champ_overlay.isVisible():
@@ -8249,16 +8925,16 @@ class HexHelperController:
         crit_sig_pct = int(round(raw_crit_v if raw_crit_v > 1.5 else raw_crit_v * 100.0))
         drawer_sig = (
             active_hid or "",
-            cur_level,
+            eff_cur_level,
             int(float(live_snap.current_gold or 0.0) // 50.0),
-            tuple(live_snap.my_player.item_ids) if live_snap.my_player else (),
+            tuple(eff_me.item_ids) if eff_me else (),
             tuple((a.champion_name, tuple(a.item_ids)) for a in live_snap.allies),
             tuple((e.champion_name, tuple(e.item_ids), e.kills, e.deaths) for e in live_snap.enemies),
             tuple(self.sm.selected_augments),
             tuple(self.sm.committed_plan),
             self.sm.locked_next_item,
             bool(self.sm.allow_plan_overhaul),
-            bool(live_snap.my_player and live_snap.my_player.is_dead),
+            bool(eff_me and eff_me.is_dead),
             bool(self.sm.is_degraded_2999),
             str(self._latest_advice.request_id) if self._latest_advice is not None else "",
             str(getattr(self.store, "active_match_mode", "") or ""),
@@ -8276,16 +8952,23 @@ class HexHelperController:
             if game_scr is not None:
                 self.edge_drawer.set_target_screen(game_scr)
                 self.combo_overlay.set_target_screen(game_scr)
-        game_fg = True if game_rect is None else self._is_game_or_overlay_foreground(game_rect.hwnd)
+        game_fg = (not is_game_window_minimized()) if game_rect is None else self._is_game_or_overlay_foreground(game_rect.hwnd)
+        drawer_hidden = bool(getattr(self, "_drawer_hidden_by_user", False))
+        vis_trk = getattr(self, "_overlay_vis_tracker", None)
+        if vis_trk is not None:
+            vis_trk.observe(game_hwnd=(int(getattr(game_rect, "hwnd", 0) or 0) if game_rect is not None else None), game_fg=game_fg, overlays_hidden_by_user=bool(self._overlays_hidden_by_user), drawer_hidden_by_user=drawer_hidden)
         if not self._overlays_hidden_by_user and game_fg:
-            if eff.auto_peek_drawer and self.cfg.auto_peek_on_death:
-                self._mark_overlay_open("edge_drawer", "auto_death_peek")
-                self.edge_drawer.set_expanded(True)
-            elif eff.auto_collapse_drawer and self.cfg.auto_peek_on_death:
-                self.edge_drawer.set_expanded(False)
-            if not self.edge_drawer.isVisible():
-                self._mark_overlay_open("edge_drawer", "auto_match_start")
-                self.edge_drawer.show_overlay()
+            if not drawer_hidden:
+                recent_collapse_fn = getattr(self.edge_drawer, "recently_collapsed_by_user", None)
+                user_recently_collapsed = bool(recent_collapse_fn()) if callable(recent_collapse_fn) else False
+                if eff.auto_peek_drawer and self.cfg.auto_peek_on_death and not user_recently_collapsed:
+                    self._mark_overlay_open("edge_drawer", "auto_death_peek")
+                    self.edge_drawer.set_expanded(True)
+                elif eff.auto_collapse_drawer and self.cfg.auto_peek_on_death:
+                    self.edge_drawer.set_expanded(False)
+                if not self.edge_drawer.isVisible():
+                    self._mark_overlay_open("edge_drawer", "auto_match_start")
+                    self.edge_drawer.show_overlay()
             if (
                 self.cfg.combo_overlay_enabled
                 and not self._combo_hidden_by_user
@@ -8294,6 +8977,10 @@ class HexHelperController:
             ):
                 self._mark_overlay_open("combo_overlay", "auto_match_start")
                 self.combo_overlay.show_overlay()
+            if self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards and not self.augment_overlay.isVisible() and not self._is_full_locked():
+                self._render_augment_badges(self.sm.active_cards, game_rect)
+            if game_rect is not None and int(getattr(game_rect, "hwnd", 0) or 0) > 0:
+                self._raise_overlays_above_game(int(game_rect.hwnd))
         elif not game_fg:
             text_input_active = bool(getattr(self.edge_drawer, "_text_input_active", False))
             if self.edge_drawer.isVisible() and not text_input_active:
@@ -8321,32 +9008,107 @@ class HexHelperController:
                 now_m = time.monotonic()
                 cur_enemy_sig = self.sm._enemy_build_signature(live_snap, store=self.store)
                 warmup_age = now_m - float(getattr(self, "_last_warmup_advice_mono", 0.0) or 0.0)
+                cur_items_sig = (
+                    tuple(sorted(normalize_item_id(x) for x in live_snap.my_player.item_ids))
+                    if live_snap.my_player is not None
+                    else ()
+                )
+                cur_gold_for_warmup = float(live_snap.current_gold or 0.0)
+
+                def _warmup_self_snapshot_valid(
+                    w_items_sig: Any,
+                    w_gold: float,
+                    w_locked_cost: int,
+                    *,
+                    strict_gold: bool = True,
+                ) -> bool:
+                    if w_items_sig is None:
+                        return True
+                    if cur_items_sig != tuple(w_items_sig):
+                        return False
+                    if not strict_gold:
+                        return True
+                    if (cur_gold_for_warmup - float(w_gold)) >= 800.0:
+                        return False
+                    if w_locked_cost > 0 and float(w_gold) < float(w_locked_cost) <= cur_gold_for_warmup:
+                        return False
+                    return True
+
+                def _warmup_enemy_snapshot_valid(
+                    w_enemy_sig: str,
+                    *,
+                    relaxed_short_window: bool,
+                ) -> bool:
+                    if cur_enemy_sig == w_enemy_sig:
+                        return True
+                    if not relaxed_short_window:
+                        return False
+                    return not has_core_enemy_threat_item_change(
+                        w_enemy_sig,
+                        cur_enemy_sig,
+                        self.store,
+                    )
+
+                short_warmup_window = 0.0 <= warmup_age <= float(self.WARMUP_SHORT_REUSE_WINDOW_S)
                 warmup_covers_death = (
                     self._latest_advice is not None
                     and float(getattr(self, "_last_warmup_advice_mono", 0.0) or 0.0) > 0.0
                     and warmup_age <= float(self.WARMUP_COVERS_DEATH_WINDOW_S)
-                    and cur_enemy_sig == getattr(self, "_last_warmup_advice_enemy_sig", "")
+                    and _warmup_enemy_snapshot_valid(
+                        str(getattr(self, "_last_warmup_advice_enemy_sig", "") or ""),
+                        relaxed_short_window=short_warmup_window,
+                    )
+                    and _warmup_self_snapshot_valid(
+                        getattr(self, "_last_warmup_advice_items_sig", None),
+                        float(getattr(self, "_last_warmup_advice_gold", 0.0) or 0.0),
+                        int(getattr(self, "_last_warmup_advice_locked_cost", 0) or 0),
+                        strict_gold=not short_warmup_window,
+                    )
                 )
                 inflight_warmup_mono = float(getattr(self, "_last_warmup_dispatched_mono", 0.0) or 0.0)
                 inflight_warmup_age = now_m - inflight_warmup_mono
                 has_active_warmup = any(
                     w.has_inflight_trigger("pre_death_warmup") is True
-                    for w in (getattr(self, "cloud_coach", None), getattr(self, "gemini_coach", None))
+                    for w in (
+                        getattr(self, "cloud_coach", None),
+                        getattr(self, "gemini_coach", None),
+                        getattr(self, "bridge", None),
+                    )
                     if w is not None and callable(getattr(w, "has_inflight_trigger", None))
                 )
+                short_inflight_window = 0.0 <= inflight_warmup_age <= float(self.WARMUP_SHORT_REUSE_WINDOW_S)
                 warmup_inflight_covers_death = (
                     not warmup_covers_death
                     and has_active_warmup
                     and inflight_warmup_mono > 0.0
                     and 0.0 <= inflight_warmup_age <= float(self.WARMUP_INFLIGHT_REUSE_WINDOW_S)
-                    and cur_enemy_sig == getattr(self, "_last_warmup_dispatched_enemy_sig", "")
+                    and _warmup_enemy_snapshot_valid(
+                        str(getattr(self, "_last_warmup_dispatched_enemy_sig", "") or ""),
+                        relaxed_short_window=short_inflight_window,
+                    )
+                    and _warmup_self_snapshot_valid(
+                        getattr(self, "_last_warmup_dispatched_items_sig", None),
+                        float(getattr(self, "_last_warmup_dispatched_gold", 0.0) or 0.0),
+                        int(getattr(self, "_last_warmup_dispatched_locked_cost", 0) or 0),
+                        strict_gold=not short_inflight_window,
+                    )
                 )
                 my_gold = float(live_snap.current_gold or 0.0)
                 falling_behind = bool(
                     live_snap.my_player is not None
                     and live_snap.my_player.deaths >= live_snap.my_player.kills + self.sm.DEATH_FALLING_BEHIND_DIFF
                 )
-                if warmup_covers_death:
+                owned_complete_count = count_owned_complete_items(
+                    live_snap.my_player.item_ids if live_snap.my_player is not None else (),
+                    self.store,
+                )
+                if self.sm.state == GameState.AUGMENT_PICKING:
+                    logger.info("Skipping death_enemy_build_changed: AUGMENT_PICKING already active")
+                    if self._action_tracker is not None:
+                        self._action_tracker.note_death_coach_decision(False, "augment_picking_active")
+                elif self._should_defer_death_coach(live_snap):
+                    self._schedule_death_coach_defer()
+                elif warmup_covers_death:
                     logger.info(
                         "Death-shop served instantly in 0ms from fresh pre_death_warmup cache (age=%.1fs)",
                         warmup_age,
@@ -8384,12 +9146,23 @@ class HexHelperController:
                     )
                     if self._action_tracker is not None:
                         self._action_tracker.note_death_coach_decision(False, "below_gold_and_sig_threshold")
-                elif self.sm.state == GameState.AUGMENT_PICKING:
-                    logger.info("Skipping death_enemy_build_changed: AUGMENT_PICKING already active")
+                elif should_short_circuit_routine_death(
+                    enemy_changed=bool(eff.enemy_sig_changed),
+                    falling_behind=falling_behind,
+                    owned_complete_count=owned_complete_count,
+                    has_latest_advice=bool(self._latest_advice is not None),
+                ):
+                    self.sm._last_death_coach_mono = prev_death_coach_mono
+                    logger.info(
+                        "Short-circuiting routine death_enemy_build_changed locally (0ms): "
+                        "enemy unchanged, complete_count=%d < 5, not falling_behind",
+                        owned_complete_count,
+                    )
                     if self._action_tracker is not None:
-                        self._action_tracker.note_death_coach_decision(False, "augment_picking_active")
-                elif self._should_defer_death_coach(live_snap):
-                    self._schedule_death_coach_defer()
+                        self._action_tracker.note_death_coach_decision(
+                            False,
+                            "routine_death_local_short_circuit",
+                        )
                 else:
                     if self._action_tracker is not None:
                         self._action_tracker.note_death_coach_decision(True, "")
@@ -8579,6 +9352,10 @@ class HexHelperController:
         self._lobby_scout_match_key = ""
         self._lobby_scout_in_flight = False
         self.edge_drawer.reset_opening_brief_state()
+        reset_hero_end_fn = getattr(self.edge_drawer, "reset_manual_hero_selection", None)
+        if callable(reset_hero_end_fn):
+            reset_hero_end_fn()
+        self.edge_drawer.set_gw_override_mode("auto")
         self.edge_drawer.set_lobby_scout(None)
         self.edge_drawer.set_coach_advice(None)
         self.edge_drawer.set_recent_offered([])
@@ -8605,6 +9382,8 @@ class HexHelperController:
             self._refresh_devlab_badge_if_visible()
         if self._deferred_update_info is not None:
             QTimer.singleShot(2500, self._flush_deferred_update)
+        if getattr(self, "_deferred_whats_new", None) is not None:
+            QTimer.singleShot(3000, self._flush_deferred_whats_new)
 
     def _apply_lcu_poll(self, phase: str, cs: ChampSelectState | None) -> None:
         devlab_on = bool(getattr(self, "_devlab_active", False))
@@ -8754,6 +9533,8 @@ class HexHelperController:
                     logger.debug("ChampSelect TeamCompAnalysis skipped: %s", exc)
                     comp_analysis = None
 
+            self._log_champ_select_comp_summary(cs, comp_analysis)
+
             if devlab_on:
                 cs_mkh = hashlib.sha256(str(cs_gid_val).encode("utf-8")).hexdigest()[:16] if cs_gid_val > 0 else ""
                 self._devlab.begin_champ_select(
@@ -8845,6 +9626,7 @@ class HexHelperController:
                     self._mark_overlay_close("champ_select", "hidden_or_locked")
                     self.champ_overlay.hide()
         else:
+            self._last_champ_select_info_sig = None
             if self.champ_overlay.isVisible():
                 self._mark_overlay_close("champ_select", "phase_exit")
                 self.champ_overlay.hide()
@@ -9083,7 +9865,19 @@ class HexHelperController:
         if self.sm.state != GameState.AUGMENT_PICKING or not self.sm.active_cards:
             self._click_timer.stop()
             return
-        game_rect = find_game_window() or get_primary_screen_rect()
+        game_rect = find_game_window()
+        unfocused = (
+            not self._is_game_or_overlay_foreground(int(game_rect.hwnd))
+            if (game_rect is not None and int(getattr(game_rect, "hwnd", 0) or 0) > 0)
+            else is_game_window_minimized()
+        )
+        if unfocused:
+            drain_fn = getattr(self.click_tracker, "drain_unfocused_input", None)
+            if callable(drain_fn):
+                drain_fn()
+            return
+        if game_rect is None:
+            game_rect = get_primary_screen_rect()
         card_boxes = {c.slot_index: c.screen_box for c in self.sm.active_cards}
         hit_boxes = build_slot_hit_boxes(game_rect, card_boxes)
         reroll_y = int(game_rect.top + game_rect.height * 0.77)
@@ -9136,13 +9930,31 @@ class HexHelperController:
                 )
             return
 
-        # 2. Degraded-mode visual gray-screen death detection (WS-6)
+        # 2. Degraded-mode visual gray-screen death detection (WS-6 + 2-frame debounce)
         if self.sm.is_degraded_2999 and output.visual_is_dead is not None:
             prev_vis = getattr(self, "_visual_is_dead", None)
             new_vis = bool(output.visual_is_dead)
-            self._visual_is_dead = new_vis
-            if prev_vis != new_vis and self._last_live is not None:
-                self._apply_live_snapshot(self._last_live, degraded_2999=True)
+            if prev_vis is None:
+                self._visual_is_dead = new_vis
+                self._visual_dead_pending = None
+                self._visual_dead_pending_streak = 0
+                if self._last_live is not None:
+                    self._apply_live_snapshot(self._last_live, degraded_2999=True)
+            elif new_vis == prev_vis:
+                self._visual_dead_pending = None
+                self._visual_dead_pending_streak = 0
+            else:
+                if getattr(self, "_visual_dead_pending", None) is new_vis:
+                    self._visual_dead_pending_streak = int(getattr(self, "_visual_dead_pending_streak", 0) or 0) + 1
+                else:
+                    self._visual_dead_pending = new_vis
+                    self._visual_dead_pending_streak = 1
+                if self._visual_dead_pending_streak >= 2:
+                    self._visual_is_dead = new_vis
+                    self._visual_dead_pending = None
+                    self._visual_dead_pending_streak = 0
+                    if self._last_live is not None:
+                        self._apply_live_snapshot(self._last_live, degraded_2999=True)
 
         # 3. Manual Plan B rescan completion (and optional pending manual_f6 resume!)
         if output.plan_b_forced:
@@ -9626,6 +10438,7 @@ class HexHelperController:
                 if close_eff.newly_selected_augment:
                     self._last_drawer_refresh_sig = None
                     self._refresh_drawer_view()
+                    self._maybe_expand_drawer_after_transformative_pick(close_eff.newly_selected_augment)
                 if close_eff.coach_trigger and self.cfg.auto_trigger_coach and self._is_any_coach_online():
                     self.trigger_coach_request(close_eff.coach_trigger)
                 was_picking = False
@@ -9651,7 +10464,7 @@ class HexHelperController:
                 and res.cards_seen_on_frame
                 and self._visual_vanish_mono is not None
                 and not res.rerolled
-                and eff_cap_mono <= (float(self._visual_vanish_mono) + 0.25)
+                and eff_cap_mono <= (float(self._visual_vanish_mono) + 0.12)
             )
             if res.picker_visible and res.cards_seen_on_frame and not stale_post_vanish_frame:
                 self._last_cards_seen_mono = now_mono
@@ -9965,6 +10778,7 @@ class HexHelperController:
                 and (now_mono - pt.started_mono) >= 16.0
             ):
                 pt.partial_coach_fired = True
+                self._assess_transmute_batch_once(pt.resolved_ids)
                 if self.cfg.auto_trigger_coach and self._is_any_coach_online():
                     self.trigger_coach_request("augment_selected")
         elif (
@@ -10014,6 +10828,7 @@ class HexHelperController:
         if eff.newly_selected_augment:
             self._last_drawer_refresh_sig = None
             self._refresh_drawer_view()
+            self._maybe_expand_drawer_after_transformative_pick(eff.newly_selected_augment)
 
         if eff.coach_trigger and self.cfg.auto_trigger_coach and self._is_any_coach_online():
             if eff.coach_trigger == "augment_picking":
@@ -10112,7 +10927,7 @@ class HexHelperController:
         if not back_to_back and self._pre_picker_drawer_expanded is not None:
             restore_dr = self._pre_picker_drawer_expanded
             self._pre_picker_drawer_expanded = None
-            if restore_dr and not self._overlays_hidden_by_user:
+            if restore_dr and not self._overlays_hidden_by_user and not getattr(self, "_drawer_hidden_by_user", False):
                 self._mark_overlay_open("edge_drawer", "auto_picker_restore")
                 self.edge_drawer.set_expanded(True)
 
@@ -10222,6 +11037,7 @@ class HexHelperController:
                 MAX_AUGMENT_SLOTS,
             )
             if eff.transmute_started and self.sm.pending_transmute is not None:
+                self._clear_transmute_assessed_ids()
                 if self.transmute_watcher is not None:
                     self.transmute_watcher.reset()
                 self.edge_drawer.set_pending_transmute(self.sm.pending_transmute, self.store)
@@ -10243,14 +11059,15 @@ class HexHelperController:
             )
             self.edge_drawer.set_recent_offered([c.augment for c in self.sm.last_offered_cards])
         self._push_recent_unrecorded_augments()
-        verify_thresh = (
-            self.ICON_VERIFY_CONF_THRESHOLD
-            if pick_source == "click"
-            else self.ICON_VERIFY_NON_CLICK_CONF_THRESHOLD
-        )
+        # All non-click commits (e.g. cursor_dwell under ACE) unconditionally verify via HUD icon;
+        # ICON_VERIFY_NON_CLICK_CONF_THRESHOLD remains active for picker AI debounce gating.
         if (
             not back_to_back
-            and (resolved_slot is None or pick_conf < verify_thresh)
+            and (
+                resolved_slot is None
+                or pick_source != "click"
+                or pick_conf < self.ICON_VERIFY_CONF_THRESHOLD
+            )
             and self.sm.last_offered_cards
             and not eff.transmute_started
         ):
@@ -10264,6 +11081,8 @@ class HexHelperController:
         self._active_picker_coach_req_id = ""
         self._active_picker_coach_arrived = False
         self._active_picker_coach_aug_advice = ""
+        self._picker_coach_pending_req_id = ""
+        self._last_champ_select_info_sig = None
         self._latest_picker_advice = None
         self._last_picker_partial_open = False
         self._last_picker_expected_slots = 0
@@ -10313,13 +11132,10 @@ class HexHelperController:
 
         # Evaluate independent combo verdict first so we know if any card has jackpot/gamble upside
         is_bonus_offer = self.sm._is_bonus_event_offer(cards)
-        my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+        eff_me_badges = self._effective_my_player()
+        my_items = eff_me_badges.item_ids if eff_me_badges is not None else ()
         my_stats = self._current_my_stats()
-        my_lvl = (
-            int(getattr(self._last_live.my_player, "level", 0) or 0)
-            if (self._last_live and self._last_live.my_player)
-            else 0
-        )
+        my_lvl = int(getattr(eff_me_badges, "level", 0) or 0) if eff_me_badges is not None else 0
         my_gold_val = float(getattr(self._last_live, "current_gold", 0.0) or 0.0) if self._last_live else 0.0
         gt_s = float(self._current_game_time_s() or 0.0)
         band_mode = self._current_data_band_mode()
@@ -10330,6 +11146,7 @@ class HexHelperController:
             combo_by_slot: dict[int, Any] = {}
         else:
             try:
+                _my_spells_badges = tuple(getattr(eff_me_badges, "summoner_spells", ()) or ()) if eff_me_badges is not None else ()
                 verdict = evaluate_picker_combos(
                     store=self.store,
                     hero_id=hid,
@@ -10343,6 +11160,8 @@ class HexHelperController:
                     my_level=my_lvl,
                     my_gold=my_gold_val,
                     round_index=round_idx,
+                    summoner_spells=_my_spells_badges or None,
+                    threat=getattr(self, "_last_threat", None),
                 )
             except TypeError:
                 try:
@@ -10562,13 +11381,31 @@ class HexHelperController:
                 if top_raw.name and top_disp and top_disp != top_raw.name:
                     d_hint_txt = d_hint_txt.replace(top_raw.name, top_disp, 1)
             d_warn_txt = d_card_hint.warning_line if d_card_hint is not None else ""
-            sp = sp_db.resolve_for_hero(self.store, aid, hid, band_mode=band_mode)
+            sp = sp_db.resolve_for_hero(self.store, aid, hid, band_mode=band_mode, profile=hero_prof)
             arch_hint = ""
             if sp is not None:
-                key_items = [self.store.display_item_name(iid) for iid in (sp.force_items or sp.core_items)[:2]]
+                _owned_comp_badge = sum(
+                    1
+                    for _mi in (my_items or ())
+                    if (
+                        (_inf := self.store.get_item_info(_mi)) is not None
+                        and (_inf.category == "complete_equipment" or _inf.gold >= 2200)
+                    )
+                )
+                _hide_hs_badge = is_heartsteel_midgame_blocked(
+                    _owned_comp_badge,
+                    selected_augments=(*self.sm.selected_augments, aid),
+                )
+                _cand_key_ids = [
+                    iid
+                    for iid in (sp.force_items or sp.core_items)
+                    if not (_hide_hs_badge and normalize_item_id(iid) == "3084")
+                ]
+                key_items = [self.store.display_item_name(iid) for iid in _cand_key_ids[:2]]
                 key_items = [n for n in key_items if n and not n.startswith("装备#")]
                 short_arch = sp.archetype[:10]
                 arch_hint = f"{short_arch} · {'+'.join(n[:4] for n in key_items)}" if key_items else short_arch
+            short_mech = get_augment_short_mechanic(aid, max_len=18)
             c_slot = int(c.slot_index)
             render_items.append(
                 AugmentBadgeRenderItem(
@@ -10585,6 +11422,7 @@ class HexHelperController:
                     destiny_warning=d_warn_txt,
                     ai_recommended=bool(ai_flip_active and c_slot == ai_slot),
                     ai_downgraded_local_best=bool(ai_flip_active and c_slot == local_best_slot),
+                    short_reason=short_mech,
                 )
             )
 
@@ -10603,10 +11441,12 @@ class HexHelperController:
             render_items,
             screen_rect=(rect.left, rect.top, rect.width, rect.height),
             coach_augment_tip=tip,
-            coach_pending=self.edge_drawer._coach_pending,
+            coach_pending=self._is_picker_coach_pending(),
             reroll_banner=reroll_banner,
             gate_skipped_hint=gate_hint,
         )
+        if int(getattr(rect, "hwnd", 0) or 0) > 0 and self.augment_overlay.isVisible():
+            ensure_overlay_above_target(self.augment_overlay, int(rect.hwnd), click_through=True, exclude_from_capture=not bool(getattr(self.augment_overlay, "_allow_screen_recording", False)))
 
         if (
             not is_bonus_offer
@@ -10627,7 +11467,8 @@ class HexHelperController:
     def _refresh_drawer_view(self) -> None:
         devlab_on = bool(getattr(self, "_devlab_active", False))
         hid = self._active_hero_id()
-        my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+        eff_me_drawer = self._effective_my_player()
+        my_items = eff_me_drawer.item_ids if eff_me_drawer is not None else ()
         my_gold = self._last_live.current_gold if self._last_live else 0.0
         allies = self._last_live.allies if self._last_live else ()
         enemies = self._last_live.enemies if self._last_live else ()
@@ -10643,8 +11484,13 @@ class HexHelperController:
                 band_mode,
                 bool(self.store.has_high_band()),
                 has_high_items=has_high_items,
+                hero_id=str(hid or ""),
+                beta_enabled=bool(getattr(self.cfg, "high_band_beta_enabled", False)),
             )
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
+        gw_override = normalize_gw_override(getattr(self.sm, "manual_gw_override", "auto"))
+        if ed is not None and hasattr(ed, "set_gw_override_mode"):
+            ed.set_gw_override_mode(gw_override)
         game_time = float(self._current_game_time_s() or 0.0)
 
         threat: MatchupThreatProfile | None = None
@@ -10652,27 +11498,12 @@ class HexHelperController:
         next_plan: NextBuyPlan | None = None
         active_prof = pref_prof
         if hid and self.store.is_loaded:
-            try:
-                threat, dyn_recs = optimize_next_items(
-                    store=self.store,
-                    hero_id=hid,
-                    my_items=my_items,
-                    my_gold=my_gold,
-                    selected_augments=self.sm.selected_augments,
-                    allies=allies,
-                    enemies=enemies,
-                    limit=4,
-                    committed_plan=self.sm.committed_plan,
-                    locked_next_item=self.sm.locked_next_item,
-                    my_player=self._last_live.my_player if self._last_live else None,
-                    collect_breakdown=devlab_on,
-                    data_band_mode=band_mode,
-                    preferred_profile=pref_prof,
-                    game_time=game_time,
-                )
-            except TypeError:
+            def _compute_recs_and_plan() -> tuple[MatchupThreatProfile | None, list[DynamicItemRec], NextBuyPlan | None]:
+                c_threat: MatchupThreatProfile | None = None
+                c_recs: list[DynamicItemRec] = []
+                c_plan: NextBuyPlan | None = None
                 try:
-                    threat, dyn_recs = optimize_next_items(
+                    c_threat, c_recs = optimize_next_items(
                         store=self.store,
                         hero_id=hid,
                         my_items=my_items,
@@ -10683,13 +11514,16 @@ class HexHelperController:
                         limit=4,
                         committed_plan=self.sm.committed_plan,
                         locked_next_item=self.sm.locked_next_item,
-                        my_player=self._last_live.my_player if self._last_live else None,
+                        my_player=eff_me_drawer,
                         collect_breakdown=devlab_on,
                         data_band_mode=band_mode,
+                        preferred_profile=pref_prof,
+                        game_time=game_time,
+                        gw_override=gw_override,
                     )
                 except TypeError:
                     try:
-                        threat, dyn_recs = optimize_next_items(
+                        c_threat, c_recs = optimize_next_items(
                             store=self.store,
                             hero_id=hid,
                             my_items=my_items,
@@ -10700,60 +11534,124 @@ class HexHelperController:
                             limit=4,
                             committed_plan=self.sm.committed_plan,
                             locked_next_item=self.sm.locked_next_item,
-                            my_player=self._last_live.my_player if self._last_live else None,
+                            my_player=eff_me_drawer,
+                            collect_breakdown=devlab_on,
                             data_band_mode=band_mode,
+                            preferred_profile=pref_prof,
+                            game_time=game_time,
                         )
                     except TypeError:
-                        threat, dyn_recs = optimize_next_items(
-                            store=self.store,
-                            hero_id=hid,
-                            my_items=my_items,
-                            my_gold=my_gold,
-                            selected_augments=self.sm.selected_augments,
-                            allies=allies,
-                            enemies=enemies,
-                            limit=4,
-                            committed_plan=self.sm.committed_plan,
-                            locked_next_item=self.sm.locked_next_item,
-                            my_player=self._last_live.my_player if self._last_live else None,
-                        )
-            try:
-                next_plan = build_next_buy_plan(
-                    store=self.store,
-                    hero_id=hid,
-                    my_items=my_items,
-                    my_gold=my_gold,
-                    dynamic_recs=dyn_recs,
-                    threat=threat,
-                    game_time=game_time,
-                    selected_augments=self.sm.selected_augments,
+                        try:
+                            c_threat, c_recs = optimize_next_items(
+                                store=self.store,
+                                hero_id=hid,
+                                my_items=my_items,
+                                my_gold=my_gold,
+                                selected_augments=self.sm.selected_augments,
+                                allies=allies,
+                                enemies=enemies,
+                                limit=4,
+                                committed_plan=self.sm.committed_plan,
+                                locked_next_item=self.sm.locked_next_item,
+                                my_player=eff_me_drawer,
+                                collect_breakdown=devlab_on,
+                                data_band_mode=band_mode,
+                            )
+                        except TypeError:
+                            try:
+                                c_threat, c_recs = optimize_next_items(
+                                    store=self.store,
+                                    hero_id=hid,
+                                    my_items=my_items,
+                                    my_gold=my_gold,
+                                    selected_augments=self.sm.selected_augments,
+                                    allies=allies,
+                                    enemies=enemies,
+                                    limit=4,
+                                    committed_plan=self.sm.committed_plan,
+                                    locked_next_item=self.sm.locked_next_item,
+                                    my_player=eff_me_drawer,
+                                    data_band_mode=band_mode,
+                                )
+                            except TypeError:
+                                c_threat, c_recs = optimize_next_items(
+                                    store=self.store,
+                                    hero_id=hid,
+                                    my_items=my_items,
+                                    my_gold=my_gold,
+                                    selected_augments=self.sm.selected_augments,
+                                    allies=allies,
+                                    enemies=enemies,
+                                    limit=4,
+                                    committed_plan=self.sm.committed_plan,
+                                    locked_next_item=self.sm.locked_next_item,
+                                    my_player=eff_me_drawer,
+                                )
+                _eff_prof_for_ap = pref_prof or infer_hero_profile(
+                    self.store,
+                    hid,
+                    my_items,
+                    self.sm.selected_augments,
                     data_band_mode=band_mode,
-                    preferred_profile=pref_prof,
                 )
-            except TypeError:
                 try:
-                    next_plan = build_next_buy_plan(
+                    c_plan = build_next_buy_plan(
                         store=self.store,
                         hero_id=hid,
                         my_items=my_items,
                         my_gold=my_gold,
-                        dynamic_recs=dyn_recs,
-                        threat=threat,
+                        dynamic_recs=c_recs,
+                        threat=c_threat,
                         game_time=game_time,
                         selected_augments=self.sm.selected_augments,
                         data_band_mode=band_mode,
+                        preferred_profile=pref_prof,
+                        gw_override=gw_override,
+                        ally_ap_count=count_team_ap_champions(
+                            self.store, allies, hid, _eff_prof_for_ap
+                        ),
                     )
                 except TypeError:
-                    next_plan = build_next_buy_plan(
-                        store=self.store,
-                        hero_id=hid,
-                        my_items=my_items,
-                        my_gold=my_gold,
-                        dynamic_recs=dyn_recs,
-                        threat=threat,
-                        game_time=game_time,
-                        selected_augments=self.sm.selected_augments,
-                    )
+                    try:
+                        c_plan = build_next_buy_plan(
+                            store=self.store,
+                            hero_id=hid,
+                            my_items=my_items,
+                            my_gold=my_gold,
+                            dynamic_recs=c_recs,
+                            threat=c_threat,
+                            game_time=game_time,
+                            selected_augments=self.sm.selected_augments,
+                            data_band_mode=band_mode,
+                            preferred_profile=pref_prof,
+                        )
+                    except TypeError:
+                        try:
+                            c_plan = build_next_buy_plan(
+                                store=self.store,
+                                hero_id=hid,
+                                my_items=my_items,
+                                my_gold=my_gold,
+                                dynamic_recs=c_recs,
+                                threat=c_threat,
+                                game_time=game_time,
+                                selected_augments=self.sm.selected_augments,
+                                data_band_mode=band_mode,
+                            )
+                        except TypeError:
+                            c_plan = build_next_buy_plan(
+                                store=self.store,
+                                hero_id=hid,
+                                my_items=my_items,
+                                my_gold=my_gold,
+                                dynamic_recs=c_recs,
+                                threat=c_threat,
+                                game_time=game_time,
+                                selected_augments=self.sm.selected_augments,
+                            )
+                return c_threat, c_recs, c_plan
+
+            threat, dyn_recs, next_plan = _compute_recs_and_plan()
             active_prof = (
                 pref_prof
                 or (getattr(next_plan, "active_profile", "") if next_plan is not None else "")
@@ -10790,6 +11688,7 @@ class HexHelperController:
                             active_profile=active_prof,
                             game_time=game_time,
                             threat=threat,
+                            my_gold=my_gold,
                         )
                         if trace.get("overridden") and self._action_tracker is not None:
                             tr_copy = dict(trace)
@@ -10811,9 +11710,12 @@ class HexHelperController:
                             active_profile=active_prof,
                             game_time=game_time,
                             threat=threat,
+                            my_gold=my_gold,
                         )
                     self.sm.locked_next_item = new_lock
                     self.sm.committed_plan = new_plan
+                    if new_lock != prev_lock and new_lock:
+                        threat, dyn_recs, next_plan = _compute_recs_and_plan()
                     if self.sm.allow_plan_overhaul and not self._is_any_coach_online():
                         self.sm.allow_plan_overhaul = False
                     if new_lock != prev_lock or new_plan != prev_plan:
@@ -10852,6 +11754,7 @@ class HexHelperController:
             threat=threat,
             dynamic_recs=dyn_recs,
             next_plan=next_plan,
+            player_level=int(getattr(eff_me_drawer, "level", 1) or 1),
         )
         combo_plan = self._refresh_combo_plan_view()
         if devlab_on and self._action_tracker is not None and hid and dyn_recs:
@@ -10908,7 +11811,8 @@ class HexHelperController:
 
     def _refresh_combo_plan_view(self) -> ComboPlan:
         hid = self._active_hero_id()
-        my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+        eff_me_cp = self._effective_my_player()
+        my_items = eff_me_cp.item_ids if eff_me_cp is not None else ()
         my_stats = self._current_my_stats()
         gt_s = float(self._current_game_time_s() or 0.0)
         band_mode = self._current_data_band_mode()
@@ -11016,13 +11920,9 @@ class HexHelperController:
             elx_gap = max(0, elx_cost - int(my_gold))
             target_is_elixir = bool(target is not None and target_id_norm in ELIXIR_IDS)
             elx_hint = (
-                str(plan.buy_now_hint or "")
-                if (target_is_elixir and getattr(plan, "buy_now_hint", ""))
-                else (
-                    f"已满六神 · 优先磕【{elx_name}】(500G)"
-                    if elx_aff
-                    else f"已满六神 · 差 {elx_gap}G 磕【{elx_name}】(500G)"
-                )
+                f"已满六神 · 优先磕【{elx_name}】(500G)"
+                if elx_aff
+                else f"已满六神 · 差 {elx_gap}G 磕【{elx_name}】(500G)"
             )
             elx_reasons = (
                 list(target.reasons)
@@ -11048,7 +11948,7 @@ class HexHelperController:
                 "name": str(sw.buy_item_name),
                 "price": int(sw.buy_price),
                 "effective_cost": int(sw.net_gold_needed),
-                "affordable": bool(sw.affordable_now),
+                "affordable": bool(my_gold >= int(sw.net_gold_needed)),
                 "buy_now_hint": swap_reason,
                 "reasons": [swap_reason] if swap_reason else [],
             }
@@ -11065,16 +11965,6 @@ class HexHelperController:
                 )
             else:
                 eff_cost, aff_now, item_buy_hint = r.price, bool(r.affordable), ""
-            if (
-                idx == 0
-                and plan is not None
-                and not getattr(plan, "is_full_build", False)
-                and getattr(plan, "target", None) is not None
-                and canonicalize_item_id(plan.target.item_id) == canonicalize_item_id(r.item_id)
-            ):
-                eff_cost = plan.effective_cost
-                aff_now = bool(plan.affordable_now)
-                item_buy_hint = plan.buy_now_hint
             is_locked_match = bool(locked_canon and canonicalize_item_id(r.item_id) == locked_canon)
             out.append(
                 {
@@ -11159,7 +12049,8 @@ class HexHelperController:
             and self._last_live is not None
             and self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING)
         ):
-            my_items_now = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+            eff_me_f6 = self._effective_my_player()
+            my_items_now = eff_me_f6.item_ids if eff_me_f6 is not None else ()
             my_gold_now = float(self._last_live.current_gold or 0.0) if self._last_live else 0.0
             enemy_sig_now = self.sm._enemy_build_signature(self._last_live, store=self.store) if self._last_live else ""
             f6_sig = (
@@ -11192,7 +12083,8 @@ class HexHelperController:
             and self._last_live is not None
             and self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING)
         ):
-            my_items_sel = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+            eff_me_sel = self._effective_my_player()
+            my_items_sel = eff_me_sel.item_ids if eff_me_sel is not None else ()
             aug_sel_sig = (
                 hid or "",
                 tuple(self.sm.selected_augments),
@@ -11214,6 +12106,7 @@ class HexHelperController:
                 return None
             self._last_augment_selected_sig = aug_sel_sig
             self._last_augment_selected_mono = now_m_sel
+            self.sm._last_warmup_coach_mono = max(float(self.sm._last_warmup_coach_mono), now_m_sel)
 
         # Cancel superseded pending debounce/deferral timers on explicit/newer triggers
         if reason in ("manual_f6", "augment_selected", "augment_picking"):
@@ -11225,7 +12118,14 @@ class HexHelperController:
             self._cancel_game_start_coach_defer(f"superseded by {reason}")
 
         # Smart local picker gate: skip automatic augment_picking cloud call when local 0ms winner is decisive
-        if reason == "augment_picking" and self.cfg.smart_picker_ai_gate and self.sm.active_cards:
+        is_free_local_bridge = bool(
+            not self._commercial
+            and not self._is_direct_gemini_active()
+            and self.cfg.bridge_enabled
+            and self.bridge is not None
+            and self.bridge.is_coach_online()
+        )
+        if reason == "augment_picking" and self.cfg.smart_picker_ai_gate and self.sm.active_cards and not is_free_local_bridge:
             should_skip, skip_detail = self._should_skip_picker_ai_call(self.sm.active_cards)
             if devlab_on:
                 gate_eval = dict(getattr(self, "_last_smart_gate_eval", None) or {})
@@ -11238,8 +12138,24 @@ class HexHelperController:
                     self._last_smart_gate_skip_mono = time.monotonic()
                     self._last_smart_gate_skip_detail = str(skip_detail or "")
                 logger.info("Smart picker gate: clear local winner (%s); skipping redundant cloud AI", skip_detail)
-                self.edge_drawer.set_coach_pending(False)
-                self._last_picker_gate_skipped_hint = "◈ 胜率断层领先 · AI 自动跳过（已省积分）"
+                self._clear_picker_coach_pending(force=True)
+                gate_eval_cur = getattr(self, "_last_smart_gate_eval", None) or {}
+                top1_id_gate = str(gate_eval_cur.get("top1_id") or "").strip()
+                top1_aug_gate = (
+                    self.store.get_augment(top1_id_gate)
+                    if (top1_id_gate and getattr(self.store, "is_loaded", False))
+                    else None
+                )
+                top1_name_gate = (
+                    self.store.display_augment_name(top1_id_gate, top1_aug_gate.name)
+                    if top1_aug_gate is not None
+                    else str(gate_eval_cur.get("top1_name") or "").strip()
+                )
+                short_mech_gate = get_augment_short_mechanic(top1_id_gate, max_len=18) if top1_id_gate else ""
+                if top1_name_gate and short_mech_gate:
+                    self._last_picker_gate_skipped_hint = f"◈ 胜率断层领先 · AI 自动跳过｜{top1_name_gate}：{short_mech_gate}"
+                else:
+                    self._last_picker_gate_skipped_hint = "◈ 胜率断层领先 · AI 自动跳过（已省积分）"
                 if (
                     self.sm.state == GameState.AUGMENT_PICKING
                     and self.sm.active_cards
@@ -11251,17 +12167,14 @@ class HexHelperController:
         self._last_picker_gate_skipped_hint = ""
 
         hero = self.store.get_hero(hid) if hid else None
-        my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
+        eff_me_tc = self._effective_my_player()
+        my_items = eff_me_tc.item_ids if eff_me_tc is not None else ()
         my_gold = self._last_live.current_gold if self._last_live else 0.0
         my_stats = self._current_my_stats()
         gt_s = float(self._current_game_time_s() or 0.0)
         band_mode = self._current_data_band_mode()
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
-        my_lvl_tc = (
-            int(getattr(self._last_live.my_player, "level", 0) or 0)
-            if (self._last_live and self._last_live.my_player)
-            else 0
-        )
+        my_lvl_tc = int(getattr(eff_me_tc, "level", 0) or 0) if eff_me_tc is not None else 0
         round_idx_tc = effective_augment_round(len(self.sm.selected_augments), my_lvl_tc)
         active_prof_payload = (
             pref_prof
@@ -11317,6 +12230,8 @@ class HexHelperController:
                 picker_verdict = cached_picker_verdict
             elif self.store.is_loaded:
                 try:
+                    _eff_me_tc = self._effective_my_player()
+                    _my_spells_tc = tuple(getattr(_eff_me_tc, "summoner_spells", ()) or ()) if _eff_me_tc is not None else ()
                     picker_verdict = evaluate_picker_combos(
                         store=self.store,
                         hero_id=hid,
@@ -11330,6 +12245,8 @@ class HexHelperController:
                         my_level=my_lvl_tc,
                         my_gold=my_gold,
                         round_index=round_idx_tc,
+                        summoner_spells=_my_spells_tc or None,
+                        threat=getattr(self, "_last_threat", None),
                     )
                 except TypeError:
                     try:
@@ -11370,16 +12287,35 @@ class HexHelperController:
                 picker_reroll_banner = str(picker_verdict.reroll_advice)
 
         sp_db = get_special_augment_db()
+        _owned_comp_cnt_tc = sum(
+            1
+            for _mi in (my_items or ())
+            if (
+                (_inf := self.store.get_item_info(_mi)) is not None
+                and (_inf.category == "complete_equipment" or _inf.gold >= 2200)
+            )
+        )
         dec_by_slot_tc = {int(dec.slot_index): dec for dec in picker_decisions}
         offered_augs = []
         for idx, (c, sc) in enumerate(scored_cards_tc):
             dec_tc = dec_by_slot_tc.get(int(c.slot_index))
             if dec_tc is None and idx < len(picker_decisions):
                 dec_tc = picker_decisions[idx]
-            sp = sp_db.resolve_for_hero(self.store, c.augment.augment_id, hid, band_mode=band_mode)
+            sp = sp_db.resolve_for_hero(
+                self.store, c.augment.augment_id, hid, band_mode=band_mode, profile=active_prof_payload
+            )
             arch_hint = ""
             if sp is not None:
-                key_items = [self.store.display_item_name(iid) for iid in (sp.force_items or sp.core_items)[:2]]
+                _hide_hs_tc = is_heartsteel_midgame_blocked(
+                    _owned_comp_cnt_tc,
+                    selected_augments=(*self.sm.selected_augments, c.augment.augment_id),
+                )
+                _cand_key_ids_tc = [
+                    iid
+                    for iid in (sp.force_items or sp.core_items)
+                    if not (_hide_hs_tc and normalize_item_id(iid) == "3084")
+                ]
+                key_items = [self.store.display_item_name(iid) for iid in _cand_key_ids_tc[:2]]
                 key_items = [n for n in key_items if n and not n.startswith("装备#")]
                 short_arch = sp.archetype[:10]
                 arch_hint = f"{short_arch} · {'+'.join(n[:4] for n in key_items)}" if key_items else short_arch
@@ -11401,6 +12337,9 @@ class HexHelperController:
                 aug_entry["is_local_best"] = bool(dec_tc.is_best)
             if arch_hint:
                 aug_entry["arch_hint"] = arch_hint
+            short_mech_tc = get_augment_short_mechanic(c.augment.augment_id, max_len=24)
+            if short_mech_tc:
+                aug_entry["mech"] = short_mech_tc
             offered_augs.append(aug_entry)
 
         allies = []
@@ -11453,16 +12392,31 @@ class HexHelperController:
         if self.sm.locked_next_item and not item_is_owned(self.sm.locked_next_item, my_items):
             linfo = self.store.get_item_info(self.sm.locked_next_item)
             locked_item_payload = {"item_id": self.sm.locked_next_item, "name": linfo.name}
+            if int(getattr(linfo, "gold", 0) or 0) > 0:
+                lock_eff_cost = int(compute_item_buy_now(self.store, self.sm.locked_next_item, my_items, my_gold)[0])
+                sunk_gold = max(0, int(linfo.gold) - lock_eff_cost)
+                if sunk_gold > 0:
+                    locked_item_payload["sunk_gold"] = sunk_gold
+                    locked_item_payload["total_gold"] = int(linfo.gold)
 
         ally_profiles, enemy_profiles = self._current_team_profiles(band_mode=band_mode)
         threat_ctx = getattr(self, "_last_threat", None)
+        gw_override_tc = normalize_gw_override(getattr(self.sm, "manual_gw_override", "auto"))
         if (
             threat_ctx is None
             and self._last_live is not None
             and self.store.is_loaded
             and (self._last_live.allies or self._last_live.enemies)
         ):
-            threat_ctx = analyze_matchup_threats(self.store, self._last_live.allies, self._last_live.enemies)
+            try:
+                threat_ctx = analyze_matchup_threats(
+                    self.store,
+                    self._last_live.allies,
+                    self._last_live.enemies,
+                    gw_override=gw_override_tc,
+                )
+            except TypeError:
+                threat_ctx = analyze_matchup_threats(self.store, self._last_live.allies, self._last_live.enemies)
         try:
             combo_plan = build_combo_plan(
                 store=self.store,
@@ -11515,10 +12469,12 @@ class HexHelperController:
             "name": hero.name if hero else "未锁定",
             "win_rate": round(hero.win_rate, 4) if hero else 0.5,
             "gold": int(my_gold),
-            "is_dead": bool(self._last_live and self._last_live.my_player and self._last_live.my_player.is_dead),
+            "is_dead": bool(eff_me_tc and eff_me_tc.is_dead),
             "items": [self.store.get_item_info(i).name for i in my_items],
             "match_mode": str(getattr(self.store, "active_match_mode", "") or "").strip() or "normal",
         }
+        if band_mode != "all":
+            my_hero_dict["data_band_mode"] = band_mode
         my_aram_mod = _format_compact_aram_mod(hid, only_significant=False)
         if my_aram_mod:
             my_hero_dict["aram_mod"] = my_aram_mod
@@ -11540,10 +12496,10 @@ class HexHelperController:
                 my_hero_dict["max_skill"] = self._last_live.my_maxed_ability
             if self._last_live.my_keystone:
                 my_hero_dict["keystone"] = self._last_live.my_keystone
-            if self._last_live.my_player and self._last_live.my_player.summoner_spells:
-                my_hero_dict["spells"] = list(self._last_live.my_player.summoner_spells)
-            if self._last_live.my_player and self._last_live.my_player.is_dead and self._last_live.my_player.respawn_timer > 0:
-                my_hero_dict["respawn_s"] = int(round(self._last_live.my_player.respawn_timer))
+            if eff_me_tc and eff_me_tc.summoner_spells:
+                my_hero_dict["spells"] = list(eff_me_tc.summoner_spells)
+            if eff_me_tc and eff_me_tc.is_dead and eff_me_tc.respawn_timer > 0:
+                my_hero_dict["respawn_s"] = int(round(eff_me_tc.respawn_timer))
             if self._last_live.my_team_kills or self._last_live.enemy_team_kills:
                 my_hero_dict["team_kills"] = f"{self._last_live.my_team_kills}:{self._last_live.enemy_team_kills}"
             if self._last_live.ally_turrets_lost or self._last_live.enemy_turrets_lost:
@@ -11577,10 +12533,37 @@ class HexHelperController:
             sa = getattr(last_plan, "swap_analysis", None)
             if sa is not None:
                 committed_plan_payload["full_build_swap_analysis"] = self._serialize_full_build_swap_analysis(sa)
+        if last_plan is not None:
+            _lp_warns = tuple(getattr(last_plan, "trap_warnings", ()) or ())
+            if _lp_warns:
+                committed_plan_payload["trap_warnings"] = [
+                    {
+                        "item_id": w.item_id,
+                        "item_name": w.item_name,
+                        "alternative_id": w.alternative_id,
+                        "alternative_name": w.alternative_name,
+                        "reason": w.reason,
+                    }
+                    for w in _lp_warns[:2]
+                ]
+            _lp_alts = tuple(getattr(last_plan, "alternatives", ()) or ())
+            if _lp_alts:
+                committed_plan_payload["slot_alternatives"] = [
+                    {
+                        "item_id": a.item_id,
+                        "name": a.name,
+                        "scene_tag": a.scene_tag,
+                        "price": a.price,
+                        "reason": a.reason,
+                    }
+                    for a in _lp_alts[:3]
+                ]
 
         local_hard_guards: dict[str, Any] = {}
         if len(owned_complete_names) == 0:
-            local_hard_guards["forbid_slot1"] = sorted(SLOT1_HARD_LATE_AMPLIFIER_IDS)
+            local_hard_guards["forbid_slot1"] = sorted(SLOT1_HARD_LATE_AMPLIFIER_IDS | SLOT1_COMPLETE_GW_IDS)
+        if gw_override_tc != "auto":
+            local_hard_guards["gw_override"] = gw_override_tc
         if hid and self.store.is_loaded:
             warmog_gap = compute_warmog_hp_gap(
                 self.store,
@@ -11590,7 +12573,7 @@ class HexHelperController:
                 my_items,
                 self.sm.selected_augments,
                 self._last_live.allies if self._last_live else (),
-                my_player=self._last_live.my_player if self._last_live else None,
+                my_player=eff_me_tc,
                 data_band_mode=band_mode,
             )
             if warmog_gap > 0:
@@ -11634,6 +12617,7 @@ class HexHelperController:
                 band_mode=band_mode,
                 profile=active_prof_payload,
                 my_items=my_items,
+                owned_complete_count=_owned_comp_cnt_tc,
             ),
             hero_signature_hint=(
                 sig.to_coach_dict(self.store)
@@ -11651,6 +12635,28 @@ class HexHelperController:
             "trigger_reason": reason,
             "offered_card_ids": active_card_ids if reason == "augment_picking" else (),
         }
+        warmup_items_sig: tuple[str, ...] | None = None
+        warmup_gold_val = 0.0
+        warmup_locked_cost_val = 0
+        if reason == "pre_death_warmup":
+            warmup_items_sig = tuple(sorted(normalize_item_id(x) for x in my_items))
+            warmup_gold_val = float(my_gold)
+            cur_lock_id = normalize_item_id(self.sm.locked_next_item) if self.sm.locked_next_item else ""
+            if (
+                last_plan is not None
+                and getattr(last_plan, "target", None) is not None
+                and (not cur_lock_id or normalize_item_id(last_plan.target.item_id) == cur_lock_id)
+            ):
+                warmup_locked_cost_val = max(0, int(getattr(last_plan, "effective_cost", 0) or 0))
+            elif cur_lock_id and self.store.is_loaded:
+                try:
+                    eff_c, _, _, _ = compute_item_buy_now(self.store, cur_lock_id, my_items, my_gold)
+                    warmup_locked_cost_val = max(0, int(eff_c or 0))
+                except Exception:
+                    warmup_locked_cost_val = 0
+            meta_entry["warmup_items_sig"] = warmup_items_sig
+            meta_entry["warmup_gold"] = warmup_gold_val
+            meta_entry["warmup_locked_cost"] = warmup_locked_cost_val
         if devlab_on:
             local_top_id = (
                 str(local_engine_items_payload[0]["item_id"])
@@ -11701,7 +12707,7 @@ class HexHelperController:
             if self.cloud_coach is not None:
                 tier = _normalize_coach_tier(self.cfg.coach_tier)
                 tier_lbl = {"auto": "智能混合", "b": "B档旗舰", "a": "A档极速"}[tier]
-                if reason != "pre_death_warmup" or self._latest_advice is None:
+                if reason != "augment_picking" and (reason != "pre_death_warmup" or self._latest_advice is None):
                     self.edge_drawer.set_coach_pending(True, pending_label=f"⏳ 云端 {tier_lbl} 推演中…")
                 _register_dispatched_id()
                 self.cloud_coach.submit(req, self.store, tier=tier)
@@ -11726,7 +12732,7 @@ class HexHelperController:
                     fast_death=True,
                 )
                 short_m = eff_model.replace("gemini-", "G")
-                if reason != "pre_death_warmup" or self._latest_advice is None:
+                if reason != "augment_picking" and (reason != "pre_death_warmup" or self._latest_advice is None):
                     self.edge_drawer.set_coach_pending(True, pending_label=f"⏳ {short_m} ({eff_lvl}) 推演中…")
                 _register_dispatched_id()
                 self.gemini_coach.submit(
@@ -11745,10 +12751,23 @@ class HexHelperController:
             elif self.cfg.coach_mode == "gemini":
                 self.edge_drawer.set_coach_error("请先在「AI 参谋」页填入 Gemini API Key")
             elif self._is_any_coach_online():
-                if reason != "pre_death_warmup" or self._latest_advice is None:
+                if reason != "augment_picking" and (reason != "pre_death_warmup" or self._latest_advice is None):
                     self.edge_drawer.set_coach_pending(True)
         if dispatched:
             self.ai_calls_this_match += 1
+            if reason == "augment_picking" or (
+                reason == "manual_f6"
+                and self.sm.state == GameState.AUGMENT_PICKING
+                and bool(self.sm.active_cards)
+            ):
+                self._picker_coach_pending_req_id = req.request_id
+                if (
+                    self.sm.state == GameState.AUGMENT_PICKING
+                    and self.sm.active_cards
+                    and not getattr(self, "_overlays_hidden_by_user", False)
+                    and not (hasattr(self, "_is_full_locked") and self._is_full_locked())
+                ):
+                    self._render_augment_badges(self.sm.active_cards)
             if reason == "pre_death_warmup":
                 self._last_warmup_dispatched_mono = time.monotonic()
                 self._last_warmup_dispatched_enemy_sig = (
@@ -11756,6 +12775,9 @@ class HexHelperController:
                     if self._last_live is not None
                     else ""
                 )
+                self._last_warmup_dispatched_items_sig = warmup_items_sig
+                self._last_warmup_dispatched_gold = warmup_gold_val
+                self._last_warmup_dispatched_locked_cost = warmup_locked_cost_val
             if devlab_on and reason == "augment_picking":
                 self._active_picker_coach_req_id = req.request_id
                 self._active_picker_coach_arrived = False
@@ -11922,8 +12944,12 @@ class HexHelperController:
             self._wallet_retry_timer.stop()
         if self._startup_update_timer is not None:
             self._startup_update_timer.stop()
+        if getattr(self, "_startup_whats_new_timer", None) is not None:
+            self._startup_whats_new_timer.stop()
         if getattr(self, "_devlab_badge_timer", None) is not None:
             self._devlab_badge_timer.stop()
+        if getattr(self, "_wake_timer", None) is not None:
+            self._wake_timer.stop()
         self._vision_timer.stop()
         self._click_timer.stop()
         self._picker_coach_debounce_timer.stop()
@@ -11931,6 +12957,19 @@ class HexHelperController:
         self._cancel_augment_remove_coach_defer("shutdown")
         self._cancel_game_start_coach_defer("shutdown")
         self._icon_verify_timer.stop()
+        if getattr(self, "safe_quick_bar", None) is not None:
+            try:
+                self.safe_quick_bar.hide()
+                self.safe_quick_bar.close()
+            except Exception:
+                pass
+        _ed_pop = getattr(getattr(self, "edge_drawer", None), "slot_alts_popover", None)
+        if _ed_pop is not None:
+            try:
+                _ed_pop.hide()
+                _ed_pop.close()
+            except Exception:
+                pass
         self.hotkeys.unregister_all()
         try:
             self.qt_app.removeNativeEventFilter(self.hotkeys)

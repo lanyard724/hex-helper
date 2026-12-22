@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+import pytest
+
 from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload
-from hex_helper.cloud.client import CloudAdviseStats, CloudCoachWorker, CloudGatewayClient
+from hex_helper.cloud.client import CloudAdviseStats, CloudCoachError, CloudCoachWorker, CloudGatewayClient
+from hex_helper.cloud.session_store import DpapiSessionStore
 from hex_helper.coach.gemini_coach import (
     COACH_RESPONSE_SCHEMA,
     COACH_SYSTEM_INSTRUCTION,
@@ -551,3 +556,118 @@ def test_gemini_coach_worker_3lane_concurrency_priority_and_cancel(tmp_path: Pat
     finally:
         mid_release.set()
         worker.stop()
+
+
+def test_cloud_gateway_client_read_timeout_vs_connect_timeout_and_worker_logging(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    mode = {"exc_cls": httpx.ReadTimeout}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        exc_cls = mode["exc_cls"]
+        raise exc_cls("simulated transport failure", request=request)
+
+    client = CloudGatewayClient(
+        base_url="https://cloud.test",
+        session_store=DpapiSessionStore(tmp_path / "sess.bin"),
+        http_client_factory=lambda base, timeout: httpx.Client(
+            base_url=base, transport=httpx.MockTransport(_handler), timeout=timeout
+        ),
+    )
+    client._session = {
+        "access_token": "tok-secret-session-9988",
+        "refresh_token": "rt-secret-refresh-7766",
+        "username": "Alan",
+    }
+
+    req = CoachRequestPayload(
+        request_id="req-net-1",
+        trigger_reason="manual_f6",
+        timestamp="2026-12-01T00:00:00Z",
+        dataset_patch="26.23",
+        my_hero={"hero_id": "99", "name": "拉克丝"},
+    )
+
+    # ReadTimeout / WriteTimeout / PoolTimeout -> CLOUD_TIMEOUT (no GET retry)
+    for timeout_cls in (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout):
+        calls.clear()
+        mode["exc_cls"] = timeout_cls
+        with pytest.raises(CloudCoachError) as exc_info:
+            client.advise(req, None, tier="a")
+        assert exc_info.value.code == "CLOUD_TIMEOUT"
+        assert exc_info.value.status_code == 0
+        assert "超时" in exc_info.value.message
+
+    calls.clear()
+    mode["exc_cls"] = httpx.ReadTimeout
+    with pytest.raises(CloudCoachError) as get_timeout:
+        client.get_me()
+    assert get_timeout.value.code == "CLOUD_TIMEOUT"
+    assert len(calls) == 1
+
+    # ConnectTimeout -> NETWORK_ERROR (POST: 1 attempt; GET: 1 reconnect retry = 2 attempts)
+    calls.clear()
+    mode["exc_cls"] = httpx.ConnectTimeout
+    with pytest.raises(CloudCoachError) as post_conn_err:
+        client.advise(req, None, tier="a")
+    assert post_conn_err.value.code == "NETWORK_ERROR"
+    assert len(calls) == 1
+
+    calls.clear()
+    with pytest.raises(CloudCoachError) as get_conn_err:
+        client.get_me()
+    assert get_conn_err.value.code == "NETWORK_ERROR"
+    assert len(calls) == 2
+
+    # CloudCoachWorker emits sanitized WARNING logs for NETWORK_ERROR, CLOUD_TIMEOUT, 429, 502, unexpected errors
+    scripted = [
+        CloudCoachError("NETWORK_ERROR", 0, "网络连接失败：Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456 tok-secret-session-9988"),
+        CloudCoachError("CLOUD_TIMEOUT", 0, "云端 AI 响应超时，请稍后重试"),
+        CloudCoachError("COACH_REQUEST_IN_FLIGHT", 429, "上一条仍在处理"),
+        CloudCoachError("COACH_REQUEST_IN_FLIGHT", 429, "上一条仍在处理"),
+        CloudCoachError("UPSTREAM_AI_ERROR", 502, "upstream key sk-1234567890abcdef123456 failed"),
+        RuntimeError("unexpected crash with AIzaSyDummySecretKey1234567890abcd"),
+    ]
+    seen_errors: list[str] = []
+    step_done = threading.Event()
+
+    class _ErrClient:
+        _lock = client._lock
+        _session = client._session
+
+        def advise(self, r: CoachRequestPayload, _st, *, tier: str = "a"):
+            raise scripted.pop(0)
+
+    def _on_error(rid: str, err: str) -> None:
+        seen_errors.append(f"{rid}:{err}")
+        step_done.set()
+
+    worker = CloudCoachWorker(client=_ErrClient(), on_error=_on_error)  # type: ignore[arg-type]
+    try:
+        with caplog.at_level(logging.WARNING, logger="hex_helper.cloud.client"):
+            for i, rid in enumerate(["req-net", "req-to", "req-429", "req-502", "req-unexp"]):
+                step_done.clear()
+                worker.submit(
+                    CoachRequestPayload(rid, f"manual_f6_{i}", "t", "26.23", {}),
+                    None,
+                )
+                assert step_done.wait(timeout=4.0), f"Timed out waiting for {rid}"
+    finally:
+        worker.stop()
+
+    warn_text = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert "req=req-net, code=NETWORK_ERROR, status=0" in warn_text
+    assert "req=req-to, code=CLOUD_TIMEOUT, status=0" in warn_text
+    assert "req=req-429, code=COACH_REQUEST_IN_FLIGHT, status=429" in warn_text
+    assert "req=req-502, code=UPSTREAM_AI_ERROR, status=502" in warn_text
+    assert "req=req-unexp, code=UNEXPECTED_ERROR, status=0" in warn_text
+    for leaked_secret in (
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456",
+        "tok-secret-session-9988",
+        "sk-1234567890abcdef123456",
+        "AIzaSyDummySecretKey1234567890abcd",
+    ):
+        assert leaked_secret not in warn_text

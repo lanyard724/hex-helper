@@ -799,6 +799,10 @@ class AugmentIconMatcher:
             template_count=self.template_count,
         )
 
+    @property
+    def max_calibrated_slots(self) -> int:
+        return len(self._hud_slot_rois)
+
     def verify_picked_augment(
         self,
         frame_bgr: np.ndarray,
@@ -867,6 +871,13 @@ class AugmentIconMatcher:
                     "top2_score": float(pd.get("top2_score", 0.0)),
                     "margin": float(pd.get("margin", 0.0)),
                 }
+
+        # If caller targets an extra slot beyond calibrated 2x2 HUD ROIs (e.g. slot 4/5),
+        # refuse to fall back to slots 0..3 so we never mis-attribute an already-owned augment.
+        if slot_index_hint is not None and int(slot_index_hint) >= len(self._hud_slot_rois):
+            diag["outcome"] = "extra_slot_uncalibrated"
+            self._last_verify_diagnostics = diag
+            return None
 
         # If caller knows which HUD slot (0..3) just filled, test it first so older slots never shadow it
         if slot_index_hint is not None:

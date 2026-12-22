@@ -167,7 +167,7 @@ def test_task_b_worker_capture_mono_and_stale_frame_guard() -> None:
     out = worker._execute_full_tick(VisionTickContext(vision_gen=1, game_state="IN_GAME"))
     assert out is not None and out.capture_mono >= 10.5
 
-    # 2. Stale frame capture_mono <= _visual_vanish_mono + 0.25 preserves frozen slot & diffs
+    # 2. Stale frame capture_mono <= _visual_vanish_mono + 0.12 preserves frozen slot & diffs
     app = app_mod.HexHelperController.__new__(app_mod.HexHelperController)
     card = DetectedCard(2, AugmentInfo("1015", "死亡之环", "prismatic", ""), 0.99, (700, 300, 900, 400), "prismatic")
     app.sm = SimpleNamespace(
@@ -224,13 +224,13 @@ def test_task_b_worker_capture_mono_and_stale_frame_guard() -> None:
         frame_bgr=None,
         t_main0=0.0,
         from_worker=True,
-        frame_capture_mono=10.15,
+        frame_capture_mono=10.10,
     )
     assert app._frozen_pick_slot == 2
     assert app._visual_vanish_mono == 10.0
     assert app._last_fast_vanish_diffs == {0: 40.0, 2: 128.7}
 
-    # Frame captured well AFTER vanish (> +0.25s) clears stale freeze normally
+    # Frame captured well AFTER vanish (> +0.12s) clears stale freeze normally
     app._apply_vision_frame_results(
         res=stale_res,
         game_rect=rect,

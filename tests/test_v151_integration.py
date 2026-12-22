@@ -43,8 +43,7 @@ LIVE_1623_FP = Path(
     )
 )
 LIVE_1622_NORMAL_CANDIDATES = (
-    Path(r"z:\antigravity\scratch\opgg_aram_mayhem_audit\aramhex_16_22"),
-    Path(r"z:\antigravity\scratch\opgg_aram_mayhem_audit\aramhex_16_22_normal"),
+    Path(__file__).resolve().parents[1] / "build" / "bundled_seed" / "datasets" / "16.24" / "normal",
 )
 LIVE_CACHE_ROOT = Path(
     os.environ.get(
@@ -409,7 +408,7 @@ def test_c3_death_comp_aware_combo_overlay_next_aug_goal_and_4_of_4_clear(
         assert len(next_pool) >= 1
         assert any("打敌多坦" in item for item in next_pool)
 
-        # 3. Receiving AI Coach advice with next_augment_goal renders capsule in edge_drawer
+        # 3. Receiving AI Coach advice with next_augment_goal keeps capsule hidden in edge_drawer
         adv = CoachAdvicePayload(
             request_id=req_death.request_id,
             buy_now="先出多米尼克领主的致意打三坦",
@@ -418,8 +417,8 @@ def test_c3_death_comp_aware_combo_overlay_next_aug_goal_and_4_of_4_clear(
         )
         ctrl._on_coach_advice(adv)
         qapp.processEvents()
-        assert ctrl.edge_drawer.next_aug_goal_lbl.isHidden() is False
-        assert "下轮追灵魂虹吸打敌三坦" in ctrl.edge_drawer.next_aug_goal_lbl.text()
+        assert ctrl.edge_drawer.next_aug_goal_lbl.isHidden() is True
+        assert ctrl.edge_drawer.next_aug_goal_lbl.text() == ""
 
         # 4. Reaching 4/4 augments clears combo_overlay targets, edge_drawer goal capsule, and AI next_aug_pool
         ctrl.sm.selected_augments = ["1079", "1225", "1115", "1328"]

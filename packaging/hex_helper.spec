@@ -67,7 +67,6 @@ hiddenimports = [
     "hex_helper.aram_elo",
     "hex_helper.aram_elo.engine",
     "hex_helper.aram_elo.protocol",
-    "hex_helper.aram_elo.rating_lab",
     "hex_helper.data.recap_models",
     "hex_helper.data.recap_history",
     "hex_helper.ui.recap_palette",

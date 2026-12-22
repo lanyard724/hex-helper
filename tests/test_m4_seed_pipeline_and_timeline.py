@@ -26,7 +26,7 @@ from hex_helper.aram_elo import (
     select_top_band_matches,
     solve_batch_ratings,
 )
-from hex_helper.data.aramhex_sync import HIGH_BAND_DATASET_FILES, sha256_file
+from hex_helper.data.dataset_sync import HIGH_BAND_DATASET_FILES, sha256_file
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore

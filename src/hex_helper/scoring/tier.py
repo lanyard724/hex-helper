@@ -205,11 +205,12 @@ class UnifiedAugmentDecision:
     pair_shift: float
     final_hex_score: float
     effective_delta: float
-    shift_kind: str  # "synergy" | "conflict" | "gamble" | ""
+    shift_kind: str  # "synergy" | "conflict" | "gamble" | "decay" | "info" | ""
     shift_label: str
     shift_reason: str
     is_best: bool = False
     overridden_by_combo: bool = False
+    tier_downgraded: bool = False
 
 
 def compute_hex_score(score: AugmentScore) -> float:
@@ -261,7 +262,8 @@ def rank_picker_cards(
         raw_cd = float(getattr(vc, "combo_delta", 0.0) or 0.0) if vc is not None else 0.0
         late_stacker_applied = verdict_name == "round_decay" or verdict_label == "末轮叠层折价"
         is_stat_overflow = verdict_label in STAT_OVERFLOW_LABELS
-        is_hard_wasted_overflow = verdict_label == HARD_WASTED_OVERFLOW_LABEL
+        is_no_snowball = verdict_label == "未带雪球"
+        is_hard_wasted_overflow = (verdict_label == HARD_WASTED_OVERFLOW_LABEL) or is_no_snowball
 
         if verdict_name == "jackpot":
             combo_shift = min(11.5, max(5.5, raw_cd * 0.85))
@@ -270,6 +272,14 @@ def rank_picker_cards(
         elif verdict_name == "synergy":
             combo_shift = min(7.5, max(3.0, raw_cd * 0.75))
             shift_kind = "synergy"
+            shift_reason = str(getattr(vc, "reason", "") or "")
+        elif verdict_name == "stat_bonus":
+            combo_shift = max(0.0, min(4.0, raw_cd))
+            shift_kind = "synergy"
+            shift_reason = str(getattr(vc, "reason", "") or "")
+        elif verdict_name == "neutral" and verdict_label in ("待堆急速", "急速即效"):
+            combo_shift = 0.0
+            shift_kind = "info"
             shift_reason = str(getattr(vc, "reason", "") or "")
         elif verdict_name == "gamble":
             combo_shift = min(5.5, max(2.2, raw_cd * 0.65))
@@ -285,6 +295,8 @@ def rank_picker_cards(
                 combo_shift = max(-30.0, min(-1.5, raw_cd))
             elif is_stat_overflow:
                 combo_shift = max(-38.0, min(-3.5, raw_cd))
+            elif is_no_snowball:
+                combo_shift = max(-40.0, min(-20.0, raw_cd))
             else:
                 combo_shift = max(-10.0, min(-3.5, raw_cd * 1.15))
             shift_kind = "conflict"
@@ -323,12 +335,16 @@ def rank_picker_cards(
 
         if total_shift >= 1.5 and shift_kind == "gamble":
             shift_label = f"高上限 ↑{total_shift:.1f}"
+        elif total_shift >= 1.5 and verdict_name == "stat_bonus":
+            shift_label = f"{verdict_label or '即效'} ↑{total_shift:.1f}"
         elif total_shift >= 1.5:
             shift_label = f"联动 ↑{total_shift:.1f}"
         elif total_shift <= -1.5:
             if late_stacker_applied:
                 d_short = verdict_label or "折价"
                 shift_label = f"{d_short} ↓{abs(total_shift):.1f}"
+            elif is_no_snowball:
+                shift_label = f"未带雪球 ↓{abs(total_shift):.1f}"
             elif is_stat_overflow:
                 shift_label = f"溢出 ↓{abs(total_shift):.1f}"
             else:
@@ -352,6 +368,7 @@ def rank_picker_cards(
                 "verdict_name": verdict_name,
                 "is_stat_overflow": is_stat_overflow,
                 "is_hard_wasted_overflow": is_hard_wasted_overflow,
+                "tier_downgraded": bool(total_shift <= -8.0),
             }
         )
 
@@ -361,14 +378,14 @@ def rank_picker_cards(
     def _is_effective_below_par(p: dict[str, Any]) -> bool:
         if (p["is_stat_overflow"] and p["combo_shift"] <= -20.0) or (
             p["verdict_name"] == "round_decay" and p["combo_shift"] <= -18.0
-        ):
+        ) or p["is_hard_wasted_overflow"]:
             return True
         return _is_card_below_par(p["base_score"])
 
     def _has_upside(p: dict[str, Any]) -> bool:
         if (p["is_stat_overflow"] and p["combo_shift"] <= -20.0) or (
             p["verdict_name"] == "round_decay" and p["combo_shift"] <= -18.0
-        ):
+        ) or p["is_hard_wasted_overflow"]:
             return False
         if p["verdict_name"] in ("jackpot", "gamble") and p["combo_shift"] > 0:
             return True
@@ -380,7 +397,10 @@ def rank_picker_cards(
         return False
 
     valid_prelim = [p for p in prelim if p["base_score"].games >= 30]
-    all_below_par = bool(valid_prelim) and all(_is_effective_below_par(p) for p in valid_prelim)
+    all_negative_delta = bool(valid_prelim) and all(float(p["base_score"].delta) <= -0.015 for p in valid_prelim)
+    all_below_par = bool(valid_prelim) and (
+        all(_is_effective_below_par(p) for p in valid_prelim) or all_negative_delta
+    )
     has_combo_upside = any(_has_upside(p) for p in prelim)
 
     best_slot: int | None = None
@@ -440,6 +460,7 @@ def rank_picker_cards(
                 shift_reason=str(p["shift_reason"]),
                 is_best=is_best,
                 overridden_by_combo=overridden,
+                tier_downgraded=bool(p["tier_downgraded"]),
             )
         )
     return out, reroll_banner

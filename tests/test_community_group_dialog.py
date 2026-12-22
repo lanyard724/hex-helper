@@ -74,7 +74,7 @@ def test_community_group_dialog_states_and_clipboard(qapp: QApplication) -> None
     finally:
         dlg_guest.close()
 
-    # 2. Logged-in unpaid user hides group number and offers recharge CTA
+    # 2. Logged-in unpaid user hides group number (and hides recharge CTA while payments are suspended)
     dlg_free = CommunityGroupDialog(
         {"id": 5, "username": "free_player", "role": "user", "status": "active", "balance_credits": 1450, "total_recharged_fen": 0},
         username="free_player",
@@ -83,10 +83,13 @@ def test_community_group_dialog_states_and_clipboard(qapp: QApplication) -> None
     try:
         assert dlg_free.unlocked is False
         assert "1136073852" not in dlg_free.group_number_lbl.text()
-        assert dlg_free.unlock_action_btn is not None
-        dlg_free.unlock_action_btn.click()
-        qapp.processEvents()
-        assert dlg_free.requested_action == "recharge"
+        if edition_mod.PAYMENT_AND_REG_SUSPENDED:
+            assert dlg_free.unlock_action_btn is None
+        else:
+            assert dlg_free.unlock_action_btn is not None
+            dlg_free.unlock_action_btn.click()
+            qapp.processEvents()
+            assert dlg_free.requested_action == "recharge"
     finally:
         dlg_free.close()
 

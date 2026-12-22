@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
+
+import pytest
 
 from hex_helper.data.augment_combos import VALID_MECHANIC_AXES, get_augment_combo_db
 from hex_helper.data.hero_signatures import get_hero_signature_db
@@ -16,20 +17,33 @@ from hex_helper.data.store import DataStore
 from hex_helper.game.models import PlayerLiveInfo
 from hex_helper.scoring.augment_combo import build_combo_plan, evaluate_picker_combos
 from hex_helper.scoring.matchup_optimizer import (
+    DynamicItemRec,
     analyze_matchup_threats,
     build_next_buy_plan,
+    compute_late_item_decay,
+    infer_unified_hero_profile,
     optimize_next_items,
     recommend_counter_boots,
 )
 from hex_helper.scoring.tier import RarityDeltaDist, score_hero_augment
 
 
-def _local_1623_root() -> Path | None:
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if not local_app:
-        return None
-    p = Path(local_app) / "HexHelper" / "cache" / "datasets" / "16.23"
-    return p if (p / "normal" / "heroes.json").is_file() else None
+BUNDLED_SEED_ROOT = Path(__file__).resolve().parents[1] / "build" / "bundled_seed"
+
+
+def _load_bundled_seed_store() -> DataStore:
+    static_dir = BUNDLED_SEED_ROOT / "static"
+    ds_dir = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "normal"
+    assert (static_dir / "ddragon_items.json").is_file()
+    assert (ds_dir / "heroes.json").is_file()
+    static = StaticAssetsManager(BUNDLED_SEED_ROOT, fetcher=lambda _u: b"{}")
+    static.load_cached()
+    store = DataStore(static)
+    store.load_from_dir(
+        DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "", False),
+        ds_dir,
+    )
+    return store
 
 
 def _write_ds(ds_dir: Path, heroes: dict, augs: dict, hero_augs: dict, core: dict, item_recs: dict) -> None:
@@ -441,9 +455,10 @@ def test_knowledge_base_full_coverage_and_new_special_augments() -> None:
     hdb = get_hero_signature_db()
     sdb = get_special_augment_db()
 
-    # 1. Augment axes 237/237 (100%) + curated anchors
+    # 1. Augment axes 237/237 (100%) + 26.24 reworked SurgeField (2134) + curated anchors
     axes = cdb.all_explicit_axes()
-    assert len(axes) == 237
+    assert len(axes) == 238
+    assert "2134" in axes
     for aid, ax_tuple in axes.items():
         assert len(ax_tuple) >= 1, f"Empty axes for {aid}"
         for ax in ax_tuple:
@@ -486,10 +501,153 @@ def test_knowledge_base_full_coverage_and_new_special_augments() -> None:
         for iid in (*sp.force_items, *sp.core_items):
             assert iid.isdigit() and len(iid) == 4
 
-    # 4. Cross-check against real local 16.23 dataset when available
-    ds_root = _local_1623_root()
-    if ds_root is not None:
-        active_augs = json.loads((ds_root / "normal" / "augments.json").read_text(encoding="utf-8"))
-        active_heroes = json.loads((ds_root / "normal" / "heroes.json").read_text(encoding="utf-8"))
-        assert set(active_augs.keys()).issubset(set(axes.keys()))
-        assert set(active_heroes.keys()).issubset({e.hero_id for e in hdb.entries})
+    # 4. Cross-check against bundled 16.23 seed dataset
+    ds_root = BUNDLED_SEED_ROOT / "datasets" / "16.23"
+    assert (ds_root / "normal" / "augments.json").is_file()
+    assert (ds_root / "normal" / "heroes.json").is_file()
+    active_augs = json.loads((ds_root / "normal" / "augments.json").read_text(encoding="utf-8"))
+    active_heroes = json.loads((ds_root / "normal" / "heroes.json").read_text(encoding="utf-8"))
+    assert set(active_augs.keys()).issubset(set(axes.keys()))
+    assert set(active_heroes.keys()).issubset({e.hero_id for e in hdb.entries})
+
+
+def test_card1_vladimir_1353_gate_blocks_tank_shift_vs_mundo_malphite() -> None:
+    """Card 1: AP heroes failing 1353 gate (Lux 99 / Sylas 517) must NOT shift to TANK; Mundo (36) / Tahm (223) DO."""
+    store = _load_bundled_seed_store()
+
+    # Negative: Lux (99) & Sylas (517) fail 3084 gate on 1353 -> TANK_HP axis & TANK combo suppressed
+    for neg_hid in ("99", "517"):
+        prof = infer_unified_hero_profile(neg_hid, store, selected_augments=("1353",))
+        assert prof == "AP"
+        assert prof != "TANK"
+        _, recs = optimize_next_items(store, neg_hid, (), 3000.0, ("1353",), (), (), limit=6)
+        assert recs[0].item_id != "3084"
+
+    # Positive: Mundo (36) & Tahm (223) pass 3084 gate on 1353 -> resolve to TANK
+    assert infer_unified_hero_profile("36", store, selected_augments=("1353",)) == "TANK"
+    assert infer_unified_hero_profile("223", store, selected_augments=("1353",)) == "TANK"
+
+
+def test_card3_shyvana_slots_4_to_6_late_stacker_hard_ban_and_exemptions() -> None:
+    """Card 3: Shyvana (102) slots 4-6 hard-ban unexempt 3084/6657 while preserving 0-item, >=1200G credit, and 1152 exemptions."""
+    store = _load_bundled_seed_store()
+
+    # Direct compute_late_item_decay contract checks
+    pen_3084_late, _, sup_3084_late, _ = compute_late_item_decay(
+        store, "3084", ("2510", "6653", "3089"), game_time=400.0, owned_complete_count=3
+    )
+    assert pen_3084_late == pytest.approx(-8.5)
+    assert sup_3084_late is True
+
+    pen_6657_late, _, sup_6657_late, _ = compute_late_item_decay(
+        store, "6657", ("2510", "6653", "3089"), game_time=400.0, owned_complete_count=3
+    )
+    assert pen_6657_late == pytest.approx(-8.5)
+    assert sup_6657_late is True
+
+    # Exemptions at n_comp >= 3: >=1200G unambiguous credit (requires 3083 owned since 3084/3083 share recipes) and 1152
+    assert compute_late_item_decay(
+        store, "3084", ("3083", "6653", "3089", "1011", "1028"), game_time=400.0, owned_complete_count=3
+    )[:3] == (0.0, False, False)
+    # Without 3083 owned, shared Warmog components (1011+3801) MUST NOT exempt midgame/late 3084
+    assert compute_late_item_decay(
+        store, "3084", ("2510", "6653", "1011", "3801"), game_time=400.0, owned_complete_count=2
+    )[:3] == (-6.5, True, True)
+    assert compute_late_item_decay(
+        store, "6657", ("2510", "6653", "3089", "3803"), game_time=400.0, owned_complete_count=3
+    )[:3] == (0.0, False, False)
+    assert compute_late_item_decay(
+        store, "3084", ("2510", "6653", "3089"), game_time=400.0, selected_augments=("1152",), owned_complete_count=3
+    )[:3] == (0.0, False, False)
+
+    fake_recs = [
+        DynamicItemRec("2510", "黄昏与黎明", 3100, False, 100, 5.0, 0.53, 5000, (), ()),
+        DynamicItemRec("6653", "兰德里的折磨", 3000, False, 100, 4.5, 0.52, 5000, (), ()),
+        DynamicItemRec("3089", "灭世者的死亡之帽", 3500, False, 100, 4.0, 0.52, 5000, (), ()),
+        DynamicItemRec("3084", "心之钢", 3000, False, 100, 3.8, 0.53, 5000, (), ()),
+        DynamicItemRec("6657", "时光之杖", 2600, False, 100, 3.5, 0.52, 5000, (), ()),
+        DynamicItemRec("4633", "裂隙制造者", 3100, False, 100, 3.0, 0.53, 5000, (), ()),
+    ]
+
+    # Negative 1: 3 completed items without exemptions -> 3084 & 6657 banned from remaining_build_ids (both _try_append & pad_candidates)
+    plan_3_ban = build_next_buy_plan(
+        store,
+        "102",
+        ("2510", "6653", "3089"),
+        2800.0,
+        [fake_recs[3], fake_recs[4], fake_recs[5]],
+        game_time=400.0,
+    )
+    assert plan_3_ban is not None
+    assert "3084" not in plan_3_ban.remaining_build_ids
+    assert "6657" not in plan_3_ban.remaining_build_ids
+
+    # Negative 2: 0 completed items -> 3084 & 6657 banned from slot 4+ (remaining_build_ids[3:]), even via pad_candidates!
+    plan_0_slot4_ban = build_next_buy_plan(store, "102", (), 1400.0, fake_recs, game_time=200.0)
+    assert plan_0_slot4_ban is not None
+    assert "3084" not in plan_0_slot4_ban.remaining_build_ids[3:]
+    assert "6657" not in plan_0_slot4_ban.remaining_build_ids[3:]
+
+    # Also test pad_candidates directly when threat=None and dynamic_recs has only 3 items (pad reaches slot 4 from core_builds[0] which starts with 3084!)
+    plan_0_pad_ban = build_next_buy_plan(
+        store, "102", (), 1400.0, [fake_recs[0], fake_recs[1], fake_recs[2]], game_time=200.0
+    )
+    assert plan_0_pad_ban is not None
+    assert "3084" not in plan_0_pad_ban.remaining_build_ids
+    assert "6657" not in plan_0_pad_ban.remaining_build_ids
+
+    # Positive 1: 0 completed items with 3084 / 6657 at slot 1 -> ALLOWED
+    plan_0_hs_slot1 = build_next_buy_plan(
+        store, "102", (), 1400.0, [fake_recs[3], fake_recs[0], fake_recs[1], fake_recs[2]], game_time=200.0
+    )
+    assert plan_0_hs_slot1 is not None and plan_0_hs_slot1.remaining_build_ids[0] == "3084"
+
+    plan_0_roa_slot1 = build_next_buy_plan(
+        store, "102", (), 1400.0, [fake_recs[4], fake_recs[0], fake_recs[1], fake_recs[2]], game_time=200.0
+    )
+    assert plan_0_roa_slot1 is not None and plan_0_roa_slot1.remaining_build_ids[0] == "6657"
+
+    # Positive 2: >=1200G unambiguous sunk components at 3 completed items (3083 already owned) -> EXEMPTED
+    plan_3_credit_hs = build_next_buy_plan(
+        store,
+        "102",
+        ("3083", "6653", "3089", "1011", "1028"),
+        2800.0,
+        [fake_recs[3], fake_recs[5]],
+        game_time=400.0,
+    )
+    assert plan_3_credit_hs is not None and "3084" in plan_3_credit_hs.remaining_build_ids
+    # Without 3083 owned, shared 1011+1028 components must NOT exempt 3084 at 3 completed items
+    plan_3_ambig_hs = build_next_buy_plan(
+        store,
+        "102",
+        ("2510", "6653", "3089", "1011", "1028"),
+        2800.0,
+        [fake_recs[3], fake_recs[5]],
+        game_time=400.0,
+    )
+    assert plan_3_ambig_hs is not None and "3084" not in plan_3_ambig_hs.remaining_build_ids
+
+    plan_3_credit_roa = build_next_buy_plan(
+        store,
+        "102",
+        ("2510", "6653", "3089", "3803"),
+        2800.0,
+        [fake_recs[4], fake_recs[5]],
+        game_time=400.0,
+    )
+    assert plan_3_credit_roa is not None and "6657" in plan_3_credit_roa.remaining_build_ids
+
+    # Positive 3: Holding 1152 at 3 completed items -> 3084 EXEMPTED (while unexempted 6657 still banned)
+    plan_3_1152 = build_next_buy_plan(
+        store,
+        "102",
+        ("2510", "6653", "3089"),
+        2800.0,
+        [fake_recs[3], fake_recs[4], fake_recs[5]],
+        selected_augments=("1152",),
+        game_time=400.0,
+    )
+    assert plan_3_1152 is not None
+    assert "3084" in plan_3_1152.remaining_build_ids
+    assert "6657" not in plan_3_1152.remaining_build_ids

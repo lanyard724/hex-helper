@@ -31,6 +31,7 @@ from hex_helper.config import (
     RecapVisibilityOptions,
 )
 from hex_helper.data.recap_history import RecapHistoryEntry
+from hex_helper.edition import PAYMENT_AND_REG_SUSPENDED
 from hex_helper.data.recap_models import (
     MatchRecapData,
     format_cn_metric,
@@ -41,6 +42,7 @@ from hex_helper.data.recap_models import (
 )
 from hex_helper.ui.hextech_widgets import HextechActionButton
 from hex_helper.ui.match_recap_card import (
+    COLLECTOR_TEMPLATE_IDS,
     RECAP_TEMPLATE_ORDER,
     RECAP_TEMPLATES,
     _safe_filename_part,
@@ -116,6 +118,24 @@ _DIALOG_QSS = (
         background-color: #0B2E3E;
         color: #5EEAD4;
         border: 1px solid #0AC8B9;
+    }
+    QPushButton#RecapSeriesBtn {
+        background-color: #081828;
+        color: #A09B8C;
+        border: 1px solid #463714;
+        border-radius: 2px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: bold;
+    }
+    QPushButton#RecapSeriesBtn:hover {
+        border-color: #C8AA6E;
+        color: #F0E6D2;
+    }
+    QPushButton#RecapSeriesBtn:checked {
+        background-color: #16263A;
+        color: #F0E6D2;
+        border: 1px solid #C8AA6E;
     }
     QFrame#RecapPreviewFrame {
         background-color: #020912;
@@ -258,6 +278,7 @@ class RecapVisibilityEditorWidget(QFrame):
             ("show_stats", "终局属性面板"),
             ("show_combat_data", "战绩伤害数据"),
             ("show_match_meta", "场次元信息 (版本/时长)"),
+            ("show_percentile_badge", "同英雄分位微徽章"),
         )
         self.checkboxes: dict[str, QCheckBox] = {}
         for idx, (field_name, label_txt) in enumerate(defs):
@@ -336,6 +357,7 @@ class RecapVisibilityEditorWidget(QFrame):
             show_stats=self.checkboxes["show_stats"].isChecked(),
             show_combat_data=self.checkboxes["show_combat_data"].isChecked(),
             show_match_meta=self.checkboxes["show_match_meta"].isChecked(),
+            show_percentile_badge=self.checkboxes["show_percentile_badge"].isChecked(),
             player_name_override=self.player_id_edit.text().strip(),
             render_scale=3 if self.scale_3x_radio.isChecked() else 2,
         )
@@ -404,8 +426,9 @@ class RecapVisibilitySettingsDialog(QDialog):
         self.template_combo = QComboBox(self)
         for tid in RECAP_TEMPLATE_ORDER:
             spec = RECAP_TEMPLATES[tid]
+            series_tag = "高定" if tid in COLLECTOR_TEMPLATE_IDS else "经典"
             aspect = "9:16 竖屏" if spec.logical_height > spec.logical_width else "横屏"
-            self.template_combo.addItem(f"[{aspect}] {spec.short_label} · {spec.display_name}", tid)
+            self.template_combo.addItem(f"[{series_tag}·{aspect}] {spec.short_label} · {spec.display_name}", tid)
             if tid == self._template_id:
                 self.template_combo.setCurrentIndex(self.template_combo.count() - 1)
         tpl_row.addWidget(self.template_combo, 1)
@@ -476,6 +499,7 @@ class MatchRecapDialog(QDialog):
         self._card_width_override = card_width
         self._card_height_override = card_height
         self._template_id: str = normalize_recap_template(template)
+        self._active_series: str = "collector" if self._template_id in COLLECTOR_TEMPLATE_IDS else "classic"
         # Keep pure default visibility when omitted so Dialog(data).card_image == render_match_recap_image(data)
         self._visibility: RecapVisibilityOptions = (
             visibility if visibility is not None else RecapVisibilityOptions()
@@ -532,12 +556,50 @@ class MatchRecapDialog(QDialog):
         hdr_row.addWidget(hint_lbl)
         root.addLayout(hdr_row)
 
-        # Grouped 2-row 10-template bar + toggle buttons
+        # Grouped 18-template bar (series filter + horizontal row + 9:16 portrait row)
         tpl_bar = QFrame(self)
         tpl_bar.setObjectName("RecapTemplateBar")
         tb_v = QVBoxLayout(tpl_bar)
         tb_v.setContentsMargins(10, 6, 10, 6)
         tb_v.setSpacing(5)
+
+        row_series = QHBoxLayout()
+        row_series.setSpacing(6)
+        series_lbl = QLabel("风格系列", tpl_bar)
+        series_lbl.setFont(sans_font(11, bold=True))
+        series_lbl.setStyleSheet("color: #F0E6D2; background: transparent; border: none;")
+        row_series.addWidget(series_lbl)
+
+        self.collector_series_btn = QPushButton("✦ 高定典藏 (8)", tpl_bar)
+        self.collector_series_btn.setObjectName("RecapSeriesBtn")
+        self.collector_series_btn.setCheckable(True)
+        self.collector_series_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collector_series_btn.clicked.connect(lambda _c=False: self._set_series("collector"))
+        row_series.addWidget(self.collector_series_btn)
+
+        self.classic_series_btn = QPushButton("◈ 经典全息 (10)", tpl_bar)
+        self.classic_series_btn.setObjectName("RecapSeriesBtn")
+        self.classic_series_btn.setCheckable(True)
+        self.classic_series_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.classic_series_btn.clicked.connect(lambda _c=False: self._set_series("classic"))
+        row_series.addWidget(self.classic_series_btn)
+
+        row_series.addStretch(1)
+        self.custom_toggle_btn = QPushButton("⚙ 自定义显示", tpl_bar)
+        self.custom_toggle_btn.setObjectName("RecapPanelToggleBtn")
+        self.custom_toggle_btn.setCheckable(True)
+        self.custom_toggle_btn.setChecked(bool(open_custom_panel))
+        self.custom_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.custom_toggle_btn.clicked.connect(self._toggle_custom_panel)
+        row_series.addWidget(self.custom_toggle_btn)
+
+        self.history_toggle_btn = QPushButton(self._history_toggle_label(), tpl_bar)
+        self.history_toggle_btn.setObjectName("RecapPanelToggleBtn")
+        self.history_toggle_btn.setCheckable(True)
+        self.history_toggle_btn.setChecked(False)
+        self.history_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.history_toggle_btn.clicked.connect(self._toggle_history_panel)
+        row_series.addWidget(self.history_toggle_btn)
 
         row_land = QHBoxLayout()
         row_land.setSpacing(6)
@@ -570,30 +632,16 @@ class MatchRecapDialog(QDialog):
             self.template_buttons[tpl_id] = btn
 
         row_land.addStretch(1)
-        self.custom_toggle_btn = QPushButton("⚙ 自定义显示", tpl_bar)
-        self.custom_toggle_btn.setObjectName("RecapPanelToggleBtn")
-        self.custom_toggle_btn.setCheckable(True)
-        self.custom_toggle_btn.setChecked(bool(open_custom_panel))
-        self.custom_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.custom_toggle_btn.clicked.connect(self._toggle_custom_panel)
-        row_land.addWidget(self.custom_toggle_btn)
-
-        self.history_toggle_btn = QPushButton(self._history_toggle_label(), tpl_bar)
-        self.history_toggle_btn.setObjectName("RecapPanelToggleBtn")
-        self.history_toggle_btn.setCheckable(True)
-        self.history_toggle_btn.setChecked(False)
-        self.history_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.history_toggle_btn.clicked.connect(self._toggle_history_panel)
-        row_land.addWidget(self.history_toggle_btn)
-
         row_port.addStretch(1)
         self.template_size_label = QLabel("", tpl_bar)
         self.template_size_label.setFont(mono_font(10, bold=False, letter_spacing=0.6))
         self.template_size_label.setStyleSheet("color: #94A3B8; background: transparent; border: none;")
         row_port.addWidget(self.template_size_label)
 
+        tb_v.addLayout(row_series)
         tb_v.addLayout(row_land)
         tb_v.addLayout(row_port)
+        self._sync_series_buttons()
         root.addWidget(tpl_bar)
 
         # Collapsible Custom Visibility Panel
@@ -670,7 +718,7 @@ class MatchRecapDialog(QDialog):
 
         # Optional post-match outer nudge strip (outside exported PNG image)
         self.core_nudge_bar: QFrame | None = None
-        if lifecycle_state is not None and not snoozed:
+        if lifecycle_state is not None and not snoozed and not PAYMENT_AND_REG_SUSPENDED:
             from hex_helper.ui.hex_seal_overlay import CoreEnergyState
 
             nudge_txt = ""
@@ -992,11 +1040,32 @@ class MatchRecapDialog(QDialog):
         if emit_change and self._on_visibility_changed is not None:
             self._on_visibility_changed(options)
 
+    def _sync_series_buttons(self) -> None:
+        is_collector = self._active_series == "collector"
+        if hasattr(self, "collector_series_btn"):
+            prev_c = self.collector_series_btn.blockSignals(True)
+            self.collector_series_btn.setChecked(is_collector)
+            self.collector_series_btn.blockSignals(prev_c)
+        if hasattr(self, "classic_series_btn"):
+            prev_k = self.classic_series_btn.blockSignals(True)
+            self.classic_series_btn.setChecked(not is_collector)
+            self.classic_series_btn.blockSignals(prev_k)
+        if hasattr(self, "template_buttons"):
+            for tid, btn in self.template_buttons.items():
+                btn.setVisible((tid in COLLECTOR_TEMPLATE_IDS) == is_collector)
+
+    def _set_series(self, series: str) -> None:
+        self._active_series = "collector" if series == "collector" else "classic"
+        self._sync_series_buttons()
+        self.adjustSize()
+
     def set_template(self, template_id: str, *, emit_change: bool = True) -> None:
         """Switch the active recap card template in-place and re-render the preview."""
         norm = normalize_recap_template(template_id)
         changed = norm != self._template_id
         self._template_id = norm
+        self._active_series = "collector" if norm in COLLECTOR_TEMPLATE_IDS else "classic"
+        self._sync_series_buttons()
         self._rerender_card()
         if emit_change and changed and self._on_template_changed is not None:
             self._on_template_changed(norm)

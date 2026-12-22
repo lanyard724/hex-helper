@@ -84,6 +84,12 @@ def _make_special_store(tmp_path: Path) -> DataStore:
         "4011": ItemStaticInfo("4011", "花晓之剑", 2500, ("Health", "SpellDamage", "OnHit"), {"FlatMagicDamageMod": 45, "FlatHPPoolMod": 200}, "", "complete_equipment"),
         "6655": ItemStaticInfo("6655", "卢登的回声", 2750, ("SpellDamage", "Mana"), {"FlatMagicDamageMod": 100, "FlatMPPoolMod": 600}, "", "complete_equipment"),
         "4645": ItemStaticInfo("4645", "影焰", 3200, ("SpellDamage",), {"FlatMagicDamageMod": 110}, "", "complete_equipment"),
+        "3084": ItemStaticInfo("3084", "心之钢", 3000, ("Health", "HealthRegen"), {"FlatHPPoolMod": 900}, "", "complete_equipment"),
+        "2526": ItemStaticInfo("2526", "耳语头环", 2250, ("Health", "Mana", "ManaRegen"), {"FlatHPPoolMod": 200, "FlatMPPoolMod": 300, "FlatMagicDamageMod": 30}, "", "complete_equipment"),
+        "3107": ItemStaticInfo("3107", "救赎", 2300, ("SpellDamage", "ManaRegen", "AbilityHaste"), {"FlatMagicDamageMod": 30}, "", "complete_equipment"),
+        "6697": ItemStaticInfo("6697", "狂妄", 2950, ("Damage", "ArmorPenetration"), {"FlatPhysicalDamageMod": 55}, "", "complete_equipment"),
+        "6696": ItemStaticInfo("6696", "公理圆弧", 3000, ("Damage", "ArmorPenetration", "AbilityHaste"), {"FlatPhysicalDamageMod": 55}, "", "complete_equipment"),
+        "8010": ItemStaticInfo("8010", "放血者的诅咒", 2900, ("Health", "SpellDamage", "MagicPenetration"), {"FlatHPPoolMod": 400, "FlatMagicDamageMod": 65}, "", "complete_equipment"),
     }
     ds_dir = tmp_path / "ds_special"
     ds_dir.mkdir()
@@ -91,6 +97,10 @@ def _make_special_store(tmp_path: Path) -> DataStore:
         json.dumps({
             "99": {"name": "拉克丝", "title": "光辉女郎", "games": 50000, "wins": 25000, "win_rate": 0.50, "pick_rate": 0.04, "rank": 50},
             "222": {"name": "金克丝", "title": "暴走萝莉", "games": 50000, "wins": 25000, "win_rate": 0.50, "pick_rate": 0.04, "rank": 50},
+            "154": {"name": "扎克", "title": "生化魔人", "games": 50000, "wins": 25000, "win_rate": 0.50, "pick_rate": 0.03, "rank": 40},
+            "36": {"name": "蒙多医生", "title": "祖安狂人", "games": 50000, "wins": 25500, "win_rate": 0.51, "pick_rate": 0.04, "rank": 25},
+            "350": {"name": "悠米", "title": "魔法猫咪", "games": 50000, "wins": 26500, "win_rate": 0.53, "pick_rate": 0.04, "rank": 20},
+            "555": {"name": "派克", "title": "血港鬼影", "games": 50000, "wins": 24000, "win_rate": 0.48, "pick_rate": 0.04, "rank": 60},
         }),
         encoding="utf-8",
     )
@@ -105,11 +115,18 @@ def _make_special_store(tmp_path: Path) -> DataStore:
         }),
         encoding="utf-8",
     )
-    (ds_dir / "hero_augments.json").write_text(json.dumps({"99": {}, "222": {}}), encoding="utf-8")
+    (ds_dir / "hero_augments.json").write_text(
+        json.dumps({"99": {}, "222": {}, "154": {}, "36": {}, "350": {}, "555": {}}),
+        encoding="utf-8",
+    )
     (ds_dir / "core_builds.json").write_text(
         json.dumps({
             "99": [{"items": ["6655", "4645"], "ordered": True, "games": 10000, "wins": 5000, "win": 0.50, "pick": 0.2}],
             "222": [{"items": ["3085", "6672"], "ordered": True, "games": 10000, "wins": 5000, "win": 0.50, "pick": 0.2}],
+            "154": [{"items": ["3084", "3065", "3083"], "ordered": True, "games": 10000, "wins": 5400, "win": 0.54, "pick": 0.2}],
+            "36": [{"items": ["3084", "3083", "3065"], "ordered": True, "games": 10000, "wins": 5400, "win": 0.54, "pick": 0.2}],
+            "350": [{"items": ["6617", "2526"], "ordered": True, "games": 10000, "wins": 5400, "win": 0.54, "pick": 0.2}],
+            "555": [{"items": ["6697", "6696"], "ordered": True, "games": 10000, "wins": 4900, "win": 0.49, "pick": 0.2}],
         }),
         encoding="utf-8",
     )
@@ -117,6 +134,26 @@ def _make_special_store(tmp_path: Path) -> DataStore:
         json.dumps({
             "99": {"6655": {"games": 10000, "wins": 5000, "win_rate": 0.50, "low_sample": False}},
             "222": {"3085": {"games": 10000, "wins": 5000, "win_rate": 0.50, "low_sample": False}},
+            "154": {
+                "3084": {"games": 20000, "wins": 10800, "win_rate": 0.54, "low_sample": False},
+                "3065": {"games": 16000, "wins": 8800, "win_rate": 0.55, "low_sample": False},
+                "3083": {"games": 14000, "wins": 7560, "win_rate": 0.54, "low_sample": False},
+            },
+            "36": {
+                "3084": {"games": 22000, "wins": 11660, "win_rate": 0.53, "low_sample": False},
+                "3083": {"games": 18000, "wins": 9720, "win_rate": 0.54, "low_sample": False},
+                "3065": {"games": 12000, "wins": 6480, "win_rate": 0.54, "low_sample": False},
+            },
+            "350": {
+                "6617": {"games": 25000, "wins": 14000, "win_rate": 0.56, "low_sample": False},
+                "2526": {"games": 22000, "wins": 12100, "win_rate": 0.55, "low_sample": False},
+                "3065": {"games": 2000, "wins": 1060, "win_rate": 0.53, "low_sample": False},
+                "3083": {"games": 3000, "wins": 1590, "win_rate": 0.53, "low_sample": False},
+            },
+            "555": {
+                "6697": {"games": 25000, "wins": 12500, "win_rate": 0.50, "low_sample": False},
+                "6696": {"games": 20000, "wins": 9800, "win_rate": 0.49, "low_sample": False},
+            },
         }),
         encoding="utf-8",
     )
@@ -129,28 +166,50 @@ def test_special_augments_drive_exact_archetype_builds(tmp_path: Path):
     store = _make_special_store(tmp_path)
     enemies = [PlayerLiveInfo("e1", "艾克", "Ekko", "CHAOS", False, 6, 1, 1, 1, ())]
 
-    # 1. 迷人蝴蝶 (3163) on Lux -> Moonstone Renewer (6617) jumps to #1!
-    _, recs_bf = optimize_next_items(store, "99", (), 2200.0, ["3163"], [], enemies, limit=4)
+    # 1. 迷人蝴蝶 (3163) on SUPPORT Yuumi (350) -> Moonstone Renewer (6617) jumps to #1 (no 4011); AD Pyke (555) not forced 6617
+    _, recs_bf = optimize_next_items(store, "350", (), 2200.0, ["3163"], [], enemies, limit=4)
     assert recs_bf[0].item_id == "6617"
+    assert "4011" not in [r.item_id for r in recs_bf]
+    _, recs_bf_pyke = optimize_next_items(store, "555", (), 2200.0, ["3163"], [], enemies, limit=4)
+    assert "6617" not in [r.item_id for r in recs_bf_pyke]
 
-    # 2. 死亡之环 (1015) on Lux -> Spirit Visage (3065) bypasses pure-tank filter and jumps to #1!
-    _, recs_cod = optimize_next_items(store, "99", (), 2700.0, ["1015"], [], enemies, limit=4)
-    assert recs_cod[0].item_id == "3065"
-    assert "3083" in [r.item_id for r in recs_cod]
+    # 2. 死亡之环 (1015) on self-heal/tank frontliners (154 Zac / 36 Mundo) & Yuumi (350) -> 3065/3083 active!
+    for heal_hid in ("154", "36"):
+        _, recs_cod = optimize_next_items(store, heal_hid, (), 2700.0, ["1015"], [], enemies, limit=4)
+        assert recs_cod[0].item_id == "3065"
+        assert "3083" in [r.item_id for r in recs_cod]
+    _, recs_yuumi = optimize_next_items(store, "350", (), 2700.0, ["1015"], [], enemies, limit=4)
+    assert recs_yuumi[0].item_id == "6617"
+    _, recs_yuumi_tk = optimize_next_items(
+        store, "350", (), 2900.0, ["1015"], [], enemies, limit=4, preferred_profile="TANK"
+    )
+    assert recs_yuumi_tk[0].item_id == "8010"
+    _, recs_yuumi_tk_2 = optimize_next_items(
+        store, "350", ("8010", "3065"), 3100.0, ["1015"], [], enemies, limit=4, preferred_profile="TANK"
+    )
+    assert recs_yuumi_tk_2[0].item_id == "3083"
 
-    # 3. 装甲冲击 (3049) -> Armor items (3110 / 3075) jump into top recommendations!
-    _, recs_arm = optimize_next_items(store, "99", (), 2500.0, ["3049"], [], enemies, limit=4)
+    # Negative: 死亡之环 (1015) on squishy Lux (99) & zero-bonus-HP Pyke (555) is downgraded (no 3065/3083/3084/6617/3107)
+    for bad_hid in ("99", "555"):
+        _, recs_bad = optimize_next_items(store, bad_hid, (), 2700.0, ["1015"], [], enemies, limit=4)
+        assert not ({r.item_id for r in recs_bad} & {"3065", "3083", "3084", "6617", "3107"})
+
+    # 3. 装甲冲击 (3049) on TANK (36 Mundo) -> Armor items (3110 / 3075) enter top picks; AP Lux (99) not hijacked to tank
+    _, recs_arm = optimize_next_items(store, "36", (), 2500.0, ["3049"], [], enemies, limit=4)
     assert any(r.item_id in ("3110", "3075") for r in recs_arm[:2])
+    _, recs_arm_lux = optimize_next_items(store, "99", (), 2500.0, ["3049"], [], enemies, limit=4)
+    assert recs_arm_lux[0].item_id not in ("3110", "3075")
 
-    # 4. 嗡嗡怪兽 (3058) on Jinx -> boosts high-AD Ravenous/BT and penalizes zero-AD Hurricane (3085)!
+    # 4. 嗡嗡怪兽 (3058) on Jinx -> non-transformative, does NOT hijack into pure AD 3074/3072 or penalize AS items
     _, recs_buzz = optimize_next_items(store, "222", (), 3400.0, ["3058"], [], enemies, limit=4)
     buzz_ids = [r.item_id for r in recs_buzz]
-    assert recs_buzz[0].item_id in ("3074", "3072")
-    assert buzz_ids.index(recs_buzz[0].item_id) < (buzz_ids.index("3085") if "3085" in buzz_ids else 99)
+    assert recs_buzz[0].item_id not in ("3074", "3072")
+    assert "3085" in buzz_ids[:2]
 
-    # 5. 小蜜蜂！！！ (3086) on Lux -> Nashor's Tooth (3115) enters top picks!
+    # 5. 小蜜蜂！！！ (3086) on AP Lux -> keeps AP core (6655/4645) without forcing off-profile 3153/6672
     _, recs_bee = optimize_next_items(store, "99", (), 2900.0, ["3086"], [], enemies, limit=4)
-    assert "3115" in [r.item_id for r in recs_bee[:2]]
+    assert recs_bee[0].item_id in ("6655", "4645")
+    assert not ({r.item_id for r in recs_bee} & {"3153", "6672"})
 
     # 6. 升级：花晓之剑 (1379) -> Sword of Blossoming Dawn (4011) locks #1!
     _, recs_sword = optimize_next_items(store, "99", (), 2500.0, ["1379"], [], enemies, limit=4)
@@ -218,10 +277,14 @@ def test_mundo_heartsteel_beats_niche_survivorship_outliers_and_77_prefix_normal
     ]
     _, recs = optimize_next_items(store, "36", (), 1400.0, [], [], enemies, limit=4)
     ids = [r.item_id for r in recs]
-    # v1.56: Positive-WR mainstream Mundo items (3083 + 3065) outrank negative-WR 3084 (-0.74%) while still beating niche 2525/3109
-    assert ids[0] in ("3083", "3065")
-    assert "3083" in ids[:3] and "3065" in ids[:3]
-    assert "3109" not in ids[:3] and "2525" not in ids[:2]
+    # DL-11: At 0 complete items naked 3083 (<2000 bonus HP) must not take #1; positive-WR 3065 leads over niche 3109
+    assert ids[0] == "3065"
+    assert "3083" != ids[0] and "3109" not in ids[:3]
+    # Once Heartsteel (3084) is owned, 3083 activates cleanly and both 3083 + 3065 outrank niche survivorship outliers 2525/3109
+    _, recs_slot2 = optimize_next_items(store, "36", ("3084",), 3300.0, [], [], enemies, limit=4)
+    ids_slot2 = [r.item_id for r in recs_slot2]
+    assert set(ids_slot2[:2]) == {"3083", "3065"}
+    assert "3109" not in ids_slot2[:3] and "2525" not in ids_slot2[:2]
 
 
 def test_six_digit_item_recs_and_core_build_off_profile_exemption(tmp_path: Path):

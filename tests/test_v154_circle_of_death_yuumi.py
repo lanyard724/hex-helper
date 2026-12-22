@@ -20,16 +20,38 @@ from hex_helper.data.special_builds import get_special_augment_db
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
 from hex_helper.game.models import PlayerLiveInfo
-from hex_helper.scoring.matchup_optimizer import optimize_next_items
+from hex_helper.scoring.matchup_optimizer import build_next_buy_plan, optimize_next_items
 
 LIVE_CACHE_ROOT = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\Administrator\AppData\Local")) / "HexHelper" / "cache"
 LIVE_1623_NORMAL = LIVE_CACHE_ROOT / "datasets" / "16.23" / "normal"
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "src" / "hex_helper" / "assets"
+BUNDLED_SEED_ROOT = Path(__file__).resolve().parent.parent / "build" / "bundled_seed"
+BUNDLED_1623_NORMAL = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "normal"
 
 
 def _write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_bundled_1623_store() -> DataStore:
+    assert BUNDLED_1623_NORMAL.is_dir()
+    assert (BUNDLED_SEED_ROOT / "static" / "ddragon_items.json").is_file()
+    static = StaticAssetsManager(BUNDLED_SEED_ROOT, fetcher=lambda _u: b"{}")
+    static.load_cached()
+    store = DataStore(static)
+    store.load_from_dir(
+        DatasetDescriptor(
+            patch="16.23",
+            mode="normal",
+            mode_label="常规",
+            path="patches/16.23/normal",
+            snapshot_at="bundled",
+            bands=False,
+        ),
+        BUNDLED_1623_NORMAL,
+    )
+    return store
 
 
 def _load_live_1623_store() -> DataStore:
@@ -232,3 +254,129 @@ def test_live_1623_yuumi_augment_pool_and_recommendations() -> None:
         ids = {r.item_id for r in recs}
         assert "6610" not in ids
         assert "3146" not in ids
+
+
+def test_yuumi_1015_tank_3slot_warmog_order_bundled_seed() -> None:
+    store = _load_bundled_1623_store()
+    thr, recs = optimize_next_items(
+        store, "350", (), 3500.0, ["1015"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs[0].item_id == "8010"
+    plan = build_next_buy_plan(
+        store,
+        "350",
+        (),
+        3500.0,
+        recs,
+        threat=thr,
+        selected_augments=["1015"],
+        preferred_profile="TANK",
+    )
+    assert plan is not None
+    assert plan.remaining_build_ids[:3] == ("8010", "3065", "3083")
+
+    _, recs_after_8010 = optimize_next_items(
+        store, "350", ("8010",), 3500.0, ["1015"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_after_8010[0].item_id == "3065"
+
+    _, recs_after_3065 = optimize_next_items(
+        store, "350", ("3065",), 3500.0, ["1015"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_after_3065[0].item_id == "8010"
+
+    _, recs_before_3083 = optimize_next_items(
+        store, "350", ("8010", "3065"), 3500.0, ["1015"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_before_3083[0].item_id == "3083"
+
+
+def test_yuumi_1015_plus_3149_match00088_resists_enchanter_hijack() -> None:
+    store = _load_bundled_1623_store()
+
+    _, recs_0 = optimize_next_items(
+        store, "350", (), 3500.0, ["1015", "3149"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_0[0].item_id == "8010"
+    assert recs_0[0].item_id not in ("6617", "6621", "3107", "3504")
+
+    _, recs_8010 = optimize_next_items(
+        store, "350", ("8010",), 3500.0, ["1015", "3149"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_8010[0].item_id == "3065"
+
+    _, recs_3065 = optimize_next_items(
+        store, "350", ("3065",), 3500.0, ["1015", "3149"], (), (), limit=6, preferred_profile="TANK"
+    )
+    assert recs_3065[0].item_id == "8010"
+
+    _, recs_2 = optimize_next_items(
+        store,
+        "350",
+        ("8010", "3065"),
+        3500.0,
+        ["1015", "3149"],
+        (),
+        (),
+        limit=6,
+        preferred_profile="TANK",
+    )
+    assert recs_2[0].item_id == "3083"
+
+    _, recs_3 = optimize_next_items(
+        store,
+        "350",
+        ("8010", "3065", "3083"),
+        3500.0,
+        ["1015", "3149"],
+        (),
+        (),
+        limit=6,
+        preferred_profile="TANK",
+    )
+    assert recs_3[0].item_id in ("4645", "8020", "4633", "3135")
+    assert recs_3[0].item_id not in ("6617", "6621", "3107", "3504", "6616")
+
+
+def test_yuumi_1015_plus_3149_default_enchanter_path_preserved() -> None:
+    store = _load_bundled_1623_store()
+    _, recs = optimize_next_items(
+        store, "350", (), 3500.0, ["1015", "3149"], (), (), limit=6, preferred_profile=""
+    )
+    top2 = [r.item_id for r in recs[:2]]
+    assert any(x in top2 for x in ("6617", "2526"))
+
+
+@pytest.mark.parametrize("augs", (["1015"], ["1015", "3149"]))
+@pytest.mark.parametrize("pref", ("TANK", ""))
+def test_yuumi_1015_stage2_and_stage3_enforces_2000_hp_and_resists_3149(
+    augs: list[str],
+    pref: str,
+) -> None:
+    store = _load_bundled_1623_store()
+
+    # Warmog only -> push 400-HP multiplier pieces (3065/8010), never 2526/6617 or 350-HP pieces
+    _, recs_3083 = optimize_next_items(
+        store, "350", ("3083",), 3500.0, augs, (), (), limit=6, preferred_profile=pref
+    )
+    assert recs_3083[0].item_id in ("3065", "8010")
+    assert recs_3083[0].item_id not in ("2526", "6617", "4633", "8020")
+
+    # 3065 + Warmog (1568 bonus HP, needs 386 raw HP) -> 8010 (400 HP -> 2016 >= 2000) beats 4633/8020/2526/6617
+    _, recs_3065_3083 = optimize_next_items(
+        store, "350", ("3065", "3083"), 3500.0, augs, (), (), limit=6, preferred_profile=pref
+    )
+    assert recs_3065_3083[0].item_id == "8010"
+
+    # 8010 + Warmog (1568 bonus HP, needs 386 raw HP) -> 3065 (400 HP -> 2016 >= 2000) beats 2526/6617/4633/8020
+    _, recs_8010_3083 = optimize_next_items(
+        store, "350", ("8010", "3083"), 3500.0, augs, (), (), limit=6, preferred_profile=pref
+    )
+    assert recs_8010_3083[0].item_id == "3065"
+
+    # Stage 3 lit Warmog (8010 + 3065 + 3083 = 2016 >= 2000) -> magic amp item, no enchanter hijack even with 3149 & pref=""
+    _, recs_lit = optimize_next_items(
+        store, "350", ("8010", "3065", "3083"), 3500.0, augs, (), (), limit=6, preferred_profile=pref
+    )
+    assert recs_lit[0].item_id in ("4645", "8020", "4633", "3135")
+    assert recs_lit[0].item_id not in ("6617", "2526", "6621", "3107", "3504", "6616")

@@ -36,7 +36,7 @@ LIVE_1623_NORMAL = Path(
         r"C:\Users\Administrator\AppData\Local\HexHelper\cache\datasets\16.23\normal",
     )
 )
-LIVE_1622_NORMAL = Path(r"z:\antigravity\scratch\opgg_aram_mayhem_audit\aramhex_16_22_normal")
+LIVE_1622_NORMAL = Path(__file__).resolve().parents[1] / "build" / "bundled_seed" / "datasets" / "16.24" / "normal"
 
 
 def _qt_app() -> QApplication:
@@ -363,9 +363,8 @@ def test_edge_drawer_next_augment_goal_capsule_lifecycle_and_zero_resize_churn(t
 
     # Empty/absent next_augment_goal stays hidden (zero wasted space)
     assert drawer.next_aug_goal_lbl.isHidden() is True
-    h_without_goal = drawer.height()
 
-    # Advice carrying next_augment_goal displays capsule directly beneath buy_now_lbl
+    # Baseline with coach advice & empty next_augment_goal
     advice_dict = {
         "request_id": "req-p07-1",
         "next_items": [{"item_id": "3033", "name": "凡性的提醒", "priority": "下件必出", "reason": "敌双坦高回血"}],
@@ -373,16 +372,21 @@ def test_edge_drawer_next_augment_goal_capsule_lifecycle_and_zero_resize_churn(t
         "build_path": ["凡性的提醒"],
         "tactical_summary": "打敌双坦先补破甲重伤",
     }
-    adv = CoachAdvicePayload.from_dict(advice_dict)
-    setattr(adv, "next_augment_goal", "追灵魂虹吸/双刀流打敌双坦")
+    adv_empty = CoachAdvicePayload.from_dict(advice_dict)
+    drawer.set_coach_advice(adv_empty, allow_auto_expand=False)
+    app.processEvents()
+    h_without_goal = drawer.height()
+    card_h_without_goal = drawer.next_buy_card.height()
+
+    # Advice carrying next_augment_goal keeps capsule hidden in midgame build drawer (no layout expansion)
+    adv = CoachAdvicePayload.from_dict({**advice_dict, "request_id": "req-p07-2", "next_augment_goal": "追灵魂虹吸/双刀流打敌双坦"})
     drawer.set_coach_advice(adv, allow_auto_expand=False)
     app.processEvents()
 
-    assert drawer.next_aug_goal_lbl.isHidden() is False
-    assert drawer.next_aug_goal_lbl.text() == "下轮海克斯：追灵魂虹吸/双刀流打敌双坦"
-    nb_lay = drawer.next_buy_card.layout()
-    assert nb_lay.indexOf(drawer.next_aug_goal_lbl) == nb_lay.indexOf(drawer.buy_now_lbl) + 1
-    assert drawer.height() >= h_without_goal
+    assert drawer.next_aug_goal_lbl.isHidden() is True
+    assert drawer.next_aug_goal_lbl.text() == ""
+    assert drawer.next_buy_card.height() == card_h_without_goal
+    assert drawer.height() == h_without_goal
 
     # 1Hz ticks with unchanged state trigger ZERO resizes
     rc = _ResizeCounter()

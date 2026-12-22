@@ -354,11 +354,11 @@ def test_task_b_taric_tank_support_profile_and_3059_override(tmp_path: Path) -> 
     assert cls_prof in ("TANK", "SUPPORT") and cls_prof != "AP"
     assert uni_prof in ("TANK", "SUPPORT") and uni_prof != "AP"
 
-    # 3059 没法力，没问题 on TANK overrides force_items to ("3119",) and preserves TANK profile
+    # 3059 没法力，没问题 on TANK unbinds forced 3003/3119 while keeping TANK profile intact
     sp_tank = get_special_augment_db().resolve_for_hero(store, "3059", "44", profile="TANK")
     assert sp_tank is not None
-    assert sp_tank.force_items == ("3119",)
-    assert sp_tank.shifts_profile == "TANK"
+    assert sp_tank.force_items == ()
+    assert sp_tank.shifts_profile == ""
 
     enemies = [PlayerLiveInfo("e1", "金克丝", "Jinx", "CHAOS", False, 11, 3, 2, 4, ("3031",))]
     _, recs = optimize_next_items(
@@ -373,7 +373,6 @@ def test_task_b_taric_tank_support_profile_and_3059_override(tmp_path: Path) -> 
         preferred_profile="TANK",
     )
     rec_ids = [r.item_id for r in recs]
-    assert rec_ids[0] == "3119"
     assert "3003" not in rec_ids
     assert infer_unified_hero_profile("44", store, my_items=("3084", "2502"), selected_augments=("3059",), preferred_profile="TANK") == "TANK"
 
@@ -507,7 +506,7 @@ def test_task_d_6_slot_buy_now_and_discounted_top_items_payload(tmp_path: Path) 
     my_bag = ("1052", "3113")  # 400 + 850 = 1250G credit toward 3100 (and 400G toward 3115)
     payload = app._build_local_engine_top_items_payload(my_bag, 650.0, "AP")
     assert len(payload) == 3
-    assert payload[0]["effective_cost"] == 2050
+    assert payload[0]["effective_cost"] == 2500  # 2900 - 400 live credit (not stale cached plan.effective_cost=2050)
     assert payload[1]["item_id"] == "3100"
     assert payload[1]["effective_cost"] == 1650  # 2900 - 400 - 850
     assert payload[1]["buy_now_hint"] != ""

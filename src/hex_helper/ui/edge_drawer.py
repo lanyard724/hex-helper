@@ -34,7 +34,7 @@ from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exc
 from hex_helper.data.provider import AugmentInfo, DatasetDescriptor
 from hex_helper.data.special_builds import get_special_augment_db
 from hex_helper.data.store import DataStore
-from hex_helper.edition import is_commercial_edition
+from hex_helper.edition import PAYMENT_AND_REG_SUSPENDED, is_commercial_edition
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items
@@ -47,9 +47,16 @@ from hex_helper.scoring.matchup_optimizer import (
     NextBuyPlan,
     analyze_inventory_slots,
     compute_item_buy_now,
+    compute_late_item_decay,
+)
+from hex_helper.scoring.threat_analyzer import (
+    SLOT1_COMPLETE_GW_IDS,
+    next_gw_override,
+    normalize_gw_override,
 )
 from hex_helper.ui.account_dialogs import format_balance_match_friendly
-from hex_helper.ui.data_band_status import resolve_drawer_band_notice
+from hex_helper.ui.data_band_status import resolve_drawer_band_notice, resolve_hero_high_band_badge
+from hex_helper.ui.fuzzy_dropdown import FuzzyCandidateList
 from hex_helper.ui.hex_seal_overlay import (
     CoreEnergyState,
     CoreLifecycleSnapshot,
@@ -208,6 +215,33 @@ def _swap_field(swap_obj: Any, keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _compute_swap_refund_and_net(
+    store: Any,
+    raw_sell_id: str,
+    buy_id: str,
+    my_items: Sequence[str] | tuple[str, ...],
+    my_gold: float,
+) -> tuple[str, int, int, int] | None:
+    """Compute (sell_display_name, refund_70pct, net_cost, net_gap) for an owned sell->buy swap."""
+    if not raw_sell_id or not buy_id or store is None:
+        return None
+    sell_id = normalize_item_id(raw_sell_id)
+    if not sell_id or not item_is_owned(sell_id, my_items):
+        return None
+    sinfo = store.get_item_info(sell_id)
+    tinfo = store.get_item_info(buy_id)
+    if sinfo.gold <= 0 or tinfo.gold <= 0:
+        return None
+    sell_name = store.display_item_name(sell_id, sinfo.name)
+    refund = int(round(sinfo.gold * 0.70))
+    kept_items = [x for x in my_items if normalize_item_id(x) != sell_id]
+    kept_eff = compute_item_buy_now(store, buy_id, kept_items, my_gold)[0]
+    target_price = kept_eff if kept_eff > 0 else int(tinfo.gold)
+    net_cost = max(0, target_price - refund)
+    net_gap = max(0, net_cost - int(my_gold))
+    return sell_name, refund, net_cost, net_gap
+
+
 def _format_matching_swap_text(
     store: Any,
     find_id_fn: Callable[[str], str],
@@ -282,6 +316,7 @@ class EdgeBuildDrawer(QWidget):
         on_switch_dataset: Callable[[str, str, str], None] | None = None,
         on_manual_hero: Callable[[str], None] | None = None,
         on_select_archetype: Callable[[str], None] | None = None,
+        on_cycle_gw_override: Callable[[str], None] | None = None,
         on_pos_changed: Callable[[list[int]], None] | None = None,
         on_size_changed: Callable[[list[int] | None], None] | None = None,
         on_scale_changed: Callable[[float | None], None] | None = None,
@@ -316,6 +351,7 @@ class EdgeBuildDrawer(QWidget):
         self._on_switch_dataset = on_switch_dataset
         self._on_manual_hero = on_manual_hero
         self._on_select_archetype = on_select_archetype
+        self._on_cycle_gw_override = on_cycle_gw_override
         self._on_pos_changed = on_pos_changed
         self._on_size_changed = on_size_changed
         self._on_scale_changed = on_scale_changed
@@ -345,6 +381,7 @@ class EdgeBuildDrawer(QWidget):
         self._lifecycle: CoreLifecycleSnapshot | None = None
         self._peephole_hint: str = ""
         self._is_player_dead: bool = False
+        self._last_user_collapse_mono: float = 0.0
         self._match_game_time_s: float = 0.0
         self._opening_brief_seal_dismissed: bool = False
         self._opening_brief_seal_dismissed_count: int = 0
@@ -393,6 +430,7 @@ class EdgeBuildDrawer(QWidget):
         self._archetype_options: list[tuple[str, str]] = []
         self._archetype_active_profile: str = ""
         self._archetype_is_manual: bool = False
+        self._gw_override_mode: str = "auto"
         self._last_archetype_sig: tuple[Any, ...] | None = None
         self._coach_balance_color: str = "#FDE68A"
         self._cutoff_banner_color: str = "#E2D9C5"
@@ -434,6 +472,7 @@ class EdgeBuildDrawer(QWidget):
         self._picker_active = False
 
         self._hero_id: str | None = None
+        self._my_level: int = 1
         self._selected_augments: list[str] = []
         self._recent_offered: list[AugmentInfo] = []
         self._recent_auto_committed_id: str = ""
@@ -470,6 +509,7 @@ class EdgeBuildDrawer(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -484,7 +524,7 @@ class EdgeBuildDrawer(QWidget):
         self.pill.setObjectName("PanelRoot")
         self.pill.setFixedWidth(self.COLLAPSED_W)
         self.pill.setMinimumHeight(self.COLLAPSED_MIN_H)
-        self.pill.setToolTip("双击或点「展」展开 · 按住拖动位置 · 点 × 隐藏 · 右键更多选项")
+        self.pill.setToolTip("双击或点「展」展开 · 按住拖动位置 · 点 × 隐藏 · 顶部 ⋯ 菜单")
         pill_lay = QVBoxLayout(self.pill)
         pill_lay.setContentsMargins(4, 4, 4, 6)
         pill_lay.setSpacing(3)
@@ -499,7 +539,7 @@ class EdgeBuildDrawer(QWidget):
         self.pill_close_btn.clicked.connect(self._close_by_user)
 
         self.pill_item_ring = HextechGoldRingIcon(size=36)
-        self.pill_item_ring.setToolTip("下一件目标装备与金币进度（绿环=可直买）")
+        self.pill_item_ring.setToolTip("下一件目标装备与金币进度（绿环=钱够合成）")
 
         self.pill_gold_lbl = QLabel("待机")
         self.pill_gold_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -592,6 +632,14 @@ class EdgeBuildDrawer(QWidget):
             "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
         )
         self.settings_menu_btn.clicked.connect(self._toggle_tools_row)
+        self.window_menu_btn = QPushButton("⋯")
+        self.window_menu_btn.setFixedSize(20, 20)
+        self.window_menu_btn.setToolTip("窗口选项与录屏显隐菜单")
+        self.window_menu_btn.setStyleSheet(
+            "QPushButton { padding: 0px; font-size: 13px; color: #C8AA6E; background: transparent; border: none; border-radius: 2px; }"
+            "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
+        )
+        self.window_menu_btn.clicked.connect(self._open_window_menu)
         self.close_btn = QPushButton("×")
         self.close_btn.setFixedSize(20, 20)
         self.close_btn.setToolTip("隐藏悬浮窗（按 F3 重开）")
@@ -609,6 +657,7 @@ class EdgeBuildDrawer(QWidget):
         hdr.addWidget(self.coach_btn)
         hdr.addWidget(self.collapse_btn)
         hdr.addWidget(self.settings_menu_btn)
+        hdr.addWidget(self.window_menu_btn)
         hdr.addWidget(self.close_btn)
         panel_lay.addLayout(hdr)
 
@@ -638,13 +687,14 @@ class EdgeBuildDrawer(QWidget):
         self.warn_lbl.hide()
         body_lay.addWidget(self.warn_lbl)
 
-        self.band_fallback_lbl = QLabel("")
-        self.band_fallback_lbl.setWordWrap(True)
-        self.band_fallback_lbl.setStyleSheet(
+        self._band_fallback_default_css = (
             "background-color: rgba(54, 38, 10, 224); color: #FDE68A; "
             "border: 1px solid #C89B3C; border-left: 2px solid #FDE68A; border-radius: 2px; "
             "padding: 3px 6px; font-size: 10px; font-weight: bold;"
         )
+        self.band_fallback_lbl = QLabel("")
+        self.band_fallback_lbl.setWordWrap(True)
+        self.band_fallback_lbl.setStyleSheet(self._band_fallback_default_css)
         self.band_fallback_lbl.hide()
         body_lay.addWidget(self.band_fallback_lbl)
 
@@ -925,6 +975,17 @@ class EdgeBuildDrawer(QWidget):
         self.next_aug_goal_lbl.hide()
         nb_lay.addWidget(self.next_aug_goal_lbl)
 
+        self.early_gw_hint_lbl = QLabel("")
+        self.early_gw_hint_lbl.setWordWrap(True)
+        self.early_gw_hint_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.early_gw_hint_lbl.setStyleSheet(
+            "background-color: rgba(6, 36, 48, 224); border: 1px solid #0AC8B9; "
+            "border-left: 3px solid #0AC8B9; border-radius: 2px; padding: 3px 7px; "
+            "color: #A5F3FC; font-size: 10px; font-weight: bold;"
+        )
+        self.early_gw_hint_lbl.hide()
+        nb_lay.addWidget(self.early_gw_hint_lbl)
+
         # Compact tactical micro-bar: counter Tier-2 boots tag + top enemy threat KDA/spells
         self.tactical_micro_wrap = QWidget()
         self.tactical_micro_wrap.setObjectName("NextMicroWrap")
@@ -950,6 +1011,12 @@ class EdgeBuildDrawer(QWidget):
         self.tactical_micro_wrap.hide()
         nb_lay.addWidget(self.tactical_micro_wrap)
 
+        from hex_helper.ui.tactical_hints_widgets import SkillOrderChip, SlotAlternativesPopover, TrapWarningsBar
+        self.slot_alts_popover = SlotAlternativesPopover(
+            parent=None,
+            allow_screen_recording=self._allow_screen_recording,
+        )
+
         body_lay.addWidget(self.next_buy_card)
 
         # 3. VISUAL ICON BUILD PATH STRIP (Real 28x28 icons + 3-4 char short labels)
@@ -964,13 +1031,42 @@ class EdgeBuildDrawer(QWidget):
         rm_top.setSpacing(6)
         self.rm_hdr_lbl = QLabel("◈ 出装路线")
         self.rm_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold; font-size: 10px;")
+        self.gw_override_btn = QPushButton("重伤:自动")
+        self.gw_override_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.gw_override_btn.setFixedHeight(15)
+        self.gw_override_btn.setToolTip("点击切换重伤策略：自动 -> 急需重伤 -> 免出重伤（应对未见敌方海克斯局）")
+        self.gw_override_btn.clicked.connect(self._handle_gw_override_click)
+        self._refresh_gw_override_btn_style()
         self.backup_item_lbl = QLabel("")
         self.backup_item_lbl.setWordWrap(True)
         self.backup_item_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.backup_item_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.backup_item_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 10px;")
         rm_top.addWidget(self.rm_hdr_lbl)
+        self.skill_order_chip = SkillOrderChip(parent=self.roadmap_card)
+        self.skill_order_chip.setFixedHeight(15)
+        self.skill_order_chip.hide()
+        rm_top.addWidget(self.skill_order_chip)
+        rm_top.addWidget(self.gw_override_btn)
         rm_top.addStretch(1)
+        self.slot_alts_btn = QPushButton("对比")
+        self.slot_alts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slot_alts_btn.setFixedHeight(15)
+        self.slot_alts_btn.setToolTip("展开同槽 2 至 3 选 1 场景对比")
+        self.slot_alts_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(10, 200, 185, 24); border: 1px solid rgba(10, 200, 185, 130); "
+            "color: #0AC8B9; font-size: 9px; font-weight: bold; padding: 0px 4px; border-radius: 2px; }"
+            "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; }"
+        )
+        self.slot_alts_btn.clicked.connect(
+            lambda: (
+                self.slot_alts_popover.hide()
+                if self.slot_alts_popover.isVisible()
+                else self.slot_alts_popover.show_near(self.slot_alts_btn)
+            )
+        )
+        self.slot_alts_btn.hide()
+        rm_top.addWidget(self.slot_alts_btn)
         rm_top.addWidget(self.backup_item_lbl)
         rm_lay.addLayout(rm_top)
 
@@ -1148,10 +1244,14 @@ class EdgeBuildDrawer(QWidget):
         cb_lay = QHBoxLayout(self.cutoff_gate_bar)
         cb_lay.setContentsMargins(6, 3, 6, 3)
         cb_lay.setSpacing(6)
-        self.cutoff_banner_lbl = QLabel("本地 5ms 引擎持续护航 · 核心待充能")
+        self.cutoff_banner_lbl = QLabel(
+            "本地 5ms 引擎持续护航 · 已激活账号可登录"
+            if PAYMENT_AND_REG_SUSPENDED
+            else "本地 5ms 引擎持续护航 · 核心待充能"
+        )
         self.cutoff_banner_lbl.setWordWrap(True)
         self.cutoff_banner_lbl.setStyleSheet("border: none; background: transparent; color: #E2D9C5; font-size: 10px; font-weight: bold;")
-        self.cutoff_action_btn = QPushButton("补充算力")
+        self.cutoff_action_btn = QPushButton("登录账号" if PAYMENT_AND_REG_SUSPENDED else "补充算力")
         self.cutoff_action_btn.setFixedHeight(20)
         self.cutoff_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cutoff_action_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1307,6 +1407,10 @@ class EdgeBuildDrawer(QWidget):
         tb_pick_row.addWidget(self.transmute_combo, 1)
         tb_pick_row.addWidget(tb_ok_btn)
         tb_lay.addLayout(tb_pick_row)
+        self.transmute_cand_list = FuzzyCandidateList(max_visible=6, variant="transmute")
+        self.transmute_cand_list.candidate_selected.connect(self._on_transmute_candidate_clicked)
+        self.transmute_cand_list.hide()
+        tb_lay.addWidget(self.transmute_cand_list)
         self.transmute_bar.hide()
         aug_lay.addWidget(self.transmute_bar)
 
@@ -1331,6 +1435,10 @@ class EdgeBuildDrawer(QWidget):
         amr.addWidget(aug_confirm_btn)
         self.aug_manual_row.hide()
         aug_lay.addWidget(self.aug_manual_row)
+        self.aug_cand_list = FuzzyCandidateList(max_visible=6, variant="gold")
+        self.aug_cand_list.candidate_selected.connect(self._on_aug_candidate_clicked)
+        self.aug_cand_list.hide()
+        aug_lay.addWidget(self.aug_cand_list)
         body_lay.addWidget(self.aug_frame)
 
         # 6B. PLAN B DEGRADED SYNC BAR (Strictly hidden when 2999 is live; LOL V16.23 Hextech palette)
@@ -1382,10 +1490,9 @@ class EdgeBuildDrawer(QWidget):
         self.degraded_hint_lbl = QLabel(default_degraded_hint)
         self.degraded_hint_lbl.setWordWrap(True)
         self.degraded_hint_lbl.setStyleSheet(
-            "border: none; background: transparent; color: #A09B8C; font-size: 9px;"
+            "border: none; background: transparent; color: #94A3B8; font-size: 9px;"
         )
-        # Keep gray hint tucked in tooltip to save vertical height; label stays hidden for back-compat readers
-        self.degraded_hint_lbl.hide()
+        ds_lay.addWidget(self.degraded_hint_lbl)
 
         self.degraded_items_wrap = QWidget()
         self.degraded_items_wrap.setStyleSheet("background: transparent; border: none;")
@@ -1414,6 +1521,10 @@ class EdgeBuildDrawer(QWidget):
 
         self.degraded_sync_frame.hide()
         body_lay.addWidget(self.degraded_sync_frame)
+
+        self.trap_warnings_bar = TrapWarningsBar(parent=self.panel)
+        self.trap_warnings_bar.hide()
+        body_lay.addWidget(self.trap_warnings_bar)
 
         # 7. Collapsible Tools Row (Dataset + Manual Hero override, tucked behind header '⚙' to save 28px in-game!)
         self.tools_row = QWidget()
@@ -1595,9 +1706,15 @@ class EdgeBuildDrawer(QWidget):
             font_pt=m.pt(10),
         )
         btn_sq = m.px(20, floor=18)
+        btn_r = m.px(2)
         self.settings_menu_btn.setFixedSize(btn_sq, btn_sq)
         self.settings_menu_btn.setStyleSheet(
             f"QPushButton {{ padding: 0px; font-size: {m.font_px(12)}px; color: #C8AA6E; background: transparent; border: none; }}"
+            "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
+        )
+        self.window_menu_btn.setFixedSize(btn_sq, btn_sq)
+        self.window_menu_btn.setStyleSheet(
+            f"QPushButton {{ padding: 0px; font-size: {m.font_px(13)}px; color: #C8AA6E; background: transparent; border: none; border-radius: {btn_r}px; }}"
             "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
         )
         self.close_btn.setFixedSize(btn_sq, btn_sq)
@@ -1691,6 +1808,11 @@ class EdgeBuildDrawer(QWidget):
             f"border-radius: 2px; padding: {m.px(5)}px {m.px(8)}px; color: #FDE68A; "
             f"font-size: {m.font_px(12)}px; font-weight: bold;"
         )
+        self.early_gw_hint_lbl.setStyleSheet(
+            "background-color: rgba(6, 36, 48, 224); border: 1px solid #0AC8B9; "
+            f"border-left: 3px solid #0AC8B9; border-radius: 2px; padding: {m.px(3)}px {m.px(7)}px; "
+            f"color: #A5F3FC; font-size: {m.font_px(10)}px; font-weight: bold;"
+        )
         self.next_aug_goal_lbl.setStyleSheet(
             "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
             "stop:0 rgba(6, 36, 48, 232), stop:1 rgba(24, 30, 42, 228)); "
@@ -1716,6 +1838,7 @@ class EdgeBuildDrawer(QWidget):
             f"border: none; background: transparent; color: {self._rm_hdr_color}; "
             f"font-weight: bold; font-size: {m.font_px(10)}px;"
         )
+        self._refresh_gw_override_btn_style(m)
         self.backup_item_lbl.setStyleSheet(
             f"border: none; background: transparent; color: #A09B8C; font-size: {m.font_px(10)}px;"
         )
@@ -1825,6 +1948,9 @@ class EdgeBuildDrawer(QWidget):
         self.hero_combo.setFixedWidth(m.px(104, floor=86))
         self.hero_combo.setFixedHeight(tool_h)
         self.hero_combo.setStyleSheet(f"QComboBox {{ font-size: {m.font_px(11)}px; }}")
+        cand_row_h = m.px(22, floor=18)
+        self.aug_cand_list.apply_variant_style("gold", font_px=m.font_px(11), row_height=cand_row_h)
+        self.transmute_cand_list.apply_variant_style("transmute", font_px=m.font_px(11), row_height=cand_row_h)
         return True
 
     @staticmethod
@@ -1846,7 +1972,25 @@ class EdgeBuildDrawer(QWidget):
 
         self._edge_l.setGeometry(0, gsz, eth, max(0, ph - 2 * gsz))
         self._edge_r.setGeometry(pw - eth, gsz, eth, max(0, ph - 2 * gsz))
-        self._edge_t.setGeometry(gsz, 0, max(0, pw - 2 * gsz), top_eth)
+        if self.panel.layout() is not None:
+            self.panel.layout().activate()
+        edge_t_right = pw - gsz
+        header_lefts: list[int] = []
+        for btn in (
+            getattr(self, "coach_btn", None),
+            getattr(self, "collapse_btn", None),
+            getattr(self, "settings_menu_btn", None),
+            getattr(self, "window_menu_btn", None),
+            getattr(self, "close_btn", None),
+        ):
+            if btn is None or btn.isHidden() or btn.width() <= 0:
+                continue
+            bx = btn.mapTo(self.panel, QPoint(0, 0)).x()
+            if bx > gsz:
+                header_lefts.append(bx)
+        if header_lefts:
+            edge_t_right = min(edge_t_right, max(gsz, min(header_lefts) - 2))
+        self._edge_t.setGeometry(gsz, 0, max(0, edge_t_right - gsz), top_eth)
         self._edge_b.setGeometry(gsz, ph - eth, max(0, pw - 2 * gsz), eth)
 
         for grip, gx, gy in (
@@ -1893,9 +2037,23 @@ class EdgeBuildDrawer(QWidget):
         band_mode: str,
         has_high_band: bool,
         has_high_items: bool | None = None,
+        *,
+        hero_id: str = "",
+        beta_enabled: bool = False,
     ) -> None:
-        """Show explicit fallback notice in drawer when high/blended band falls back on items or all data."""
-        visible, text, tooltip = resolve_drawer_band_notice(band_mode, has_high_band, has_high_items)
+        """Show explicit fallback notice in drawer when high/blended or Beta mode falls back."""
+        if beta_enabled:
+            visible, text, css, tooltip = resolve_hero_high_band_badge(
+                self._store_ref,
+                hero_id,
+                beta_enabled=True,
+                band_mode=band_mode,
+            )
+            if css:
+                self.band_fallback_lbl.setStyleSheet(css)
+        else:
+            visible, text, tooltip = resolve_drawer_band_notice(band_mode, has_high_band, has_high_items)
+            self.band_fallback_lbl.setStyleSheet(self._band_fallback_default_css)
         self.band_fallback_lbl.setText(text)
         self.band_fallback_lbl.setToolTip(tooltip)
         if visible:
@@ -2044,6 +2202,9 @@ class EdgeBuildDrawer(QWidget):
         new_scale = self._compute_scale_for_rect(w, h_for_scale)
         scale_changed = self._apply_ui_scale(new_scale, force=force_scale)
         self._apply_header_density(w)
+        if hasattr(self, "skill_order_chip"):
+            has_so = getattr(self.skill_order_chip, "_order", None) is not None
+            self.skill_order_chip.setVisible(has_so and w >= 336)
         self.panel.setFixedWidth(w)
         self.panel_body.setMinimumWidth(0)
         self.panel_body.setMaximumWidth(self._QWIDGETSIZE_MAX)
@@ -2092,15 +2253,24 @@ class EdgeBuildDrawer(QWidget):
             self._on_subcard_action(card, action, payload)
 
     def _user_expand(self) -> None:
+        self._last_user_collapse_mono = 0.0
         self.set_expanded(True)
         self._emit_subcard_action("drawer_panel", "expand", {"expanded": True})
 
     def _user_collapse(self) -> None:
+        self._last_user_collapse_mono = time.monotonic()
         self.set_expanded(False)
         self._emit_subcard_action("drawer_panel", "collapse", {"expanded": False})
 
+    def recently_collapsed_by_user(self, window_s: float = 15.0) -> bool:
+        """Return True when the user manually collapsed the drawer within the guard window."""
+        if self._last_user_collapse_mono <= 0.0:
+            return False
+        return (time.monotonic() - self._last_user_collapse_mono) < max(0.0, float(window_s))
+
     def _user_toggle_expanded(self) -> None:
         target = not self._expanded
+        self._last_user_collapse_mono = 0.0 if target else time.monotonic()
         self.set_expanded(target)
         self._emit_subcard_action("drawer_panel", "expand" if target else "collapse", {"expanded": target})
 
@@ -2366,6 +2536,9 @@ class EdgeBuildDrawer(QWidget):
             self._quick_confirm_timer.stop()
         if self._rescan_cooldown_timer.isActive():
             self._rescan_cooldown_timer.stop()
+        if getattr(self, "slot_alts_popover", None) is not None:
+            self.slot_alts_popover.hide()
+            self.slot_alts_popover.close()
         super().closeEvent(event)
 
     def _on_icon_ready(self) -> None:
@@ -2381,6 +2554,9 @@ class EdgeBuildDrawer(QWidget):
         self._allow_screen_recording = bool(allowed)
         if self.isVisible() or bool(self.internalWinId()):
             apply_capture_exclusion(self, exclude=not self._allow_screen_recording)
+        pop = getattr(self, "slot_alts_popover", None)
+        if pop is not None and hasattr(pop, "set_screen_recording_allowed"):
+            pop.set_screen_recording_allowed(self._allow_screen_recording)
 
     def _handle_toggle_screen_recording(self, checked: bool) -> None:
         self.set_screen_recording_allowed(bool(checked))
@@ -2438,6 +2614,7 @@ class EdgeBuildDrawer(QWidget):
 
     def _cancel_manual_aug_picker(self) -> None:
         self._clear_combo_input(self.aug_add_combo)
+        self.aug_cand_list.hide()
         self.aug_manual_row.hide()
         self._exit_text_input_mode(restore_game=True)
         if self.isVisible():
@@ -2445,6 +2622,7 @@ class EdgeBuildDrawer(QWidget):
 
     def _cancel_transmute_input(self) -> None:
         self._clear_combo_input(self.transmute_combo)
+        self.transmute_cand_list.hide()
         self._exit_text_input_mode(restore_game=True)
 
     def _cancel_manual_item_picker(self) -> None:
@@ -2469,12 +2647,28 @@ class EdgeBuildDrawer(QWidget):
                 self._enter_text_input_mode(watched)
             elif ev_type == QEvent.Type.KeyPress:
                 key = event.key()
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+                    delta = 1 if key == Qt.Key.Key_Down else -1
+                    if watched is self.aug_add_combo.lineEdit() and self.aug_cand_list.isVisible():
+                        self.aug_cand_list.move_selection(delta)
+                        return True
+                    if watched is self.transmute_combo.lineEdit() and self.transmute_cand_list.isVisible():
+                        self.transmute_cand_list.move_selection(delta)
+                        return True
+                elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     if watched is self.aug_add_combo.lineEdit():
-                        self._handle_manual_add_augment()
+                        picked_cid = self.aug_cand_list.current_candidate_id() if self.aug_cand_list.isVisible() else ""
+                        if picked_cid:
+                            self._on_aug_candidate_clicked(picked_cid, "")
+                        else:
+                            self._handle_manual_add_augment()
                         return True
                     if watched is self.transmute_combo.lineEdit():
-                        self._handle_manual_resolve_transmute()
+                        picked_cid = self.transmute_cand_list.current_candidate_id() if self.transmute_cand_list.isVisible() else ""
+                        if picked_cid:
+                            self._on_transmute_candidate_clicked(picked_cid, "")
+                        else:
+                            self._handle_manual_resolve_transmute()
                         return True
                     if watched is self.item_add_combo.lineEdit():
                         self._handle_manual_add_item()
@@ -2503,8 +2697,11 @@ class EdgeBuildDrawer(QWidget):
             self._clear_combo_input(self.aug_add_combo)
             if self._all_augment_entries:
                 self._rebuild_aug_combo_items("")
+            else:
+                self.aug_cand_list.hide()
             self._enter_text_input_mode(self.aug_add_combo.lineEdit())
         else:
+            self.aug_cand_list.hide()
             self._exit_text_input_mode(restore_game=True)
         if self._commercial and self._lifecycle is not None and self._lifecycle.is_sealed_dormant:
             self._sync_seal_slots()
@@ -2674,6 +2871,35 @@ class EdgeBuildDrawer(QWidget):
             self._on_pos_changed([self.x(), self.y()])
         self._emit_geometry_changed("reset_edge")
 
+    def _open_window_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(HEXTECH_MENU_QSS)
+        a_toggle = QAction("收起成小条" if self._expanded else "展开抽屉", menu)
+        a_toggle.triggered.connect(self._user_toggle_expanded)
+        a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
+        a_reset_size.triggered.connect(self.reset_default_size)
+        a_reset = QAction("复位到屏幕右侧", menu)
+        a_reset.triggered.connect(self.reset_to_right_edge)
+        a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
+        a_rec.setCheckable(True)
+        a_rec.setChecked(self._allow_screen_recording)
+        a_rec.triggered.connect(self._handle_toggle_screen_recording)
+        a_hide = QAction("隐藏悬浮窗", menu)
+        a_hide.triggered.connect(self._close_by_user)
+        menu.addAction(a_toggle)
+        menu.addAction(a_reset_size)
+        menu.addAction(a_reset)
+        menu.addSeparator()
+        menu.addAction(a_rec)
+        menu.addSeparator()
+        menu.addAction(a_hide)
+        pos = (
+            self.window_menu_btn.mapToGlobal(QPoint(0, self.window_menu_btn.height()))
+            if self.window_menu_btn.isVisible()
+            else self.mapToGlobal(QPoint(0, 0))
+        )
+        menu.exec(pos)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             if self._resize_ctrl.is_resizing or (
@@ -2691,29 +2917,7 @@ class EdgeBuildDrawer(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
-            menu = QMenu(self)
-            menu.setStyleSheet(HEXTECH_MENU_QSS)
-            a_toggle = QAction("收起成小条" if self._expanded else "展开抽屉", menu)
-            a_toggle.triggered.connect(self._user_toggle_expanded)
-            a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
-            a_reset_size.triggered.connect(self.reset_default_size)
-            a_reset = QAction("复位到屏幕右侧", menu)
-            a_reset.triggered.connect(self.reset_to_right_edge)
-            a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
-            a_rec.setCheckable(True)
-            a_rec.setChecked(self._allow_screen_recording)
-            a_rec.triggered.connect(self._handle_toggle_screen_recording)
-            a_hide = QAction("隐藏悬浮窗", menu)
-            a_hide.triggered.connect(self._close_by_user)
-            menu.addAction(a_toggle)
-            menu.addAction(a_reset_size)
-            menu.addAction(a_reset)
-            menu.addSeparator()
-            menu.addAction(a_rec)
-            menu.addSeparator()
-            menu.addAction(a_hide)
-            menu.exec(event.globalPosition().toPoint())
-            event.accept()
+            event.ignore()
             return
         super().mousePressEvent(event)
 
@@ -2806,6 +3010,8 @@ class EdgeBuildDrawer(QWidget):
             self._exit_text_input_mode(restore_game=True)
         if not target_exp and self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
+        if not target_exp and getattr(self, "slot_alts_popover", None) is not None:
+            self.slot_alts_popover.hide()
         self._expanded = target_exp
         if target_exp:
             # Wrap with updates disabled and resize BEFORE showing panel so ScrollOverflowTracker
@@ -2866,7 +3072,7 @@ class EdgeBuildDrawer(QWidget):
             parts.append(f"{k_drawer} 展开/收起")
         if k_sidebars:
             parts.append(f"{k_sidebars} 双侧栏同步")
-        parts.append("按住拖动位置 · 点 × 隐藏 · 右键更多选项")
+        parts.append("按住拖动位置 · 点 × 隐藏 · 顶部 ⋯ 菜单")
         self.pill.setToolTip(" · ".join(parts))
 
     def show_overlay(self) -> None:
@@ -3027,7 +3233,7 @@ class EdgeBuildDrawer(QWidget):
         )
 
     def _sync_seal_slots(self) -> None:
-        if not self._commercial or self._is_full_locked or self._lifecycle is None:
+        if not self._commercial or self._is_full_locked or self._lifecycle is None or PAYMENT_AND_REG_SUSPENDED:
             self.coach_seal_slot.hide()
             self.opening_brief_seal_wrap.hide()
             self.inline_preview_box.hide()
@@ -3186,7 +3392,9 @@ class EdgeBuildDrawer(QWidget):
     def _handle_tier_switch(self, tier: str) -> None:
         if self._commercial and self._ai_cutoff and self._cutoff_code in ("NOT_LOGGED_IN", "INSUFFICIENT_CREDITS"):
             self.tier_nudge_lbl.setText(
-                "◈ 登录领 450 积分或充能唤醒核心后可自由切换档位（当前本地 5ms 引擎免费运行中）"
+                "◈ 已激活账号登录后可自由切换档位（当前本地 5ms 引擎永久免费运行中）"
+                if PAYMENT_AND_REG_SUSPENDED
+                else "◈ 登录领 450 积分或充能唤醒核心后可自由切换档位（当前本地 5ms 引擎免费运行中）"
             )
             self.tier_nudge_lbl.show()
             self._tier_nudge_timer.start(2400)
@@ -3302,7 +3510,11 @@ class EdgeBuildDrawer(QWidget):
         elif eff_code == "ACCOUNT_DISABLED":
             self.coach_content_lbl.setText("本地 5ms 引擎运行中 · 当前账号已被限制")
         else:
-            self.coach_content_lbl.setText("本地 5ms 引擎仍在护航 · 补充算力后立即恢复 AI 推演")
+            self.coach_content_lbl.setText(
+                "本地 5ms 引擎仍在护航 · 云端 AI 余额不足已暂停"
+                if PAYMENT_AND_REG_SUSPENDED
+                else "本地 5ms 引擎仍在护航 · 补充算力后立即恢复 AI 推演"
+            )
 
     def set_ai_cutoff(
         self,
@@ -3360,9 +3572,14 @@ class EdgeBuildDrawer(QWidget):
                 self.cutoff_action_btn.setText("立即更新")
                 self.cutoff_action_btn.show()
             elif eff_code == "NOT_LOGGED_IN":
-                self.coach_status_lbl.setText("◇ 未登录 · 晶核待认领")
-                self.cutoff_banner_lbl.setText(reason or "注册赠 450 积分免费试 2 局（本地 5ms 永久免费）")
-                self.cutoff_action_btn.setText("登录领积分")
+                if PAYMENT_AND_REG_SUSPENDED:
+                    self.coach_status_lbl.setText("◇ 未登录 · 本地免费")
+                    self.cutoff_banner_lbl.setText(reason or "云端激活与注册暂闭 · 已激活账号可登录（本地 5ms 永久免费）")
+                    self.cutoff_action_btn.setText("登录账号")
+                else:
+                    self.coach_status_lbl.setText("◇ 未登录 · 晶核待认领")
+                    self.cutoff_banner_lbl.setText(reason or "注册赠 450 积分免费试 2 局（本地 5ms 永久免费）")
+                    self.cutoff_action_btn.setText("登录领积分")
                 self.cutoff_action_btn.show()
             elif eff_code == "ACCOUNT_DISABLED":
                 self.coach_status_lbl.setText("● 账号受限")
@@ -3371,12 +3588,12 @@ class EdgeBuildDrawer(QWidget):
             else:
                 self.coach_status_lbl.setText("◇ 核心休眠 · 余额不足")
                 self.cutoff_banner_lbl.setText(
-                    "本局已生成策略保持可见 · 下局进入休眠封印"
+                    "本局已生成策略保持可见 · 本地 5ms 持续护航"
                     if self._coach_advice is not None and not self._is_full_locked
                     else (reason or "余额不足 · 本地 5ms 持续护航")
                 )
                 self.cutoff_action_btn.setText("补充算力")
-                self.cutoff_action_btn.show()
+                self.cutoff_action_btn.setVisible(not PAYMENT_AND_REG_SUSPENDED)
             self._coach_status_color = status_color
             self.coach_status_lbl.setStyleSheet(
                 f"border: none; background: transparent; color: {status_color}; font-weight: bold; font-size: {self._fs(10)}px;"
@@ -3603,6 +3820,49 @@ class EdgeBuildDrawer(QWidget):
         self._emit_subcard_action("archetype_pill", "click", {"profile": profile})
         if self._on_select_archetype:
             self._on_select_archetype(str(profile or "").strip().upper())
+
+    def _refresh_gw_override_btn_style(self, metrics: Any = None) -> None:
+        btn = getattr(self, "gw_override_btn", None)
+        if btn is None:
+            return
+        mode = normalize_gw_override(getattr(self, "_gw_override_mode", "auto"))
+        fpx = metrics.font_px(9) if metrics is not None else 9
+        bh = metrics.px(15, floor=12) if metrics is not None else 15
+        pad_x = metrics.px(5, floor=4) if metrics is not None else 5
+        btn.setFixedHeight(bh)
+        if mode == "force":
+            btn.setText("重伤:急需")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba(8, 52, 62, 236); border: 1px solid #0AC8B9; "
+                f"border-radius: 2px; padding: 0px {pad_x}px; color: #F0E6D2; font-size: {fpx}px; font-weight: bold; }}"
+                "QPushButton:hover { border-color: #A5F3FC; background-color: rgba(10, 68, 82, 244); }"
+            )
+        elif mode == "suppress":
+            btn.setText("重伤:免出")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba(22, 28, 38, 224); border: 1px solid #C8AA6E; "
+                f"border-radius: 2px; padding: 0px {pad_x}px; color: #C8AA6E; font-size: {fpx}px; font-weight: bold; }}"
+                "QPushButton:hover { border-color: #F0E6D2; color: #F0E6D2; }"
+            )
+        else:
+            btn.setText("重伤:自动")
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba(9, 20, 40, 210); border: 1px solid rgba(200, 170, 110, 110); "
+                f"border-radius: 2px; padding: 0px {pad_x}px; color: #A09B8C; font-size: {fpx}px; }}"
+                "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; }"
+            )
+
+    def set_gw_override_mode(self, mode: str) -> None:
+        norm = normalize_gw_override(mode)
+        self._gw_override_mode = norm
+        self._refresh_gw_override_btn_style()
+
+    def _handle_gw_override_click(self) -> None:
+        new_mode = next_gw_override(getattr(self, "_gw_override_mode", "auto"))
+        self.set_gw_override_mode(new_mode)
+        self._emit_subcard_action("gw_override_btn", "click", {"mode": new_mode})
+        if self._on_cycle_gw_override:
+            self._on_cycle_gw_override(new_mode)
 
     def _maybe_restart_brief_auto_collapse_timer(self) -> None:
         """Restart remaining 90s brief auto-collapse timer when restored within the 90s window."""
@@ -4051,12 +4311,14 @@ class EdgeBuildDrawer(QWidget):
         self.transmute_combo.blockSignals(True)
         if le is not None:
             le.blockSignals(True)
+        cands: list[tuple[str, str]] = []
         try:
             self.transmute_combo.clear()
             if not q:
                 for aid, nm, rlabel, _py in self._transmute_candidates:
                     disp = f"{nm} ({rlabel})" if rlabel else nm
                     self.transmute_combo.addItem(disp, aid)
+                    cands.append((aid, disp))
             else:
                 scored: list[tuple[int, int, str, str, str]] = []
                 for order_idx, (aid, nm, rlabel, _py) in enumerate(self._transmute_candidates):
@@ -4067,6 +4329,7 @@ class EdgeBuildDrawer(QWidget):
                 for _neg_s, _oi, aid, nm, rlabel in scored:
                     disp = f"{nm} ({rlabel})" if rlabel else nm
                     self.transmute_combo.addItem(disp, aid)
+                    cands.append((aid, disp))
             self.transmute_combo.setCurrentIndex(-1)
             if le is not None and saved_text:
                 le.setText(saved_text)
@@ -4075,6 +4338,8 @@ class EdgeBuildDrawer(QWidget):
             if le is not None:
                 le.blockSignals(False)
             self.transmute_combo.blockSignals(False)
+        self.transmute_cand_list.set_candidates(cands)
+        self.transmute_cand_list.setVisible(bool(cands) and not self.transmute_bar.isHidden())
 
     def set_pending_transmute(self, pending: PendingTransmute | None, store: DataStore | None = None) -> None:
         """Show/hide secondary transmute recognition bar with rarity-filtered fallback selector."""
@@ -4082,6 +4347,8 @@ class EdgeBuildDrawer(QWidget):
         if pending is None or pending.remaining_count <= 0:
             was_shown = not self.transmute_bar.isHidden()
             self._transmute_candidates = []
+            self.transmute_cand_list.set_candidates([])
+            self.transmute_cand_list.hide()
             self.transmute_bar.hide()
             if (
                 was_shown
@@ -4132,10 +4399,8 @@ class EdgeBuildDrawer(QWidget):
             if self.transmute_combo.lineEdit():
                 self.transmute_combo.lineEdit().setPlaceholderText(f"手选{rarity_zh}质变结果...")
 
-        was_hidden = self.transmute_bar.isHidden()
         self.transmute_bar.show()
-        if was_hidden and self._expanded:
-            self._enter_text_input_mode(self.transmute_combo.lineEdit())
+        self.transmute_cand_list.setVisible(self.transmute_cand_list.count() > 0)
         if self._expanded and self.isVisible():
             self._reposition_right_edge()
 
@@ -4300,6 +4565,7 @@ class EdgeBuildDrawer(QWidget):
         self.aug_add_combo.blockSignals(True)
         if le is not None:
             le.blockSignals(True)
+        cands: list[tuple[str, str]] = []
         try:
             self.aug_add_combo.clear()
             if not q:
@@ -4317,11 +4583,13 @@ class EdgeBuildDrawer(QWidget):
                     _, nm, rlabel, _ = entry
                     disp = f"★ 近期出现 · {nm} ({rlabel})" if rlabel else f"★ 近期出现 · {nm}"
                     self.aug_add_combo.addItem(disp, aid)
+                    cands.append((aid, disp))
                 for aid, nm, rlabel, _py in self._all_augment_entries:
                     if aid in seen_pinned:
                         continue
                     disp = f"{nm} ({rlabel})" if rlabel else nm
                     self.aug_add_combo.addItem(disp, aid)
+                    cands.append((aid, disp))
             else:
                 scored: list[tuple[int, int, str, str, str]] = []
                 for order_idx, (aid, nm, rlabel, _py) in enumerate(self._all_augment_entries):
@@ -4332,6 +4600,7 @@ class EdgeBuildDrawer(QWidget):
                 for _neg_s, _oi, aid, nm, rlabel in scored:
                     disp = f"{nm} ({rlabel})" if rlabel else nm
                     self.aug_add_combo.addItem(disp, aid)
+                    cands.append((aid, disp))
             self.aug_add_combo.setCurrentIndex(-1)
             if le is not None and saved_text:
                 le.setText(saved_text)
@@ -4340,6 +4609,8 @@ class EdgeBuildDrawer(QWidget):
             if le is not None:
                 le.blockSignals(False)
             self.aug_add_combo.blockSignals(False)
+        self.aug_cand_list.set_candidates(cands)
+        self.aug_cand_list.setVisible(bool(cands) and not self.aug_manual_row.isHidden())
 
     def _resolve_augment_id_from_input(
         self,
@@ -4416,6 +4687,7 @@ class EdgeBuildDrawer(QWidget):
             self._rebuild_aug_combo_items("")
 
             self.hero_combo.clear()
+            self.hero_combo.addItem("自动跟随（按对局识别）", "__auto__")
             heroes_disp = [
                 (h.hero_id, store.display_hero_name(h.hero_id, h.name))
                 for h in store.all_heroes()
@@ -4423,7 +4695,7 @@ class EdgeBuildDrawer(QWidget):
             heroes_disp.sort(key=lambda x: x[1])
             for hid_c, hdisp in heroes_disp:
                 self.hero_combo.addItem(hdisp, hid_c)
-            self.hero_combo.setCurrentIndex(-1)
+            self.hero_combo.setCurrentIndex(0)
 
             self.item_add_combo.clear()
             items_sorted = sorted(
@@ -4487,6 +4759,8 @@ class EdgeBuildDrawer(QWidget):
             return
         self.degraded_rescan_btn.setEnabled(False)
         self.degraded_rescan_btn.setText("扫描中…")
+        self.degraded_hint_lbl.setText("正在扫描底部装备与海克斯…")
+        self.degraded_hint_lbl.show()
         self._rescan_cooldown_timer.start(self.PLAN_B_RESCAN_COOLDOWN_MS)
         self._emit_subcard_action("degraded_sync", "manual_rescan", {})
         if self._on_plan_b_rescan:
@@ -4508,7 +4782,7 @@ class EdgeBuildDrawer(QWidget):
             self._degraded_synced_items = list(synced_items)
         hint_txt = (status_hint or "").strip() or "游戏未开启2999接口 · 自动视觉识别+手动补录已购装备"
         self.degraded_hint_lbl.setText(hint_txt)
-        self.degraded_hint_lbl.hide()
+        self.degraded_hint_lbl.setVisible(bool(active) and not self._is_full_locked)
         self.degraded_sync_hdr_lbl.setToolTip(hint_txt)
         self.degraded_sync_frame.setToolTip(hint_txt)
 
@@ -4569,8 +4843,11 @@ class EdgeBuildDrawer(QWidget):
         threat: MatchupThreatProfile | None,
         dynamic_recs: list[DynamicItemRec],
         next_plan: NextBuyPlan | None = None,
+        player_level: int | None = None,
     ) -> None:
         prev_selected = list(self._selected_augments)
+        if player_level is not None:
+            self._my_level = max(1, int(player_level or 1))
         self._store_ref = store
         self._hero_id = hero_id
         self._selected_augments = list(selected_augments)
@@ -4613,7 +4890,12 @@ class EdgeBuildDrawer(QWidget):
             cur_q = le.text() if le is not None else ""
             self._rebuild_aug_combo_items(cur_q)
 
-        if hero_id and DESTINY_AUGMENT_ID in selected_augments:
+        has_complete_item = (
+            len(analyze_inventory_slots(store, my_items).complete_items) > 0
+            if store is not None
+            else False
+        )
+        if hero_id and DESTINY_AUGMENT_ID in selected_augments and not has_complete_item:
             d_recs = rank_destiny_items(store, hero_id, limit=2)
             if d_recs:
                 d_lines = [
@@ -4699,6 +4981,9 @@ class EdgeBuildDrawer(QWidget):
 
         coach_primary = None
         coach_backup = None
+        rep_item = None
+        ai_replace_banner = ""
+        local_replace_banner = ""
         ex_db = get_item_exclusion_db()
         my_augs = getattr(self, "_selected_augments", ()) or ()
         if adv and adv.next_items:
@@ -4723,6 +5008,12 @@ class EdgeBuildDrawer(QWidget):
                 # At 6-slot full build, reject casual/stale 7th major items without explicit swap justification
                 unowned = [it for it in unowned if _is_justified_swap_or_elixir(it)]
             if unowned:
+                non_rep = (
+                    [it for it in unowned if "更换建议" not in str(getattr(it, "priority", "") or "")]
+                    if not is_full_build
+                    else list(unowned)
+                )
+                primary_pool = non_rep or unowned
                 # Honor committed locked_next_item if present in coach list (prevents routine death flip-flopping!)
                 locked_norm = normalize_item_id(self._locked_next_item) if (self._locked_next_item and not is_full_build) else ""
                 if (
@@ -4738,14 +5029,14 @@ class EdgeBuildDrawer(QWidget):
                     match_idx = next(
                         (
                             i
-                            for i, it in enumerate(unowned)
+                            for i, it in enumerate(primary_pool)
                             if normalize_item_id(it.item_id or self._find_item_id_by_name(it.name)) == locked_norm
                         ),
                         None,
                     )
                     if match_idx is not None:
-                        coach_primary = unowned[match_idx]
-                        rest = [it for i, it in enumerate(unowned) if i != match_idx]
+                        coach_primary = primary_pool[match_idx]
+                        rest = [it for i, it in enumerate(non_rep) if it is not coach_primary]
                         coach_backup = rest[0] if rest else None
                     else:
                         # Locked item is still unowned; keep showing locked target from committed plan if store knows it
@@ -4760,10 +5051,50 @@ class EdgeBuildDrawer(QWidget):
                                     priority="锁定下件",
                                     reason="延续本局既定路线",
                                 )
-                                coach_backup = unowned[0]
+                                coach_backup = non_rep[0] if non_rep else None
                 if coach_primary is None:
-                    coach_primary = unowned[0]
-                    coach_backup = unowned[1] if len(unowned) > 1 else None
+                    coach_primary = primary_pool[0]
+                    rest = [it for it in non_rep if it is not coach_primary]
+                    coach_backup = rest[0] if rest else None
+
+                if not is_full_build:
+                    rep_item = next(
+                        (
+                            it
+                            for it in unowned
+                            if it is not coach_primary and "更换建议" in str(getattr(it, "priority", "") or "")
+                        ),
+                        None,
+                    )
+                    raw_sell_banner = str(getattr(adv, "swap_sell_id", "") or "").strip()
+                    if rep_item is None and raw_sell_banner and item_is_owned(raw_sell_banner, self._my_items):
+                        rep_item = coach_backup
+                    if rep_item is not None:
+                        if coach_backup is rep_item:
+                            coach_backup = None
+                        rep_id = rep_item.item_id or self._find_item_id_by_name(rep_item.name)
+                        rep_disp = (
+                            store.display_item_name(rep_id, rep_item.name)
+                            if (store and rep_id)
+                            else rep_item.name
+                        )
+                        swap_calc = (
+                            _compute_swap_refund_and_net(store, raw_sell_banner, rep_id, self._my_items, self._my_gold)
+                            if (raw_sell_banner and rep_id and store is not None)
+                            else None
+                        )
+                        rep_reason_raw = str(rep_item.reason or "").strip()
+                        if swap_calc is not None:
+                            sell_name, refund, net_cost, _ = swap_calc
+                            reason_short = rep_reason_raw.split("：", 1)[1].strip() if "：" in rep_reason_raw else rep_reason_raw
+                            ai_replace_banner = (
+                                f"⇄ 更换建议：卖【{sell_name}】→换【{rep_disp}】 · "
+                                f"{reason_short or '局势换装'}（退{refund}G，净需{net_cost}G）"
+                            )
+                        else:
+                            ai_replace_banner = (
+                                f"⇄ 更换建议：【{rep_disp}】 · {rep_reason_raw or '局势应对推荐'}"
+                            )
 
         ai_age_s = (
             (time.monotonic() - self._advice_received_mono)
@@ -4772,6 +5103,7 @@ class EdgeBuildDrawer(QWidget):
         )
         if (
             coach_primary is not None
+            and not ai_replace_banner
             and ai_age_s >= 90.0
             and not is_full_build
             and plan is not None
@@ -4802,6 +5134,16 @@ class EdgeBuildDrawer(QWidget):
                     or tid_norm in GRIEVOUS_WOUNDS_ITEMS
                     or any("重伤" in s for s in t_parts)
                 )
+                owned_comp_cnt = (
+                    len(analyze_inventory_slots(store, self._my_items).complete_items)
+                    if store is not None
+                    else 0
+                )
+                if t_gw and (
+                    (owned_comp_cnt == 0 and tid_norm in SLOT1_COMPLETE_GW_IDS)
+                    or normalize_gw_override(getattr(self, "_gw_override_mode", "auto")) == "suppress"
+                ):
+                    t_gw = False
                 c_gw = bool(
                     (c_info is not None and c_info.has_grievous)
                     or cand_norm in GRIEVOUS_WOUNDS_ITEMS
@@ -4849,8 +5191,12 @@ class EdgeBuildDrawer(QWidget):
                     or (t_counter and not c_counter and not ((t_gw and c_gw) or (t_sb and c_sb)))
                 )
                 if lacks_counter:
-                    coach_primary = None
-                    coach_backup = None
+                    plan_target_disp = store.display_item_name(plan.target.item_id, plan.target.name) if store else plan.target.name
+                    local_reason = (
+                        "；".join(str(r).strip() for r in (getattr(plan.target, "reasons", None) or ()) if str(r).strip())
+                        or "局势反制推荐"
+                    )
+                    local_replace_banner = f"⇄ 更换建议：可换【{plan_target_disp}】 · {local_reason}"
 
         target_id = ""
         target_name = ""
@@ -4890,7 +5236,8 @@ class EdgeBuildDrawer(QWidget):
             target_norm = normalize_item_id(target_id)
             is_full_build_swap = bool(
                 (is_full_build and target_norm not in ELIXIR_IDS)
-                or (swap_rec is not None and target_norm not in ELIXIR_IDS)
+                or (is_full_build and swap_rec is not None and target_norm not in ELIXIR_IDS)
+                or (_is_justified_swap_or_elixir(coach_primary) and target_norm not in ELIXIR_IDS)
             )
             eff_cost, eff_aff, eff_gap, live_hint = (
                 compute_item_buy_now(store, target_id, self._my_items, self._my_gold)
@@ -4901,25 +5248,16 @@ class EdgeBuildDrawer(QWidget):
             det_swap_txt = ""
             raw_sell_id = str(getattr(adv, "swap_sell_id", "") or "").strip() if adv is not None else ""
             if is_full_build_swap and raw_sell_id and store is not None and target_id:
-                sell_id = normalize_item_id(raw_sell_id)
-                if sell_id and item_is_owned(sell_id, self._my_items):
-                    sinfo = store.get_item_info(sell_id)
-                    tinfo = store.get_item_info(target_id)
-                    if sinfo.gold > 0 and tinfo.gold > 0:
-                        sell_name = store.display_item_name(sell_id, sinfo.name)
-                        refund = int(round(sinfo.gold * 0.70))
-                        kept_items = [x for x in self._my_items if normalize_item_id(x) != sell_id]
-                        kept_eff = compute_item_buy_now(store, target_id, kept_items, self._my_gold)[0]
-                        target_price = kept_eff if kept_eff > 0 else int(tinfo.gold)
-                        net_cost = max(0, target_price - refund)
-                        net_gap = max(0, net_cost - int(self._my_gold))
-                        eff_cost = net_cost
-                        eff_aff = net_gap == 0
-                        eff_gap = net_gap
-                        if net_gap <= 0:
-                            det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 可直换（退{refund}G，净需{net_cost}G）"
-                        else:
-                            det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 差 {net_gap}G（退{refund}G，净需{net_cost}G）"
+                swap_calc = _compute_swap_refund_and_net(store, raw_sell_id, target_id, self._my_items, self._my_gold)
+                if swap_calc is not None:
+                    sell_name, refund, net_cost, net_gap = swap_calc
+                    eff_cost = net_cost
+                    eff_aff = net_gap == 0
+                    eff_gap = net_gap
+                    if net_gap <= 0:
+                        det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 可直换（退{refund}G，净需{net_cost}G）"
+                    else:
+                        det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 差 {net_gap}G（退{refund}G，净需{net_cost}G）"
 
             pill_eff_cost, pill_aff, pill_gap = eff_cost, eff_aff, eff_gap
             if is_full_build and target_norm in ELIXIR_IDS:
@@ -5084,6 +5422,28 @@ class EdgeBuildDrawer(QWidget):
             else:
                 self.backup_item_lbl.setText("")
 
+            _plan_alts = tuple(getattr(plan, "alternatives", ()) or ())
+            if len(_plan_alts) >= 2:
+                self.slot_alts_popover.set_alternatives(_plan_alts)
+                self.slot_alts_btn.show()
+            else:
+                self.slot_alts_popover.hide()
+                self.slot_alts_btn.hide()
+            _plan_warns = tuple(getattr(plan, "trap_warnings", ()) or ())
+            self.trap_warnings_bar.set_warnings(_plan_warns)
+            from hex_helper.data.hero_insights import get_hero_skill_order
+            _sk_o = get_hero_skill_order(self._hero_id) if self._hero_id else None
+            self.skill_order_chip.set_skill_order(
+                _sk_o,
+                player_level=int(getattr(self, "_my_level", 1) or 1),
+                compact_in_game=True,
+            )
+            if _sk_o is not None and max(self.MIN_EXPANDED_W, int(self._expanded_w)) < 336:
+                self.skill_order_chip.hide()
+                self.rm_hdr_lbl.setToolTip(f"加点参考：{_sk_o.max_order}")
+            elif _sk_o is not None:
+                self.rm_hdr_lbl.setToolTip("")
+
             buy_hint_disp = plan.buy_now_hint
             if store and store.client_locale != "zh_cn" and plan.target.name and target_name != plan.target.name:
                 buy_hint_disp = buy_hint_disp.replace(plan.target.name, target_name)
@@ -5105,6 +5465,13 @@ class EdgeBuildDrawer(QWidget):
             buy_limit = eff_buy_chars if (is_full_build_swap or buy_has_swap or buy_is_opening) else buy_chars
             self.buy_now_lbl.setText(f"💰 {_clip_text(buy_hint_disp, buy_limit)}")
             self.buy_now_lbl.setToolTip(buy_hint_disp)
+            early_gw_txt = str(getattr(plan, "early_gw_component_hint", "") or "").strip()
+            if early_gw_txt and not is_full_build:
+                self.early_gw_hint_lbl.setText(f"◇ {early_gw_txt}")
+                self.early_gw_hint_lbl.setToolTip(early_gw_txt)
+                self.early_gw_hint_lbl.show()
+            else:
+                self.early_gw_hint_lbl.hide()
         else:
             self.next_item_title_lbl.setText("▶ 等待锁定英雄")
             self.next_cost_badge.hide()
@@ -5112,6 +5479,11 @@ class EdgeBuildDrawer(QWidget):
             self.next_reason_lbl.setText("进局自动给出唯一优先出装")
             self.buy_now_lbl.setText("◇ 进局后显示当前金币立刻买什么件")
             self.backup_item_lbl.setText("")
+            self.early_gw_hint_lbl.hide()
+            self.slot_alts_btn.hide()
+            self.slot_alts_popover.hide()
+            self.trap_warnings_bar.set_warnings(())
+            self.skill_order_chip.set_skill_order(None)
 
         # Update Scaled Hero Item Icon + Collapsed Live Pill Gold-Readiness Ring (0ms sync!)
         hero_ico_px = max(24, self.next_icon_lbl.width() - 4)
@@ -5137,7 +5509,9 @@ class EdgeBuildDrawer(QWidget):
                 self.pill_gold_lbl.setText(p_txt)
             if self.pill_gold_lbl.styleSheet() != p_qss:
                 self.pill_gold_lbl.setStyleSheet(p_qss)
-            self.pill_item_ring.setToolTip(f"下件：{target_name}（{'可直买' if pill_aff else f'差 {pill_gap}G'}）")
+            self.pill_item_ring.setToolTip(
+                f"下件：{target_name}（{f'钱够合成 {pill_eff_cost}G' if pill_aff else f'差 {pill_gap}G'}）"
+            )
         else:
             self.pill_item_ring.set_state(load_app_pixmap(28), progress=0.0, ready=False, fallback_text="海")
             p_qss = "border: none; background: transparent; color: #A09B8C; font-size: 9px;"
@@ -5201,6 +5575,43 @@ class EdgeBuildDrawer(QWidget):
                 return
             if nm_clean in seen_names or any(n == nm_clean for _, n in rem_pairs):
                 return
+            if store is not None and nid:
+                try:
+                    decay_res = compute_late_item_decay(
+                        store,
+                        nid,
+                        self._my_items,
+                        game_time=self._match_game_time_s,
+                        selected_augments=my_augs,
+                        owned_complete_count=len(steps_visual) + len(rem_pairs),
+                    )
+                except TypeError:
+                    decay_res = compute_late_item_decay(
+                        store,
+                        nid,
+                        self._my_items,
+                        game_time=self._match_game_time_s,
+                        selected_augments=my_augs,
+                    )
+                if hasattr(decay_res, "suppress_plan") or hasattr(decay_res, "penalty"):
+                    suppress_late = bool(getattr(decay_res, "suppress_plan", False))
+                    raw_pen = getattr(decay_res, "penalty", 0.0)
+                    late_pen = float(raw_pen) if isinstance(raw_pen, (int, float)) else 0.0
+                elif isinstance(decay_res, (tuple, list)):
+                    late_pen = (
+                        float(decay_res[0])
+                        if len(decay_res) >= 1 and isinstance(decay_res[0], (int, float))
+                        else 0.0
+                    )
+                    suppress_late = bool(decay_res[2]) if len(decay_res) >= 3 else False
+                elif isinstance(decay_res, (int, float)):
+                    late_pen = float(decay_res)
+                    suppress_late = False
+                else:
+                    late_pen = 0.0
+                    suppress_late = False
+                if suppress_late or late_pen <= -4.5:
+                    return
             rem_pairs.append((nid, nm_clean))
             if excl_id:
                 rem_excl_ids.append(excl_id)
@@ -5210,17 +5621,36 @@ class EdgeBuildDrawer(QWidget):
                 for iid in self._committed_plan:
                     if not item_is_owned(iid, self._my_items):
                         _append_rem(iid, store.display_item_name(iid, store.get_item_info(iid).name))
-            if adv and adv.build_path:
-                for nm in adv.build_path:
-                    _append_rem("", nm)
-            elif plan is not None:
-                ids = plan.remaining_build_ids
-                for idx, nm in enumerate(plan.remaining_build_path):
-                    iid = ids[idx] if idx < len(ids) else ""
-                    _append_rem(iid, nm)
-            elif coach_primary is not None and adv is not None:
-                for it in adv.next_items:
-                    _append_rem(it.item_id or "", it.name)
+                if plan is not None and (len(steps_visual[:5]) + len(rem_pairs)) < 6:
+                    ids = plan.remaining_build_ids
+                    paths = plan.remaining_build_path
+                    if ids:
+                        for idx, iid in enumerate(ids):
+                            if (len(steps_visual[:5]) + len(rem_pairs)) >= 6:
+                                break
+                            nm = (
+                                paths[idx]
+                                if idx < len(paths)
+                                else store.display_item_name(iid, store.get_item_info(iid).name)
+                            )
+                            _append_rem(iid, nm)
+                    elif paths:
+                        for nm in paths:
+                            if (len(steps_visual[:5]) + len(rem_pairs)) >= 6:
+                                break
+                            _append_rem("", nm)
+            elif not self._committed_plan:
+                if adv and adv.build_path:
+                    for nm in adv.build_path:
+                        _append_rem("", nm)
+                elif plan is not None:
+                    ids = plan.remaining_build_ids
+                    for idx, nm in enumerate(plan.remaining_build_path):
+                        iid = ids[idx] if idx < len(ids) else ""
+                        _append_rem(iid, nm)
+                elif coach_primary is not None and adv is not None:
+                    for it in adv.next_items:
+                        _append_rem(it.item_id or "", it.name)
 
         # Fit full 6-slot build on ONE row: at 6/6 full build show all 6 owned slots & ZERO fake 7th item!
         if is_full_build:
@@ -5236,11 +5666,15 @@ class EdgeBuildDrawer(QWidget):
             for idx, (iid, nm) in enumerate(rem_pairs[:max_future]):
                 final_steps.append((iid, nm, "next" if idx == 0 else "future"))
 
-        # Explicit build-pivot comparison strip inside roadmap_card (signature-deduplicated)
+        # Explicit replacement suggestion or build-pivot comparison strip inside roadmap_card
         pivot_txt = (
-            plan.pivot_banner_text.strip()
-            if (plan is not None and not is_full_build and plan.pivot_banner_text)
-            else ""
+            ai_replace_banner
+            or local_replace_banner
+            or (
+                plan.pivot_banner_text.strip()
+                if (plan is not None and not is_full_build and plan.pivot_banner_text)
+                else ""
+            )
         )
         if pivot_txt != self._last_pivot_banner_text:
             self._last_pivot_banner_text = pivot_txt
@@ -5304,25 +5738,14 @@ class EdgeBuildDrawer(QWidget):
             self.coach_content_lbl.setText(txt)
             self.coach_content_lbl.setToolTip(adv.tactical_summary or adv.augment_pick_advice or txt)
 
-        # P0-7: 1-line next_augment_goal capsule (shown only when non-empty and < 4 augments)
-        raw_goal = str(getattr(adv, "next_augment_goal", "") or "").strip() if adv is not None else ""
-        if raw_goal and len(self._selected_augments) < 4:
-            goal_cap = max(24, int((norm_w - 36.0) / 8.5))
-            goal_txt = f"下轮海克斯：{_clip_text(raw_goal, goal_cap)}"
-            goal_tip = f"下轮海克斯：{raw_goal}"
-            if self.next_aug_goal_lbl.text() != goal_txt:
-                self.next_aug_goal_lbl.setText(goal_txt)
-            if self.next_aug_goal_lbl.toolTip() != goal_tip:
-                self.next_aug_goal_lbl.setToolTip(goal_tip)
-            if self.next_aug_goal_lbl.isHidden():
-                self.next_aug_goal_lbl.show()
-        else:
-            if self.next_aug_goal_lbl.text():
-                self.next_aug_goal_lbl.setText("")
-            if self.next_aug_goal_lbl.toolTip():
-                self.next_aug_goal_lbl.setToolTip("")
-            if not self.next_aug_goal_lbl.isHidden():
-                self.next_aug_goal_lbl.hide()
+        # Midgame build drawer stays focused on items & threat context;
+        # augment guidance lives exclusively in opening_brief_card & AugmentOverlay.
+        if self.next_aug_goal_lbl.text():
+            self.next_aug_goal_lbl.setText("")
+        if self.next_aug_goal_lbl.toolTip():
+            self.next_aug_goal_lbl.setToolTip("")
+        if not self.next_aug_goal_lbl.isHidden():
+            self.next_aug_goal_lbl.hide()
 
     def _set_cost_badge(self, eff_cost: int, affordable: bool, gap: int) -> None:
         self._cost_badge_state = (eff_cost, affordable, gap) if eff_cost > 0 else None
@@ -5332,7 +5755,7 @@ class EdgeBuildDrawer(QWidget):
             return
         m = self._metrics()
         if affordable:
-            txt = f"可直买 {eff_cost}G"
+            txt = f"合成 {eff_cost}G"
             qss = (
                 "background-color: rgba(9, 194, 105, 45); border: 1px solid #09C269; "
                 f"border-radius: 2px; padding: {m.px(1)}px {m.px(5)}px; color: #6EE7B7; "
@@ -5562,6 +5985,13 @@ class EdgeBuildDrawer(QWidget):
         self.aug_chips_wrap.updateGeometry()
         self.aug_frame.updateGeometry()
 
+    def _on_transmute_candidate_clicked(self, aid: str, _disp: str = "") -> None:
+        if aid and self._on_resolve_transmute:
+            self._on_resolve_transmute(str(aid))
+        self._clear_combo_input(self.transmute_combo)
+        self.transmute_cand_list.hide()
+        self._exit_text_input_mode(restore_game=True)
+
     def _handle_manual_resolve_transmute(self) -> None:
         target_rar = self._pending_transmute.target_rarity if self._pending_transmute is not None else None
         aid = self._resolve_augment_id_from_input(
@@ -5570,28 +6000,30 @@ class EdgeBuildDrawer(QWidget):
             target_rarity=target_rar,
         )
         if aid:
-            if self._on_resolve_transmute:
-                self._on_resolve_transmute(str(aid))
-            self._clear_combo_input(self.transmute_combo)
-            self._exit_text_input_mode(restore_game=True)
+            self._on_transmute_candidate_clicked(str(aid), "")
 
     def _handle_dismiss_transmute(self) -> None:
+        self.transmute_cand_list.hide()
         self.transmute_bar.hide()
         if self._text_input_active and self.aug_manual_row.isHidden() and self.item_manual_row.isHidden():
             self._exit_text_input_mode(restore_game=True)
         if self._on_dismiss_transmute:
             self._on_dismiss_transmute()
 
+    def _on_aug_candidate_clicked(self, aid: str, _disp: str = "") -> None:
+        if aid and self._on_select_augment:
+            self._on_select_augment(str(aid))
+        self._clear_combo_input(self.aug_add_combo)
+        self.aug_cand_list.hide()
+        self.aug_manual_row.hide()
+        self._exit_text_input_mode(restore_game=True)
+        if self._expanded and self.isVisible():
+            self._reposition_right_edge()
+
     def _handle_manual_add_augment(self) -> None:
         aid = self._resolve_augment_id_from_input(self.aug_add_combo, self._all_augment_entries)
         if aid:
-            if self._on_select_augment:
-                self._on_select_augment(str(aid))
-            self._clear_combo_input(self.aug_add_combo)
-            self.aug_manual_row.hide()
-            self._exit_text_input_mode(restore_game=True)
-            if self._expanded and self.isVisible():
-                self._reposition_right_edge()
+            self._on_aug_candidate_clicked(str(aid), "")
 
     def _handle_call_coach(self) -> None:
         self._emit_subcard_action("toolbar_coach_btn", "click", {})
@@ -5606,9 +6038,24 @@ class EdgeBuildDrawer(QWidget):
             patch, mode, band = data
             self._on_switch_dataset(patch, mode, band)
 
+    def reset_manual_hero_selection(self) -> None:
+        """Reset hero selector back to auto-follow on match entry or exit."""
+        self.hero_combo.blockSignals(True)
+        try:
+            if self.hero_combo.count() > 0 and self.hero_combo.itemData(0) == "__auto__":
+                self.hero_combo.setCurrentIndex(0)
+            else:
+                self.hero_combo.setCurrentIndex(-1)
+        finally:
+            self.hero_combo.blockSignals(False)
+
     def _handle_manual_hero(self, idx: int) -> None:
         if self._updating_combos or idx < 0:
             return
         hid = self.hero_combo.itemData(idx)
+        if hid == "__auto__":
+            if self._on_manual_hero:
+                self._on_manual_hero("")
+            return
         if hid and self._on_manual_hero:
             self._on_manual_hero(str(hid))

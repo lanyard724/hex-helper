@@ -1,0 +1,1390 @@
+{
+  "schema_version": 1,
+  "source": "public_mechanics_baseline_pending_empirical",
+  "heroes": {
+    "1": {
+      "name": "安妮",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q返蓝与单体爆发",
+      "is_special": false
+    },
+    "2": {
+      "name": "奥拉夫",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q拾斧减速与E真伤",
+      "is_special": false
+    },
+    "3": {
+      "name": "加里奥",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q清线消耗与W减伤",
+      "is_special": false
+    },
+    "4": {
+      "name": "崔斯特",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q消耗与W控牌冷却",
+      "is_special": false
+    },
+    "5": {
+      "name": "赵信",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W主输出与E突进冷却",
+      "is_special": false
+    },
+    "6": {
+      "name": "厄加特",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W满级常驻开关质变",
+      "is_special": false
+    },
+    "7": {
+      "name": "乐芙兰",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W位移清线与爆发冷却",
+      "is_special": false
+    },
+    "8": {
+      "name": "弗拉基米尔",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q续航与E群体爆发",
+      "is_special": false
+    },
+    "9": {
+      "name": "费德提克",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W吸血续航与Q恐惧时长",
+      "is_special": false
+    },
+    "10": {
+      "name": "凯尔",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "Q/E主副随流派切换 · 待实盘统计",
+      "is_special": false
+    },
+    "11": {
+      "name": "易",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q阿尔法突袭与E真伤",
+      "is_special": false
+    },
+    "12": {
+      "name": "阿利斯塔",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q击飞冷却与W二连",
+      "is_special": false
+    },
+    "13": {
+      "name": "瑞兹",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q主伤害与E涌动冷却",
+      "is_special": false
+    },
+    "14": {
+      "name": "赛恩",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q控制清线与W护盾",
+      "is_special": false
+    },
+    "15": {
+      "name": "希维尔",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q消耗与W弹射攻速",
+      "is_special": false
+    },
+    "16": {
+      "name": "索拉卡",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W治疗冷却与Q星落",
+      "is_special": false
+    },
+    "17": {
+      "name": "提莫",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E持续毒伤与Q致盲",
+      "is_special": false
+    },
+    "18": {
+      "name": "崔丝塔娜",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E爆裂火花与Q攻速",
+      "is_special": false
+    },
+    "19": {
+      "name": "沃里克",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "20": {
+      "name": "努努和威朗普",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q回复与E控制留人",
+      "is_special": false
+    },
+    "21": {
+      "name": "厄运小姐",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · AD流主Q副W",
+      "is_special": false
+    },
+    "22": {
+      "name": "艾希",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W万箭消耗与Q攻速",
+      "is_special": false
+    },
+    "23": {
+      "name": "泰达米尔",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q攻击力回复与E位移",
+      "is_special": false
+    },
+    "24": {
+      "name": "贾克斯",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W蓄力普攻与E反击冷却",
+      "is_special": false
+    },
+    "25": {
+      "name": "莫甘娜",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q禁锢时长与W消耗",
+      "is_special": false
+    },
+    "26": {
+      "name": "基兰",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "副W与副E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "27": {
+      "name": "辛吉德",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q毒雾与E过肩摔",
+      "is_special": false
+    },
+    "28": {
+      "name": "伊芙琳",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q爆发与W魅惑减抗",
+      "is_special": false
+    },
+    "29": {
+      "name": "图奇",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E毒性爆发与Q潜行攻速",
+      "is_special": false
+    },
+    "30": {
+      "name": "卡尔萨斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q主输出与E持续AoE",
+      "is_special": false
+    },
+    "31": {
+      "name": "科加斯",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q击飞消耗与W沉默",
+      "is_special": false
+    },
+    "32": {
+      "name": "阿木木",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "33": {
+      "name": "拉莫斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q滚动冷却与E嘲讽",
+      "is_special": false
+    },
+    "34": {
+      "name": "艾尼维亚",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E双倍冰刺与Q控制",
+      "is_special": false
+    },
+    "35": {
+      "name": "萨科",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "AD/AP主副技能分化 · 待实盘统计",
+      "is_special": false
+    },
+    "36": {
+      "name": "蒙多医生",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q飞刀消耗与E攻击力",
+      "is_special": false
+    },
+    "37": {
+      "name": "娑娜",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "38": {
+      "name": "卡萨丁",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主副技能随版本分化 · 待实盘统计",
+      "is_special": false
+    },
+    "39": {
+      "name": "艾瑞莉娅",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q斩杀突进与E比翼冷却",
+      "is_special": false
+    },
+    "40": {
+      "name": "迦娜",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主E与主W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "41": {
+      "name": "普朗克",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q枪火与E火药桶充能",
+      "is_special": false
+    },
+    "42": {
+      "name": "库奇",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q爆发消耗与E破甲",
+      "is_special": false
+    },
+    "43": {
+      "name": "卡尔玛",
+      "max_order": "主Q副E",
+      "priority": "Q>E>W",
+      "early_6": null,
+      "note": "R天生可用 · Q>E>W",
+      "is_special": true
+    },
+    "44": {
+      "name": "塔里克",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "副Q与副W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "45": {
+      "name": "维迦",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "副W与副E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "48": {
+      "name": "特朗德尔",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q撕咬与W冰域移速攻速",
+      "is_special": false
+    },
+    "50": {
+      "name": "斯维因",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q核心输出与W减速范围",
+      "is_special": false
+    },
+    "51": {
+      "name": "凯特琳",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q清线消耗与W夹子冷却",
+      "is_special": false
+    },
+    "53": {
+      "name": "布里茨",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q飞爪冷却与E击飞",
+      "is_special": false
+    },
+    "54": {
+      "name": "墨菲特",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q消耗加速与E拍地减攻速",
+      "is_special": false
+    },
+    "55": {
+      "name": "卡特琳娜",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q弹射匕首与E瞬步冷却",
+      "is_special": false
+    },
+    "56": {
+      "name": "魔腾",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q攻击力加速与E恐惧",
+      "is_special": false
+    },
+    "57": {
+      "name": "茂凯",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · 坦克流主Q副W",
+      "is_special": false
+    },
+    "58": {
+      "name": "雷克顿",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q回复清线与E位移冷却",
+      "is_special": false
+    },
+    "59": {
+      "name": "嘉文四世",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q破甲伤害与E军旗攻速",
+      "is_special": false
+    },
+    "60": {
+      "name": "伊莉丝",
+      "max_order": "主Q副W",
+      "priority": "Q>W>E",
+      "early_6": null,
+      "note": "变形无R升级 · Q>W>E",
+      "is_special": true
+    },
+    "61": {
+      "name": "奥莉安娜",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q控球冷却与W加速爆发",
+      "is_special": false
+    },
+    "62": {
+      "name": "孙悟空",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q破甲冷却与E攻速",
+      "is_special": false
+    },
+    "63": {
+      "name": "布兰德",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W烈焰范围与E引燃扩散",
+      "is_special": false
+    },
+    "64": {
+      "name": "李青",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q回音击与W金钟罩冷却",
+      "is_special": false
+    },
+    "67": {
+      "name": "薇恩",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主W随出装分化 · 待实盘统计",
+      "is_special": false
+    },
+    "68": {
+      "name": "兰博",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q纵火与E减速减抗",
+      "is_special": false
+    },
+    "69": {
+      "name": "卡西奥佩娅",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E毒牙连发与Q移速",
+      "is_special": false
+    },
+    "72": {
+      "name": "斯卡纳",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "重做后副技能分化 · 待实盘统计",
+      "is_special": false
+    },
+    "74": {
+      "name": "黑默丁格",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "大乱斗主W与主Q分化 · 待实盘统计",
+      "is_special": false
+    },
+    "75": {
+      "name": "内瑟斯",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · 坦克叠Q流主Q副W",
+      "is_special": false
+    },
+    "76": {
+      "name": "奈德丽",
+      "max_order": "主Q副E",
+      "priority": "Q>E>W",
+      "early_6": null,
+      "note": "变形无R升级 · Q>E>W",
+      "is_special": true
+    },
+    "77": {
+      "name": "乌迪尔",
+      "max_order": "特殊加点",
+      "priority": "R>W>E 或 Q>E>W",
+      "early_6": null,
+      "note": "四姿态灵活切换 · 主R或主Q",
+      "is_special": true
+    },
+    "78": {
+      "name": "波比",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q百分比伤害与E壁咚冷却",
+      "is_special": false
+    },
+    "79": {
+      "name": "古拉加斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q滚动酒桶与E肉弹冷却",
+      "is_special": false
+    },
+    "80": {
+      "name": "潘森",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q长矛消耗与E格挡冷却",
+      "is_special": false
+    },
+    "81": {
+      "name": "伊泽瑞尔",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q秘术射击与E位移冷却",
+      "is_special": false
+    },
+    "82": {
+      "name": "莫德凯撒",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q孤立爆发与E法穿冷却",
+      "is_special": false
+    },
+    "83": {
+      "name": "约里克",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q铲击与E迷雾减速",
+      "is_special": false
+    },
+    "84": {
+      "name": "阿卡丽",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q寒影与E隼舞爆发",
+      "is_special": false
+    },
+    "85": {
+      "name": "凯南",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q手里剑与W奥义电涌",
+      "is_special": false
+    },
+    "86": {
+      "name": "盖伦",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E审判主输出与Q加速沉默",
+      "is_special": false
+    },
+    "89": {
+      "name": "蕾欧娜",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W双抗坦度与E突进冷却",
+      "is_special": false
+    },
+    "90": {
+      "name": "玛尔扎哈",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E煞星幻象与Q沉默冷却",
+      "is_special": false
+    },
+    "91": {
+      "name": "泰隆",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W斩草消耗与Q近战爆发",
+      "is_special": false
+    },
+    "92": {
+      "name": "锐雯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q折翼之舞与E护盾位移",
+      "is_special": false
+    },
+    "96": {
+      "name": "克格莫",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · AD流主W副Q",
+      "is_special": false
+    },
+    "98": {
+      "name": "慎",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q暮光强击与E嘲讽冷却",
+      "is_special": false
+    },
+    "99": {
+      "name": "拉克丝",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E透光奇点与Q禁锢冷却",
+      "is_special": false
+    },
+    "101": {
+      "name": "泽拉斯",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q超远消耗与W减速爆发",
+      "is_special": false
+    },
+    "102": {
+      "name": "希瓦娜",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "AD/AP加点分化 · 待实盘统计",
+      "is_special": false
+    },
+    "103": {
+      "name": "阿狸",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q欺诈宝珠与W妖异狐火",
+      "is_special": false
+    },
+    "104": {
+      "name": "格雷福斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q穷途末路与E护甲位移",
+      "is_special": false
+    },
+    "105": {
+      "name": "菲兹",
+      "max_order": "主E副W",
+      "priority": "R>E>W>Q",
+      "early_6": null,
+      "note": "公开机制基准 · E古灵精怪与W海石三叉戟",
+      "is_special": false
+    },
+    "106": {
+      "name": "沃利贝尔",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W撕咬回复与Q追击移速",
+      "is_special": false
+    },
+    "107": {
+      "name": "雷恩加尔",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "副W与副E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "110": {
+      "name": "韦鲁斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · 穿甲消耗流主Q副E",
+      "is_special": false
+    },
+    "111": {
+      "name": "诺提勒斯",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q出钩冷却与W护盾",
+      "is_special": false
+    },
+    "112": {
+      "name": "维克托",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E死亡射线清线与Q护盾",
+      "is_special": false
+    },
+    "113": {
+      "name": "瑟庄妮",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W凛冬之怒与Q极寒冷却",
+      "is_special": false
+    },
+    "114": {
+      "name": "菲奥娜",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q空破斩冷却与E暴击",
+      "is_special": false
+    },
+    "115": {
+      "name": "吉格斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q弹跳炸弹与E雷区封路",
+      "is_special": false
+    },
+    "117": {
+      "name": "璐璐",
+      "max_order": "主E副W",
+      "priority": "R>E>W>Q",
+      "early_6": null,
+      "note": "公开机制基准 · E护盾与W变羊/攻速",
+      "is_special": false
+    },
+    "119": {
+      "name": "德莱文",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q旋转飞斧与W移速攻速",
+      "is_special": false
+    },
+    "120": {
+      "name": "赫卡里姆",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q暴走输出与W续航双抗",
+      "is_special": false
+    },
+    "121": {
+      "name": "卡兹克",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q孤立爆发与W减速消耗",
+      "is_special": false
+    },
+    "122": {
+      "name": "德莱厄斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q外圈回复与E破甲冷却",
+      "is_special": false
+    },
+    "126": {
+      "name": "杰斯",
+      "max_order": "主Q副W",
+      "priority": "Q>W>E",
+      "early_6": null,
+      "note": "无传统R级 · Q>W>E",
+      "is_special": true
+    },
+    "127": {
+      "name": "丽桑卓",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q寒冰碎片与W冰霜禁锢",
+      "is_special": false
+    },
+    "131": {
+      "name": "黛安娜",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q新月打击与W护盾",
+      "is_special": false
+    },
+    "133": {
+      "name": "奎因",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主W随出装分化 · 待实盘统计",
+      "is_special": false
+    },
+    "134": {
+      "name": "辛德拉",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q暗黑法球与E推球冷却",
+      "is_special": false
+    },
+    "136": {
+      "name": "奥瑞利安索尔",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q吐息主输出与E斩杀范围",
+      "is_special": false
+    },
+    "141": {
+      "name": "凯隐",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q巨镰斩冷却与W消耗",
+      "is_special": false
+    },
+    "142": {
+      "name": "佐伊",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q飞星爆发与E催眠气泡",
+      "is_special": false
+    },
+    "143": {
+      "name": "婕拉",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "145": {
+      "name": "卡莎",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · AD流主Q副E",
+      "is_special": false
+    },
+    "147": {
+      "name": "萨勒芬妮",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "AP/软辅主副分化 · 待实盘统计",
+      "is_special": false
+    },
+    "150": {
+      "name": "纳尔",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q投掷冷却与W百分比",
+      "is_special": false
+    },
+    "154": {
+      "name": "扎克",
+      "max_order": "主E副W",
+      "priority": "R>E>W>Q",
+      "early_6": null,
+      "note": "公开机制基准 · E开团距离与W百分比",
+      "is_special": false
+    },
+    "157": {
+      "name": "亚索",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q斩钢闪与E踏前斩",
+      "is_special": false
+    },
+    "161": {
+      "name": "维克兹",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q等离子消耗与W清线",
+      "is_special": false
+    },
+    "163": {
+      "name": "塔莉垭",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q石穿主输出与E撒石阵",
+      "is_special": false
+    },
+    "164": {
+      "name": "卡蜜尔",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q真伤爆发与E钩索冷却",
+      "is_special": false
+    },
+    "166": {
+      "name": "阿克尚",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q回旋镖与E荡索冷却",
+      "is_special": false
+    },
+    "200": {
+      "name": "卑尔维斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q位移与E减伤吸血",
+      "is_special": false
+    },
+    "201": {
+      "name": "布隆",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q寒冬之咬与E举盾减伤",
+      "is_special": false
+    },
+    "202": {
+      "name": "烬",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q曼舞手雷与W禁锢冷却",
+      "is_special": false
+    },
+    "203": {
+      "name": "千珏",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q位移攻速与W领域冷却",
+      "is_special": false
+    },
+    "221": {
+      "name": "泽丽",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q主输出与E翻墙冷却",
+      "is_special": false
+    },
+    "222": {
+      "name": "金克丝",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q炮形态射程与W减速",
+      "is_special": false
+    },
+    "223": {
+      "name": "塔姆",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q巨舌鞭笞与W深渊潜航",
+      "is_special": false
+    },
+    "233": {
+      "name": "贝蕾亚",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W狂热主输出与Q破甲冷却",
+      "is_special": false
+    },
+    "234": {
+      "name": "佛耶戈",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q破败打击与E潜行攻速",
+      "is_special": false
+    },
+    "235": {
+      "name": "赛娜",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q穿透治疗与W禁锢",
+      "is_special": false
+    },
+    "236": {
+      "name": "卢锡安",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q圣光消耗与E冷却",
+      "is_special": false
+    },
+    "238": {
+      "name": "劫",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q飞镖消耗与E冷却减速",
+      "is_special": false
+    },
+    "240": {
+      "name": "克烈",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q飞索拉扯与W暴烈四击",
+      "is_special": false
+    },
+    "245": {
+      "name": "艾克",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q清线消耗与E位移冷却",
+      "is_special": false
+    },
+    "246": {
+      "name": "奇亚娜",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q核心爆发与W元素移速",
+      "is_special": false
+    },
+    "254": {
+      "name": "蔚",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q强能冲拳与W破甲攻速",
+      "is_special": false
+    },
+    "266": {
+      "name": "亚托克斯",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q三段核心与E位移吸血",
+      "is_special": false
+    },
+    "267": {
+      "name": "娜美",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W弹射治疗与E增益",
+      "is_special": false
+    },
+    "268": {
+      "name": "阿兹尔",
+      "max_order": "主W副Q",
+      "priority": "R>W>Q>E",
+      "early_6": null,
+      "note": "公开机制基准 · W沙兵主输出与Q调位",
+      "is_special": false
+    },
+    "350": {
+      "name": "悠米",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E护盾攻速与Q飞弹",
+      "is_special": false
+    },
+    "360": {
+      "name": "莎弥拉",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q交火与E突进攻速",
+      "is_special": false
+    },
+    "412": {
+      "name": "锤石",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q出钩冷却与W灯笼护盾",
+      "is_special": false
+    },
+    "420": {
+      "name": "俄洛伊",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "421": {
+      "name": "雷克塞",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q主力输出与E隧道冷却",
+      "is_special": false
+    },
+    "427": {
+      "name": "艾翁",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E种豆护盾与Q根深蒂固",
+      "is_special": false
+    },
+    "429": {
+      "name": "卡莉丝塔",
+      "max_order": "主E副Q",
+      "priority": "R>E>Q>W",
+      "early_6": null,
+      "note": "公开机制基准 · E撕裂斩杀与Q穿刺",
+      "is_special": false
+    },
+    "432": {
+      "name": "巴德",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q束缚冷却与W祭坛治疗",
+      "is_special": false
+    },
+    "497": {
+      "name": "洛",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W盛大登场与E护盾",
+      "is_special": false
+    },
+    "498": {
+      "name": "霞",
+      "max_order": "主E副W",
+      "priority": "R>E>W>Q",
+      "early_6": null,
+      "note": "公开机制基准 · E倒钩爆发与W攻速移速",
+      "is_special": false
+    },
+    "516": {
+      "name": "奥恩",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W风箱炎息与E撞击冷却",
+      "is_special": false
+    },
+    "517": {
+      "name": "塞拉斯",
+      "max_order": "主W副E",
+      "priority": "R>W>E>Q",
+      "early_6": null,
+      "note": "公开机制基准 · W弑君回复与E位移冷却",
+      "is_special": false
+    },
+    "518": {
+      "name": "妮蔻",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q盛开花朵与E禁锢",
+      "is_special": false
+    },
+    "523": {
+      "name": "厄斐琉斯",
+      "max_order": "特殊加点",
+      "priority": "AD/AS/穿甲",
+      "early_6": null,
+      "note": "无常规加点 · 优先主Q/主W属性点",
+      "is_special": true
+    },
+    "526": {
+      "name": "芮尔",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "重做后主Q/主W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "555": {
+      "name": "派克",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q透骨尖钉与E魅影冷却",
+      "is_special": false
+    },
+    "711": {
+      "name": "薇古丝",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q清线消耗与W护盾爆发",
+      "is_special": false
+    },
+    "777": {
+      "name": "永恩",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q斩钢闪与E破绽冷却",
+      "is_special": false
+    },
+    "799": {
+      "name": "安蓓萨",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "新英雄 · 待实盘统计",
+      "is_special": false
+    },
+    "800": {
+      "name": "梅尔",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "新英雄 · 待实盘统计",
+      "is_special": false
+    },
+    "804": {
+      "name": "芸阿娜",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "新英雄 · 待实盘统计",
+      "is_special": false
+    },
+    "805": {
+      "name": "洛克",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "新英雄 · 待实盘统计",
+      "is_special": false
+    },
+    "875": {
+      "name": "瑟提",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主Q与主W分化 · 待实盘统计",
+      "is_special": false
+    },
+    "876": {
+      "name": "莉莉娅",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "副W与副E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "887": {
+      "name": "格温",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q快刀剪乱与E位移攻速",
+      "is_special": false
+    },
+    "888": {
+      "name": "烈娜塔 · 戈拉斯克",
+      "max_order": "主E副W",
+      "priority": "R>E>W>Q",
+      "early_6": null,
+      "note": "公开机制基准 · E护盾消耗与W及时救难",
+      "is_special": false
+    },
+    "893": {
+      "name": "阿萝拉",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q咒术爆发与E位移消耗",
+      "is_special": false
+    },
+    "895": {
+      "name": "尼菈",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q无形之刃与E位移冷却",
+      "is_special": false
+    },
+    "897": {
+      "name": "奎桑提",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q主输出与W减伤控制",
+      "is_special": false
+    },
+    "901": {
+      "name": "斯莫德",
+      "max_order": "主Q副W",
+      "priority": "R>Q>W>E",
+      "early_6": null,
+      "note": "公开机制基准 · Q吐息叠层与W减速清线",
+      "is_special": false
+    },
+    "902": {
+      "name": "米利欧",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "主W与主E分化 · 待实盘统计",
+      "is_special": false
+    },
+    "904": {
+      "name": "亚恒",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "新英雄 · 待实盘统计",
+      "is_special": false
+    },
+    "910": {
+      "name": "彗",
+      "max_order": "主Q副E",
+      "priority": "R>Q>E>W",
+      "early_6": null,
+      "note": "公开机制基准 · Q灾厄消耗与E控制冷却",
+      "is_special": false
+    },
+    "950": {
+      "name": "纳亚菲利",
+      "max_order": null,
+      "priority": null,
+      "early_6": null,
+      "note": "技能改版后主副待实盘统计",
+      "is_special": false
+    }
+  }
+}

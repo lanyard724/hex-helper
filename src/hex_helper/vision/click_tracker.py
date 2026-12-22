@@ -210,6 +210,14 @@ class ClickTracker:
         self.record_cursor_sample(ts, hovered_slot, clicked=clicked, pos=pos, in_reroll_zone=in_reroll_zone)
         return self.last_clicked_slot
 
+    def drain_unfocused_input(self) -> None:
+        """Consume latched VK_LBUTTON low-bit while unfocused so Alt-Tab return never triggers a phantom click."""
+        try:
+            state = int(_user32.GetAsyncKeyState(VK_LBUTTON))
+            self._was_down = bool(state & 0x8000)
+        except Exception:
+            self._was_down = False
+
     @staticmethod
     def _resolve_fast_vanish_tiebreak(
         vanish_diffs: dict[int, float],

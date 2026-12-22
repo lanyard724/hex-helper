@@ -37,6 +37,12 @@ from hex_helper.scoring.matchup_optimizer import (
     analyze_inventory_slots,
     infer_unified_hero_profile,
 )
+from hex_helper.scoring.augment_live_stats import (
+    apply_haste_1098_to_advice,
+    evaluate_haste_1098_live_adjustment,
+)
+from hex_helper.scoring.augment_stage_matchup import compute_stage_and_damage_matchup_shift
+from hex_helper.scoring.snowball_policy import evaluate_snowball_availability
 from hex_helper.scoring.tier import score_hero_augment
 
 AXIS_LABELS: dict[str, str] = {
@@ -146,7 +152,7 @@ def effective_augment_round(
 ) -> int:
     """Compute true augment round floored by champion level milestone (prevents mid-game join miscount)."""
     base = int(explicit_round) if int(explicit_round or 0) > 0 else (int(selected_count or 0) + 1)
-    return max(1, min(4, max(base, level_milestone_round(my_level))))
+    return max(1, min(6, max(base, level_milestone_round(my_level))))
 
 
 def _is_manaless_hero(hero_id: str, my_stats: Mapping[str, Any] | None) -> bool:
@@ -198,6 +204,20 @@ def evaluate_augment_round_decay(
         return _owned_component_credit(store, item_id, list(my_items))[0]
 
     # A. Multi-item & conditional kill quests
+    if aug_id == "1098":  # 急急小子 (技能急速转化移速，R3/R4 实时急速连续折价)
+        h1098 = evaluate_haste_1098_live_adjustment(
+            store,
+            hero_id,
+            my_items,
+            selected_augments,
+            eff_round=eff_round,
+            game_time_s=game_time_s,
+            my_stats=my_stats,
+        )
+        if h1098.verdict == "round_decay":
+            return (h1098.delta, h1098.label, h1098.reason)
+        return None
+
     if aug_id == "2141":  # 终极九头蛇
         hydra_set = set(_HYDRA_QUEST_ITEMS)
         owned_h = sum(1 for c in comp_ids if c in hydra_set)
@@ -537,7 +557,7 @@ _NAME_AXIS_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("循环", "急速", "尤里卡", "面包", "冲拳"), "HASTE_LOOP"),
     (("炼狱", "灼烧", "火", "侵蚀", "献祭", "蜜蜂"), "BURN_DOT"),
     (("坦克", "巨人", "钢化", "生命", "护甲", "巨像", "不动如山", "重量级", "坚不可破"), "TANK_HP"),
-    (("护盾", "治疗", "急救", "屏障", "风语者", "蝴蝶", "死亡之环", "全心为你", "治愈", "拯救"), "SHIELD_HEAL"),
+    (("护盾", "治疗", "急救", "风语者", "蝴蝶", "死亡之环", "全心为你", "治愈"), "SHIELD_HEAL"),
     (("终极", "大招", "杀戮时间", "精怪魔法"), "ULT_CYCLE"),
     (("身法", "闪现", "疾奔", "雪球", "逃跑", "快步", "练腿"), "MOBILITY_DASH"),
     (("质变", "潘朵拉", "属性", "捐赠", "夺金", "命运之武器", "大腕"), "GAMBLE_HIGHROLL"),
@@ -594,6 +614,7 @@ class ComboPlan:
     opening_combos: tuple[ActiveComboProgress, ...]
     avoid_summary: str
     round_index: int = 1
+    selected_count: int | None = None
 
     def to_coach_dict(self, picker_verdict: PickerComboVerdict | None = None) -> dict[str, Any]:
         return export_combo_coach_context(self, picker_verdict)
@@ -611,6 +632,9 @@ class PickerCardComboAdvice:
     reason: str
     combo_name: str
     gamble: bool
+    stage_shift: float = 0.0
+    damage_matchup_shift: float = 0.0
+    matchup_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -620,6 +644,7 @@ class PickerComboVerdict:
     best_slot_index: int
     reroll_advice: str
     round_index: int = 1
+    stage_matchup_summary: str = ""
 
 
 def _aug_name_rarity(store: DataStore | None, augment_id: str) -> tuple[str, str]:
@@ -802,7 +827,11 @@ def _extract_comp_signals(
         sum(1 for p in enemy_profs if p in _RANGED_SQUISHY_PROFILE_TOKENS),
     )
 
-    is_multi_tank = (enemy_tank_count >= 2) or (enemy_hp_score >= 3.2) or (enemy_armor_score >= 3.0)
+    is_multi_tank = (
+        (enemy_tank_count >= 2)
+        or (enemy_hp_score >= 3.2 and enemy_tank_count >= 1)
+        or (enemy_armor_score >= 3.2)
+    )
     is_dive_or_fragile = (
         enemy_ad_burst >= 2.2
         or enemy_ap_burst >= 2.2
@@ -1010,6 +1039,7 @@ def infer_match_build_profile(
 ) -> MatchBuildProfile:
     """Infer live match build direction and anti-synergy axes from owned augments + inventory + hero."""
     db = get_augment_combo_db()
+    sp_db = get_special_augment_db()
     owned_ids = [str(a).strip() for a in selected_augments if str(a).strip()]
     owned_set = set(owned_ids)
     hid = str(hero_id).strip() if hero_id else ""
@@ -1047,7 +1077,17 @@ def infer_match_build_profile(
     for aid in owned_ids:
         axes = infer_augment_axes(store, aid, hero_id=hid or None, data_band_mode=data_band_mode)
         nm, _ = _aug_name_rarity(store, aid)
+        sp_raw = sp_db.get_by_id(aid)
+        sp_res = _resolve_special_for_hero(store, aid, hid or None, data_band_mode=data_band_mode)
+        tank_shift_gated_off = bool(
+            sp_raw is not None
+            and sp_raw.force_item_gate
+            and sp_raw.shifts_profile == "TANK"
+            and (sp_res is None or not sp_res.shifts_profile)
+        )
         for ax in axes:
+            if tank_shift_gated_off and ax == "TANK_HP":
+                continue
             _bump_axis(ax, 2.4)
             if ax in ("AP_SPELL", "BURN_DOT"):
                 profile_scores["AP"] += 2.2
@@ -1060,15 +1100,16 @@ def infer_match_build_profile(
             elif ax == "SHIELD_HEAL":
                 profile_scores["SUPPORT"] += 2.6
 
-        sp = _resolve_special_for_hero(store, aid, hid or None, data_band_mode=data_band_mode)
-        if sp is not None and sp.shifts_profile:
-            sp_prof = sp.shifts_profile.upper()
+        if sp_res is not None and sp_res.shifts_profile:
+            sp_prof = sp_res.shifts_profile.upper()
             if sp_prof in profile_scores:
                 profile_scores[sp_prof] += 3.8
                 evidence.append(f"已选【{nm}】锁定 {sp_prof}")
 
         for rule in db.combos_for_augment(aid):
             if aid in rule.core_augments:
+                if tank_shift_gated_off and rule.profile == "TANK":
+                    continue
                 h_match = bool(hid and hid in rule.hero_bonus)
                 bonus = 3.2 if h_match else 2.0
                 if rule.profile in profile_scores:
@@ -1345,7 +1386,7 @@ def build_combo_plan(
     hero_name = hero.name if hero is not None else "未锁定英雄"
     owned_ids = [str(a).strip() for a in selected_augments if str(a).strip()]
     owned_set = set(owned_ids)
-    round_index = min(4, len(owned_ids) + 1)
+    round_index = min(6, len(owned_ids) + 1)
 
     profile = infer_match_build_profile(
         store,
@@ -1462,6 +1503,7 @@ def build_combo_plan(
             opening_combos=tuple(opening_combos),
             avoid_summary=avoid_summary,
             round_index=round_index,
+            selected_count=len(owned_ids),
         )
 
     # Candidate follow-up augments to chase / save reroll dice for
@@ -1703,6 +1745,7 @@ def build_combo_plan(
         opening_combos=tuple(opening_combos),
         avoid_summary=avoid_summary,
         round_index=round_index,
+        selected_count=len(owned_ids),
     )
 
 
@@ -1720,6 +1763,8 @@ def evaluate_picker_combos(
     my_level: int = 0,
     my_gold: float = 0.0,
     round_index: int = 0,
+    summoner_spells: Sequence[str | Mapping[str, Any]] | None = None,
+    threat: Any | None = None,
 ) -> PickerComboVerdict:
     """Evaluate 3 live offered augments strictly on combo synergy, gamble upside, and conflict downgrade."""
     db = get_augment_combo_db()
@@ -1762,6 +1807,22 @@ def evaluate_picker_combos(
         aid = str(aug.augment_id)
         nm = aug.name
         rar = aug.rarity
+
+        # 0a. Summoner-spell availability guard (pure snowball augments unusable without Mark/Snowball)
+        sb_pen, sb_tag, sb_reason = evaluate_snowball_availability(aid, summoner_spells)
+        if sb_pen < 0.0:
+            return PickerCardComboAdvice(
+                slot_index=slot_index,
+                augment_id=aid,
+                name=nm,
+                rarity=rar,
+                verdict="conflict",
+                verdict_label=sb_tag,
+                combo_delta=sb_pen,
+                reason=sb_reason,
+                combo_name="",
+                gamble=False,
+            )
 
         # 0b. Pure crit-stat overflow guard (BEFORE jackpot): ONLY targets pure stat card 1047;
         #     strictly exempts hybrid/mechanic crit cards (1048/1092/1077/1080/1118/1328/3123).
@@ -2026,7 +2087,7 @@ def evaluate_picker_combos(
                     verdict="neutral",
                     verdict_label="末轮慎赌",
                     combo_delta=-1.5,
-                    reason=f"第4轮收官无后续海克斯 · 难凑齐「{unstarted_gamble.name}」，优先即时战力",
+                    reason=f"第{eff_round}轮收官无后续海克斯 · 难凑齐「{unstarted_gamble.name}」，优先即时战力",
                     combo_name="",
                     gamble=False,
                 )
@@ -2203,6 +2264,89 @@ def evaluate_picker_combos(
 
         advices.append(base_advice)
 
+    # Inject R1/R2 explanatory cue & R3/R4 high-haste bonus/bypass for 1098 (急急小子)
+    haste_1098_bypass = False
+    haste_1098_keep_reason = False
+    _patched_advices: list[PickerCardComboAdvice] = []
+    for item in advices:
+        patched, _bp, _kr = apply_haste_1098_to_advice(
+            item,
+            PickerCardComboAdvice,
+            store,
+            hid,
+            my_items,
+            owned_ids,
+            eff_round=eff_round,
+            game_time_s=game_time_s,
+            my_stats=my_stats,
+        )
+        haste_1098_bypass = haste_1098_bypass or _bp
+        haste_1098_keep_reason = haste_1098_keep_reason or _kr
+        _patched_advices.append(patched)
+    advices = _patched_advices
+
+    # Apply W2-2 stage (1-4) & enemy damage-skew matchup shifts cleanly as metadata (and gentle delta for neutral cards)
+    _enemy_ad_r = float(getattr(threat, "enemy_ad_ratio", 0.5) or 0.5) if threat is not None else 0.5
+    _enemy_ap_r = float(getattr(threat, "enemy_ap_ratio", 0.5) or 0.5) if threat is not None else 0.5
+    enriched_advices: list[PickerCardComboAdvice] = []
+    for item in advices:
+        if item.verdict_label == "未带雪球":
+            enriched_advices.append(item)
+            continue
+        sm_res = compute_stage_and_damage_matchup_shift(
+            item.augment_id,
+            round_index=eff_round,
+            enemy_ad_ratio=_enemy_ad_r,
+            enemy_ap_ratio=_enemy_ap_r,
+            augment_name=item.name,
+            summoner_spells=summoner_spells,
+        )
+        eff_stage_shift = (
+            max(0.0, sm_res.stage_shift)
+            if (item.augment_id == "1098" and haste_1098_bypass)
+            else sm_res.stage_shift
+        )
+        env_shift = round(eff_stage_shift + sm_res.damage_matchup_shift, 1)
+        new_delta = item.combo_delta
+        new_verdict = item.verdict
+        new_lbl = item.verdict_label
+        new_reason = item.reason
+        if (
+            item.verdict == "neutral"
+            and abs(env_shift) >= 1.5
+            and not (item.augment_id == "1098" and haste_1098_keep_reason)
+        ):
+            new_delta = round(max(-6.0, min(6.0, item.combo_delta + env_shift)), 1)
+            new_verdict = "synergy" if env_shift > 0 else "conflict"
+            new_lbl = sm_res.tag or ("阶段增益" if env_shift > 0 else "阶段衰减")
+            new_reason = sm_res.short_reason or item.reason
+        enriched_advices.append(
+            PickerCardComboAdvice(
+                slot_index=item.slot_index,
+                augment_id=item.augment_id,
+                name=item.name,
+                rarity=item.rarity,
+                verdict=new_verdict,
+                verdict_label=new_lbl,
+                combo_delta=new_delta,
+                reason=new_reason,
+                combo_name=item.combo_name,
+                gamble=item.gamble,
+                stage_shift=eff_stage_shift,
+                damage_matchup_shift=sm_res.damage_matchup_shift,
+                matchup_reason=sm_res.short_reason,
+            )
+        )
+    advices = enriched_advices
+    _skew_tag = ""
+    if _enemy_ad_r >= 0.60:
+        _skew_tag = f"敌方物理占比{int(round(_enemy_ad_r * 100))}%"
+    elif _enemy_ap_r >= 0.60:
+        _skew_tag = f"敌方法术占比{int(round(_enemy_ap_r * 100))}%"
+    stage_matchup_summary = (
+        f"第{eff_round}选 · {_skew_tag}" if _skew_tag else f"第{eff_round}选"
+    )
+
     best_slot = -1
     best_delta = 2.99
     for item in advices:
@@ -2259,6 +2403,7 @@ def evaluate_picker_combos(
         best_slot_index=best_slot,
         reroll_advice=reroll_advice,
         round_index=eff_round,
+        stage_matchup_summary=stage_matchup_summary,
     )
 
 
@@ -2308,4 +2453,6 @@ def export_combo_coach_context(
         ]
         if picker_verdict.reroll_advice:
             payload["reroll_advice"] = picker_verdict.reroll_advice
+        if getattr(picker_verdict, "stage_matchup_summary", ""):
+            payload["stage_matchup_summary"] = picker_verdict.stage_matchup_summary
     return payload

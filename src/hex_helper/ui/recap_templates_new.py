@@ -1609,7 +1609,7 @@ def render_p03_magazine_cover(
     p.setFont(mono_font(14, bold=True, letter_spacing=1.0))
     p.setPen(_rgba(pal.ink, 0.68))
     p.drawText(QRectF(36.0, 24.0, 320.0, 26.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"HEXHELPER ISSUE // {_file_tag.replace('FILE // ', '')}")
-    right_mast = " · ".join(meta_parts(data, include_patch=True)) if vis.show_match_meta else f"PATCH {data.dataset_patch or '26.23'}"
+    right_mast = " · ".join(meta_parts(data, include_patch=True)) if vis.show_match_meta else f"PATCH {data.dataset_patch or '26.24'}"
     p.drawText(QRectF(260.0, 24.0, lw - 296.0, 26.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right_mast)
     p.setPen(QPen(_rgba(pal.accent, 0.28), 1.0))
     p.drawLine(QPointF(36.0, 54.0), QPointF(lw - 36.0, 54.0))

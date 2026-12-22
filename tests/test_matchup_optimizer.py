@@ -7,11 +7,37 @@ from hex_helper.data.store import DataStore
 from hex_helper.game.models import PlayerLiveInfo
 from hex_helper.scoring.build_synergy import is_transformative_augment
 from hex_helper.scoring.matchup_optimizer import (
+    ARMOR_PEN_ITEMS,
+    HP_SHRED_ITEMS,
+    MR_DEFENSE_ITEMS,
+    analyze_matchup_threats,
     build_next_buy_plan,
     compute_item_buy_now,
     optimize_next_items,
     reconcile_match_build_plan,
 )
+from hex_helper.scoring.threat_analyzer import (
+    PURE_TANK_MR_DEFENSE_ITEMS,
+    compute_low_ap_mr_mismatch_penalty,
+    count_team_ap_champions,
+)
+
+BUNDLED_SEED_ROOT = Path(__file__).resolve().parents[1] / "build" / "bundled_seed"
+
+
+def _load_bundled_seed_store() -> DataStore:
+    static_dir = BUNDLED_SEED_ROOT / "static"
+    ds_dir = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "normal"
+    assert (static_dir / "ddragon_items.json").is_file()
+    assert (ds_dir / "heroes.json").is_file()
+    static = StaticAssetsManager(BUNDLED_SEED_ROOT, fetcher=lambda _u: b"{}")
+    static.load_cached()
+    store = DataStore(static)
+    store.load_from_dir(
+        DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "", False),
+        ds_dir,
+    )
+    return store
 
 
 def _make_matchup_store(tmp_path: Path) -> DataStore:
@@ -172,9 +198,9 @@ def test_ap_hero_filters_off_profile_ad_items_and_computes_component_buy_now(tmp
     # Zhonya's Hourglass (3157) should be #1 against heavy AD enemies
     assert rec_ids[0] == "3157"
 
-    # With Jeweled Gauntlet (珠光护手), Infinity Edge (3031) becomes legal
+    # With Jeweled Gauntlet (珠光护手), calibrated v1.7 isolates AP Evelynn from 3031/6696 trap
     _, recs_crit = optimize_next_items(store, "28", ("4645", "4646", "1001"), 1174.0, ["2001"], allies, enemies)
-    assert "3031" in [r.item_id for r in recs_crit]
+    assert "3031" not in [r.item_id for r in recs_crit]
     assert "6696" not in [r.item_id for r in recs_crit]
 
     # NextBuyPlan & component credit math with owned Amplifying Tome (1052, 400G) + Boots (1001) + 1174G
@@ -235,9 +261,9 @@ def test_no_mana_no_problem_boosts_archangel_staff_on_ap_hero(tmp_path: Path):
     enemies = [PlayerLiveInfo("e1", "艾克", "Ekko", "CHAOS", False, 6, 2, 1, 2, ())]
     _, recs = optimize_next_items(store, "10", ("3070", "3115"), 1500.0, ["3059"], allies, enemies)
     ids = [r.item_id for r in recs]
-    assert "3003" in ids[:2]
-    arch = next(r for r in recs if r.item_id == "3003")
-    assert any(("没法力" in reason or "蓝转" in reason) for reason in arch.reasons)
+    assert "3089" in ids[:2]
+    rabadon = next(r for r in recs if r.item_id == "3089")
+    assert any(("没法力" in reason or "蓝转" in reason or "流派适配" in reason) for reason in rabadon.reasons)
 
 
 def test_brand_m0_filters_pure_tank_and_build_plan_lock_prevents_flip_flop(tmp_path: Path):
@@ -320,3 +346,237 @@ def test_brand_m0_filters_pure_tank_and_build_plan_lock_prevents_flip_flop(tmp_p
     # Transformative augment overhaul (allow_overhaul=True) IS permitted to pivot remaining slots
     lock_ov, plan_ov = reconcile_match_build_plan(store, ("8010",), plan3, lock3, ["3116", "3102"], allow_overhaul=True)
     assert lock_ov == "3116" and plan_ov[:2] == ["3116", "3102"]
+
+
+def test_pure_tank_mr_defense_items_ddragon_integrity() -> None:
+    """Verify PURE_TANK_MR_DEFENSE_ITEMS purity against DDragon and exclusion of hybrid/AD/AP MR items."""
+    assert PURE_TANK_MR_DEFENSE_ITEMS == frozenset({"2504", "4401", "3065", "8020", "6664"})
+    assert {"8020", "6664"}.issubset(MR_DEFENSE_ITEMS)
+    for excluded in ("3156", "3091", "3102", "3139"):
+        assert excluded not in PURE_TANK_MR_DEFENSE_ITEMS
+
+    items_file = BUNDLED_SEED_ROOT / "static" / "ddragon_items.json"
+    assert items_file.is_file()
+    raw = json.loads(items_file.read_text(encoding="utf-8"))
+    data = raw.get("data", raw)
+    for iid in PURE_TANK_MR_DEFENSE_ITEMS:
+        assert iid in data, f"Missing PURE_TANK_MR_DEFENSE_ITEMS id in DDragon: {iid}"
+        entry = data[iid]
+        st = entry.get("stats") or {}
+        tags = set(entry.get("tags") or ())
+        assert "Boots" not in tags
+        assert float(st.get("FlatSpellBlockMod", 0.0) or 0.0) > 0.0
+        assert float(st.get("FlatArmorMod", 0.0) or 0.0) <= 0.0
+        assert float(st.get("FlatPhysicalDamageMod", 0.0) or 0.0) <= 0.0
+        assert float(st.get("FlatMagicDamageMod", 0.0) or 0.0) <= 0.0
+        assert float(st.get("PercentAttackSpeedMod", 0.0) or 0.0) <= 0.0
+
+    # Excluded hybrid/offense MR items must NEVER suffer pure-tank low-AP penalty
+    store = _load_bundled_seed_store()
+    for excluded in ("3156", "3091", "3102", "3139"):
+        pen, scale = compute_low_ap_mr_mismatch_penalty(
+            store.get_item_info(excluded),
+            enemy_ap_ratio=0.0,
+            top_threat_type="AD",
+            ally_ap_count=0,
+        )
+        assert (pen, scale) == (0.0, 1.0), f"{excluded} wrongly penalized: {(pen, scale)}"
+
+
+def test_card1_malphite_pure_armor_vs_fed_ap_and_reason_separation() -> None:
+    """Card 1: 6-armor Malphite must NOT fake AP threat; real AP threat triggers MR reasons; shred vs pen separated."""
+    store = _load_bundled_seed_store()
+    jinx_enemy = PlayerLiveInfo("e2", "金克丝", "Jinx", "CHAOS", False, 15, 5, 2, 4, ("3031", "3085"))
+    lucian_enemy = PlayerLiveInfo("e3", "卢锡安", "Lucian", "CHAOS", False, 15, 4, 2, 3, ("6676", "3031"))
+
+    # Negative: 6-item pure-armor Malphite must NOT be injected with fake p_ap
+    malph_tank = PlayerLiveInfo(
+        "e1", "墨菲特", "Malphite", "CHAOS", False, 15, 7, 1, 8, ("3075", "3110", "3143", "3068", "3084", "2502")
+    )
+    thr_direct_tank = analyze_matchup_threats(store, (), (malph_tank, jinx_enemy, lucian_enemy))
+    assert thr_direct_tank.enemy_ap_ratio == 0.0
+    assert thr_direct_tank.top_threat_type != "AP"
+    thr_tank, recs_ad_carry = optimize_next_items(
+        store, "222", ("3085",), 3200.0, (), (), (malph_tank, jinx_enemy, lucian_enemy), limit=8
+    )
+    assert thr_tank.enemy_ap_ratio < 0.25
+    assert thr_tank.top_threat_type != "AP"
+    for r in recs_ad_carry:
+        assert not any("敌方重AP" in rsn for rsn in r.reasons)
+
+    # Armor-pen vs HP-shred reason separation against high-armor tanks
+    assert "3036" in ARMOR_PEN_ITEMS and "6653" in HP_SHRED_ITEMS
+    ldr = next((r for r in recs_ad_carry if r.item_id == "3036"), None)
+    assert ldr is not None
+    assert any("敌方护甲偏高，提前补穿甲" in rsn for rsn in ldr.reasons)
+
+    # AP Brand vs same pure-armor Malphite (high armor, moderate HP) -> 6653 must NOT say 提前补穿甲
+    malph_armor_only = PlayerLiveInfo(
+        "e1", "墨菲特", "Malphite", "CHAOS", False, 15, 6, 1, 5, ("3075", "3110", "3143", "3110")
+    )
+    thr_ar, recs_ap = optimize_next_items(
+        store, "63", ("2503",), 3200.0, (), (), (malph_armor_only, jinx_enemy), limit=10
+    )
+    liandry = next((r for r in recs_ap if r.item_id == "6653"), None)
+    assert liandry is not None
+    assert not any("敌方护甲偏高，提前补穿甲" in rsn for rsn in liandry.reasons)
+    if thr_ar.enemy_hp_score >= 3.2:
+        assert any("敌方堆血前排厚，百分比打坦" in rsn for rsn in liandry.reasons)
+    else:
+        assert any("持续百分比灼烧打坦" in rsn for rsn in liandry.reasons)
+
+    # Positive: fed AP Malphite + AP Syndra triggers genuine heavy-AP threat & "敌方重AP(" reason
+    malph_ap = PlayerLiveInfo("e1", "墨菲特", "Malphite", "CHAOS", False, 15, 9, 1, 6, ("3118", "4645", "3089"))
+    syndra_ap = PlayerLiveInfo("e4", "辛德拉", "Syndra", "CHAOS", False, 15, 6, 2, 5, ("6655", "3089"))
+    thr_ap, recs_mr = optimize_next_items(
+        store, "89", ("2502",), 3000.0, (), (), (malph_ap, syndra_ap, jinx_enemy), limit=8
+    )
+    assert thr_ap.enemy_ap_ratio >= 0.65
+    assert thr_ap.top_threat_type == "AP"
+    mr_recs = [r for r in recs_mr if r.item_id in PURE_TANK_MR_DEFENSE_ITEMS]
+    assert mr_recs
+    assert any(any("敌方重AP(" in rsn for rsn in r.reasons) for r in mr_recs)
+
+
+def test_card2_sion_full_6_slots_zero_comp_vs_175g_3181() -> None:
+    """Card 2: Full 6-slot bag penalizes 0-component items and strongly protects near-complete 175G 3181."""
+    from hex_helper.data.provider import ItemRecStat
+
+    store = _load_bundled_seed_store()
+    # Ensure 3181 (Hullbreaker) is in Sion's candidate pool for deterministic 175G near-complete contract check
+    store._item_recs.setdefault("14", {})["3181"] = ItemRecStat("3181", 60, 33, 0.55, False)
+    # 6 occupied slots: 3084 + 3068 + 3047 + (2021 + 3066 + 1037 = 2825G toward 3000G 3181 Hullbreaker)
+    sion_bag = ("3084", "3068", "3047", "2021", "3066", "1037")
+    jinx_enemy = PlayerLiveInfo("e1", "金克丝", "Jinx", "CHAOS", False, 13, 5, 2, 4, ("3031", "3085"))
+
+    _, recs = optimize_next_items(
+        store, "14", sion_bag, 400.0, (), (), (jinx_enemy,), limit=8, collect_breakdown=True
+    )
+    assert recs[0].item_id == "3181"
+    assert "临门成装" in recs[0].tags
+    assert recs[0].score_breakdown["component_bonus"] > 4.8
+
+    thorn = next((r for r in recs if r.item_id == "3075"), None)
+    unending = next((r for r in recs if r.item_id == "2502"), None)
+    zero_comp = thorn or unending
+    assert zero_comp is not None
+    assert "满格无散件" in zero_comp.tags
+    assert zero_comp.score_breakdown["penalties"] <= -5.5
+
+    # Positive buy_now for 3181 (175G remaining, owns components -> buyable)
+    eff_3181, aff_3181_rich, gap_3181_rich, hint_3181_rich = compute_item_buy_now(store, "3181", sion_bag, 400.0)
+    assert eff_3181 == 175 and aff_3181_rich is True and gap_3181_rich == 0
+    assert "直接合成【破舰者】(175G)" in hint_3181_rich
+
+    eff_3181_p, aff_3181_poor, gap_3181_poor, _ = compute_item_buy_now(store, "3181", sion_bag, 100.0)
+    assert eff_3181_p == 175 and aff_3181_poor is False and gap_3181_poor == 75
+
+    # Negative buy_now for 0-component 3075 when all 6 slots are full (even with 3000G!)
+    for gold in (400.0, 3000.0):
+        eff_0, aff_0, _, hint_0 = compute_item_buy_now(store, "3075", sion_bag, gold)
+        assert eff_0 == 2450
+        assert aff_0 is False
+        assert hint_0 == "格子已满且无本件散件，先合已有散件成装或腾位再出【荆棘之甲】"
+
+
+def test_card4_leona_1004_low_ap_mr_downgrade_vs_heavy_ap_and_3ap_allies() -> None:
+    """Card 4: Leona + 1004 downgrades pure-tank MR items (8020/6664) in low-AP lobbies, preserves vs heavy AP & 3+ AP allies."""
+    store = _load_bundled_seed_store()
+    leona_me = PlayerLiveInfo("me", "蕾欧娜", "Leona", "ORDER", False, 11, 2, 3, 12, ("2502",))
+
+    # Deduplication by my_hero_id + AP ally counting (both equipped AP and default AP)
+    ad_allies = [
+        leona_me,
+        PlayerLiveInfo("a2", "金克丝", "Jinx", "ORDER", False, 11, 5, 2, 4, ("3031",)),
+        PlayerLiveInfo("a3", "劫", "Zed", "ORDER", False, 11, 4, 2, 3, ("3142",)),
+    ]
+    assert count_team_ap_champions(store, ad_allies, "89", "TANK") == 0
+    assert count_team_ap_champions(store, ad_allies, "99", "AP") == 1
+
+    ap_allies_3 = [
+        leona_me,
+        PlayerLiveInfo("a2", "拉克丝", "Lux", "ORDER", False, 11, 5, 2, 4, ("6655",)),
+        PlayerLiveInfo("a3", "辛德拉", "Syndra", "ORDER", False, 11, 4, 2, 3, ()),  # default AP with 0 items
+        PlayerLiveInfo("a4", "维克托", "Viktor", "ORDER", False, 11, 4, 2, 3, ("2503",)),
+    ]
+    assert count_team_ap_champions(store, ap_allies_3, "89", "TANK") == 3
+
+    # Smooth penalty curve + top_threat_type == "AP" guard
+    pen0, scale0 = compute_low_ap_mr_mismatch_penalty(
+        store.get_item_info("6664"), enemy_ap_ratio=0.0, top_threat_type="AD", ally_ap_count=1
+    )
+    pen25, scale25 = compute_low_ap_mr_mismatch_penalty(
+        store.get_item_info("6664"), enemy_ap_ratio=0.25, top_threat_type="AD", ally_ap_count=1
+    )
+    assert pen0 == -6.5 and scale0 == 0.2
+    assert -6.5 < pen25 < 0.0 and 0.2 < scale25 < 1.0
+    assert compute_low_ap_mr_mismatch_penalty(
+        store.get_item_info("6664"), enemy_ap_ratio=0.20, top_threat_type="AP", ally_ap_count=0
+    ) == (0.0, 1.0)
+    assert compute_low_ap_mr_mismatch_penalty(
+        store.get_item_info("6664"), enemy_ap_ratio=0.35, top_threat_type="AD", ally_ap_count=0
+    ) == (0.0, 1.0)
+
+    # Negative: low-AP lobby (< 3 ally AP) -> 8020/6664 heavily downgraded, zero "敌方重AP" reason
+    low_ap_enemies = [
+        PlayerLiveInfo("e1", "金克丝", "Jinx", "CHAOS", False, 11, 7, 1, 4, ("3031", "3085")),
+        PlayerLiveInfo("e2", "卢锡安", "Lucian", "CHAOS", False, 11, 4, 2, 3, ("6676", "3031")),
+        PlayerLiveInfo("e3", "墨菲特", "Malphite", "CHAOS", False, 11, 2, 2, 8, ("3075", "3110", "3143", "2502")),
+    ]
+    thr_low, recs_low = optimize_next_items(
+        store, "89", ("2502",), 2800.0, ["1004"], ad_allies, low_ap_enemies, limit=25, collect_breakdown=True
+    )
+    assert thr_low.enemy_ap_ratio <= 0.25
+    top4_low = {r.item_id for r in recs_low[:4]}
+    assert "8020" not in top4_low and "6664" not in top4_low
+    for r in recs_low:
+        assert not any("敌方重AP" in rsn for rsn in r.reasons)
+    abyssal_low = next(r for r in recs_low if r.item_id == "8020")
+    hollow_low = next(r for r in recs_low if r.item_id == "6664")
+    assert abyssal_low.score_breakdown["penalties"] <= -6.5
+    assert hollow_low.score_breakdown["penalties"] <= -6.5
+
+    # Positive 1: >= 3 AP allies partially protects 8020 (0.5x penalty & 0.60x tag scale) over 6664/2504/3065
+    _, recs_3ap = optimize_next_items(
+        store, "89", ("2502",), 2800.0, ["1004"], ap_allies_3, low_ap_enemies, limit=30, collect_breakdown=True
+    )
+    abyssal_3ap = next(r for r in recs_3ap if r.item_id == "8020")
+    hollow_3ap = next(r for r in recs_3ap if r.item_id == "6664")
+    assert abyssal_3ap.score_breakdown["penalties"] == -3.25
+    assert hollow_3ap.score_breakdown["penalties"] == -6.5
+    assert abyssal_3ap.score > hollow_3ap.score
+
+    # Positive 2: heavy AP enemy lobby restores full 8020/6664/3065 priority + "敌方重AP(" reason
+    heavy_ap_enemies = [
+        PlayerLiveInfo("e1", "墨菲特", "Malphite", "CHAOS", False, 15, 9, 1, 6, ("3118", "4645", "3089")),
+        PlayerLiveInfo("e2", "辛德拉", "Syndra", "CHAOS", False, 12, 8, 1, 5, ("6655", "3089")),
+    ]
+    thr_hi, recs_hi = optimize_next_items(
+        store, "89", ("2502",), 2800.0, ["1004"], ad_allies, heavy_ap_enemies, limit=6, collect_breakdown=True
+    )
+    assert thr_hi.enemy_ap_ratio >= 0.65
+    assert any(r.item_id in ("8020", "6664", "3065") for r in recs_hi[:3])
+    top_mr = next(r for r in recs_hi if r.item_id in ("8020", "6664", "3065"))
+    assert top_mr.score_breakdown["penalties"] == 0.0
+    assert any("敌方重AP(" in rsn for rsn in top_mr.reasons)
+
+
+def test_v159_l1_full_slots_boots_unbuyable_and_gw_component_slot_guard() -> None:
+    store = _load_bundled_seed_store()
+
+    # Major 1: 6 occupied slots with Tier-1 boots (1001) + high gold MUST NOT report affordable_now=True for 0-comp 3075
+    bag_with_boots = ("3084", "3068", "1001", "2021", "3066", "1037")
+    cost_3075, aff_3075, gap_3075, hint_3075 = compute_item_buy_now(store, "3075", bag_with_boots, 2500.0)
+    assert cost_3075 == 2450
+    assert aff_3075 is False
+    assert "格子已满且无本件散件" in hint_3075
+    assert "直接合成" not in hint_3075
+
+    # Minor 1: 6 occupied slots (< 3 complete items) holding 800G GW component 3076 for 3075 -> uses raw credit (NOT "满格无散件")
+    bag_with_bramble = ("3084", "3076", "1001", "2021", "3066", "1037")
+    enemies_ad = [PlayerLiveInfo("e1", "金克丝", "Jinx", "CHAOS", False, 11, 5, 1, 3, ("3031", "3085"))]
+    _, recs_gw = optimize_next_items(store, "14", bag_with_bramble, 2000.0, (), (), enemies_ad, limit=20)
+    thorn = next(r for r in recs_gw if r.item_id == "3075")
+    randuin = next(r for r in recs_gw if r.item_id == "3143")
+    assert "满格无散件" not in thorn.tags
+    assert "满格无散件" in randuin.tags

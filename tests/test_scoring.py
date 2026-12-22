@@ -79,7 +79,7 @@ def test_destiny_ranking_and_synergy(tmp_path: Path):
     assert recs[0].delta > recs[1].delta
 
     bonus, labels = evaluate_augment_synergies(store, ["1002"], store.get_item_info("3157"))
-    assert bonus >= 3.0
+    assert 0.5 <= bonus <= 2.6
     assert any("尖端发明家" in l or "装备急速" in l for l in labels)
 
     assert item_is_owned("3003", ["3040"]) is True

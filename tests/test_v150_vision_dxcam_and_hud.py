@@ -6,6 +6,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 import types
 from typing import Any
 
@@ -513,3 +514,267 @@ print("LIVE_SUBPROCESS_OK", received[-1].capture_backend, received[-1].timings_m
         assert out.is_black is False
     finally:
         worker.stop(timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. ScreenCapturer dxcam silent recovery & stale None backoff
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_mss(monkeypatch: pytest.MonkeyPatch, get_frame_bgra: Any) -> list[int]:
+    calls = [0]
+
+    class _FakeMSS:
+        def __init__(self) -> None:
+            self.monitors = [
+                {"left": 0, "top": 0, "width": 64, "height": 64},
+                {"left": 0, "top": 0, "width": 64, "height": 64},
+            ]
+
+        def grab(self, mon: dict[str, int]) -> np.ndarray:
+            calls[0] += 1
+            return get_frame_bgra(mon)
+
+        def close(self) -> None:
+            pass
+
+    fake_mss_mod = types.ModuleType("mss")
+    fake_mss_mod.mss = _FakeMSS  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mss", fake_mss_mod)
+    return calls
+
+
+def test_screen_capturer_sticky_mss_after_5_duplicator_replacements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = time.monotonic()
+    offset = [0.0]
+    monkeypatch.setattr(capture_mod.time, "monotonic", lambda: base + offset[0])
+
+    create_calls = 0
+    release_calls = 0
+
+    class _ReplacingDupCam:
+        def __init__(self) -> None:
+            self._duplicator = object()
+
+        def grab(self, region: tuple[int, int, int, int] | None = None) -> np.ndarray | None:
+            self._duplicator = object()
+            return None
+
+        def release(self) -> None:
+            nonlocal release_calls
+            release_calls += 1
+
+    fake_dxcam = types.ModuleType("dxcam")
+
+    def _create(*, output_color: str = "BGR") -> _ReplacingDupCam:
+        nonlocal create_calls
+        create_calls += 1
+        return _ReplacingDupCam()
+
+    fake_dxcam.create = _create  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dxcam", fake_dxcam)
+    _install_fake_mss(monkeypatch, lambda _mon: np.full((64, 64, 4), 90, dtype=np.uint8))
+
+    cap = ScreenCapturer(prefer_dxcam=True, lazy=True)
+
+    for expected_fail in range(1, 5):
+        res = cap.grab()
+        assert res.backend == "mss"
+        assert res.is_black is False
+        assert cap.backend == "dxcam"
+        assert cap._dx_cam is None
+        assert cap._dx_fail_count == expected_fail
+        assert create_calls == expected_fail
+
+        # Within cooldown window: stays on non-sticky mss fallback without recreating dxcam
+        res_cool = cap.grab()
+        assert res_cool.backend == "mss"
+        assert cap.backend == "dxcam"
+        assert create_calls == expected_fail
+
+        offset[0] = (cap._dx_retry_after_mono - base) + 0.01
+
+    # 5th internal recovery failure triggers sticky mss switch
+    res5 = cap.grab()
+    assert res5.backend == "mss"
+    assert res5.is_black is False
+    assert cap._dx_fail_count == 5
+    assert cap.backend == "mss"
+    assert cap._dx_cam is None
+    assert release_calls == 5
+    assert create_calls == 5
+
+    # Even long after cooldown, sticky mss never recreates dxcam
+    offset[0] += 120.0
+    res_sticky = cap.grab()
+    assert res_sticky.backend == "mss"
+    assert cap.backend == "mss"
+    assert create_calls == 5
+
+
+def test_screen_capturer_latency_spike_on_none_trips_backoff_and_returns_fresh_mss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = time.monotonic()
+    offset = [0.0]
+    monkeypatch.setattr(capture_mod.time, "monotonic", lambda: base + offset[0])
+
+    old_frame = np.full((64, 64, 3), 30, dtype=np.uint8)
+
+    class _SpikeCam:
+        def __init__(self) -> None:
+            self._duplicator = object()
+            self.calls = 0
+            self.released = False
+
+        def grab(self, region: tuple[int, int, int, int] | None = None) -> np.ndarray | None:
+            self.calls += 1
+            if self.calls == 1:
+                return old_frame
+            offset[0] += 0.065
+            return None
+
+        def release(self) -> None:
+            self.released = True
+
+    cam = _SpikeCam()
+    fake_dxcam = types.ModuleType("dxcam")
+    fake_dxcam.create = lambda output_color="BGR": cam  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dxcam", fake_dxcam)
+    _install_fake_mss(monkeypatch, lambda _mon: np.full((64, 64, 4), 120, dtype=np.uint8))
+
+    cap = ScreenCapturer(prefer_dxcam=True, lazy=True)
+
+    res1 = cap.grab()
+    assert res1.backend == "dxcam"
+    assert res1.frame_bgr is not None and np.all(res1.frame_bgr == 30)
+
+    res2 = cap.grab()
+    assert res2.backend == "mss"
+    assert res2.is_black is False
+    assert res2.frame_bgr is not None and np.all(res2.frame_bgr == 120)
+    assert cam.released is True
+    assert cap._dx_cam is None
+    assert cap._dx_fail_count == 1
+    assert cap._dx_retry_after_mono == pytest.approx(base + 0.065 + 2.5)
+    assert cap.backend == "dxcam"
+
+
+def test_screen_capturer_consecutive_none_stale_probe_trips_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = time.monotonic()
+    offset = [0.0]
+    monkeypatch.setattr(capture_mod.time, "monotonic", lambda: base + offset[0])
+
+    old_frame = np.full((64, 64, 3), 40, dtype=np.uint8)
+
+    class _StaleNoneCam:
+        def __init__(self) -> None:
+            self._duplicator = object()
+            self.calls = 0
+            self.released = False
+
+        def grab(self, region: tuple[int, int, int, int] | None = None) -> np.ndarray | None:
+            self.calls += 1
+            if self.calls == 1:
+                return old_frame
+            return None
+
+        def release(self) -> None:
+            self.released = True
+
+    cam = _StaleNoneCam()
+    fake_dxcam = types.ModuleType("dxcam")
+    fake_dxcam.create = lambda output_color="BGR": cam  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dxcam", fake_dxcam)
+    # Pixel diff = |44 - 40| = 4.0 >= _DXCAM_PROBE_DIFF_THRESHOLD (4.0)
+    mss_calls = _install_fake_mss(monkeypatch, lambda _mon: np.full((64, 64, 4), 44, dtype=np.uint8))
+
+    cap = ScreenCapturer(prefer_dxcam=True, lazy=True)
+
+    res1 = cap.grab()
+    assert res1.backend == "dxcam"
+    assert res1.frame_bgr is not None and np.all(res1.frame_bgr == 40)
+
+    for step in range(1, ScreenCapturer._DXCAM_CONSECUTIVE_NONE_PROBE_LIMIT):
+        r = cap.grab()
+        assert r.backend == "dxcam"
+        assert r.frame_bgr is not None and np.all(r.frame_bgr == 40)
+        assert cap._consecutive_dx_none == step
+        assert cap._dx_fail_count == 0
+        assert mss_calls[0] == 0
+
+    # 8th consecutive None triggers mss probe, detects >= 4.0 diff, trips backoff & returns fresh mss frame
+    r_probe = cap.grab()
+    assert r_probe.backend == "mss"
+    assert r_probe.frame_bgr is not None and np.all(r_probe.frame_bgr == 44)
+    assert mss_calls[0] >= 1
+    assert cam.released is True
+    assert cap._dx_cam is None
+    assert cap._consecutive_dx_none == 0
+    assert cap._dx_fail_count == 1
+    assert cap._dx_retry_after_mono == pytest.approx(base + 2.5)
+
+
+def test_screen_capturer_consecutive_none_static_probe_resets_counter_without_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = time.monotonic()
+    offset = [0.0]
+    monkeypatch.setattr(capture_mod.time, "monotonic", lambda: base + offset[0])
+
+    static_frame = np.full((64, 64, 3), 60, dtype=np.uint8)
+
+    class _StaticNoneCam:
+        def __init__(self) -> None:
+            self._duplicator = object()
+            self.calls = 0
+            self.released = False
+
+        def grab(self, region: tuple[int, int, int, int] | None = None) -> np.ndarray | None:
+            self.calls += 1
+            if self.calls == 1:
+                return static_frame
+            return None
+
+        def release(self) -> None:
+            self.released = True
+
+    cam = _StaticNoneCam()
+    fake_dxcam = types.ModuleType("dxcam")
+    fake_dxcam.create = lambda output_color="BGR": cam  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dxcam", fake_dxcam)
+    # Pixel diff = |62 - 60| = 2.0 < _DXCAM_PROBE_DIFF_THRESHOLD (4.0)
+    mss_calls = _install_fake_mss(monkeypatch, lambda _mon: np.full((64, 64, 4), 62, dtype=np.uint8))
+
+    cap = ScreenCapturer(prefer_dxcam=True, lazy=True)
+
+    res1 = cap.grab()
+    assert res1.backend == "dxcam"
+    assert res1.frame_bgr is not None and np.all(res1.frame_bgr == 60)
+
+    for step in range(1, ScreenCapturer._DXCAM_CONSECUTIVE_NONE_PROBE_LIMIT):
+        r = cap.grab()
+        assert r.backend == "dxcam"
+        assert cap._consecutive_dx_none == step
+        assert mss_calls[0] == 0
+
+    # 8th consecutive None triggers 1 mss probe; scene is static so counter resets and dxcam stays active
+    r8 = cap.grab()
+    assert r8.backend == "dxcam"
+    assert r8.frame_bgr is not None and np.all(r8.frame_bgr == 60)
+    assert mss_calls[0] == 1
+    assert cap._consecutive_dx_none == 0
+    assert cap.backend == "dxcam"
+    assert cap._dx_cam is cam
+    assert cam.released is False
+    assert cap._dx_fail_count == 0
+
+    # Next None restarts counter from 1 without re-probing mss
+    r9 = cap.grab()
+    assert r9.backend == "dxcam"
+    assert cap._consecutive_dx_none == 1
+    assert mss_calls[0] == 1

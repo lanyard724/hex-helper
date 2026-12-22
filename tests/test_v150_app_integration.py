@@ -129,10 +129,10 @@ def _cleanup_controller(ctrl: HexHelperController, qapp: QApplication) -> None:
 
 
 def test_v150_formal_version_alignment() -> None:
-    assert edition_mod.APP_VERSION == "1.5.8"
-    assert hex_helper.__version__ == "1.5.8"
+    assert edition_mod.APP_VERSION == "1.7.1.2"
+    assert hex_helper.__version__ == "1.7.1.2"
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.8"' in pyproject
+    assert 'version = "1.7.1.2"' in pyproject
 
 
 def test_v150_pre_death_warmup_90s_cooldown_and_state_sig_dedup(tmp_path: Path) -> None:
@@ -224,7 +224,7 @@ def test_v150_warmup_covers_death_75s_and_records_warmup_served(
         )
         ctrl._action_tracker = tracker
 
-        assert ctrl.WARMUP_COVERS_DEATH_WINDOW_S == 120.0
+        assert ctrl.WARMUP_COVERS_DEATH_WINDOW_S == 22.0
 
         enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 8, 2, 1, 1, ("3071",))
         me_alive = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 2, 0, 3, ("1058",))
@@ -233,15 +233,15 @@ def test_v150_warmup_covers_death_75s_and_records_warmup_served(
         ctrl._apply_live_snapshot(LiveMatchSnapshot(180.0, me_alive, (me_alive,), (enemy,), 1600.0))
         triggered.clear()
 
-        # Seed fresh pre_death_warmup cache aged 95s (within 120s window)
-        ctrl._latest_advice = CoachAdvicePayload(request_id="req-warm-95s", tactical_summary="预热建议")
-        ctrl._last_warmup_advice_mono = time.monotonic() - 95.0
+        # Seed fresh pre_death_warmup cache aged 18s (within 22s window)
+        ctrl._latest_advice = CoachAdvicePayload(request_id="req-warm-18s", tactical_summary="预热建议")
+        ctrl._last_warmup_advice_mono = time.monotonic() - 18.0
         ctrl._last_warmup_advice_enemy_sig = ctrl.sm._enemy_build_signature(
             LiveMatchSnapshot(240.0, me_alive, (me_alive,), (enemy,), 2000.0),
             store=ctrl.store,
         )
 
-        # Death at gt=240s with 2000G -> served in 0ms from 95s warmup cache!
+        # Death at gt=240s with 2000G -> served in 0ms from 30s warmup cache!
         me_dead = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 8, 2, 1, 3, ("1058",))
         ctrl._apply_live_snapshot(LiveMatchSnapshot(240.0, me_dead, (me_dead,), (enemy,), 2000.0))
         assert triggered == []
@@ -255,11 +255,12 @@ def test_v150_warmup_covers_death_75s_and_records_warmup_served(
         assert dws[0]["coach_arrived_before_buy"] is True
         assert dws[0]["coach_skip_reason"] == "pre_death_warmup_cached"
 
-        # Now test expired warmup (> 120s, e.g. 125s old) -> MUST fire fresh death_enemy_build_changed
+        # Now test expired warmup (> 22s, e.g. 30s old) with enemy upgrade -> MUST fire fresh death_enemy_build_changed
         ctrl.sm._last_death_coach_mono = time.monotonic() - 130.0
-        ctrl._last_warmup_advice_mono = time.monotonic() - 125.0
+        ctrl._last_warmup_advice_mono = time.monotonic() - 30.0
+        enemy_upgraded = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 10, 4, 1, 2, ("3071", "3075"))
         me_dead2 = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 10, 2, 2, 3, ("6655",))
-        ctrl._apply_live_snapshot(LiveMatchSnapshot(355.0, me_dead2, (me_dead2,), (enemy,), 2200.0))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(355.0, me_dead2, (me_dead2,), (enemy_upgraded,), 2200.0))
         assert triggered == ["death_enemy_build_changed"]
     finally:
         _cleanup_controller(ctrl, qapp)
@@ -590,5 +591,148 @@ def test_v150_hud_scale_passthrough_for_verify_transmute_and_strip_crop(
             slot_index_hint=0,
         )
         assert legacy_calls == ["verify", "strip"]
+    finally:
+        _cleanup_controller(ctrl, qapp)
+
+
+def test_v159_warmup_self_snapshot_guard_bridge_inflight_and_lock_sync_recompute(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from hex_helper.scoring.matchup_optimizer import DynamicItemRec, MatchupThreatProfile, NextBuyPlan
+
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path / "appdata_v159"))
+    _patch_headless_controller(monkeypatch)
+    ctrl = HexHelperController(qapp, show_lookup_on_start=False)
+    try:
+        ctrl._vision_timer.stop()
+        ctrl._heartbeat_timer.stop()
+        ctrl.store = _make_store(tmp_path)
+        ctrl.sm._store = ctrl.store
+        ctrl.cfg.auto_trigger_coach = True
+        monkeypatch.setattr(ctrl, "_is_any_coach_online", lambda: True)
+        monkeypatch.setattr(ctrl, "_should_defer_death_coach", lambda _s: False)
+
+        triggered: list[str] = []
+        monkeypatch.setattr(ctrl, "trigger_coach_request", lambda reason: triggered.append(reason))
+
+        enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 8, 2, 1, 1, ("3071",))
+        me_empty = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 2, 0, 3, ())
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(180.0, me_empty, (me_empty,), (enemy,), 1000.0))
+        triggered.clear()
+
+        enemy_sig = ctrl.sm._enemy_build_signature(
+            LiveMatchSnapshot(200.0, me_empty, (me_empty,), (enemy,), 1400.0),
+            store=ctrl.store,
+        )
+
+        # 1. 0-item game produces () (not None!); gold < +800G and < locked_cost(1700) reuses cache
+        ctrl._latest_advice = CoachAdvicePayload(request_id="req-empty-ok", tactical_summary="预热建议")
+        ctrl._last_advice_mono = time.monotonic()
+        ctrl._last_coach_req_meta["req-empty-ok"] = {
+            "trigger_reason": "pre_death_warmup",
+            "warmup_items_sig": (),
+            "warmup_gold": 1400.0,
+            "warmup_locked_cost": 1700,
+        }
+        ctrl._on_coach_advice(ctrl._latest_advice, 50)
+        assert ctrl._last_warmup_advice_items_sig == ()
+
+        me_dead_ok = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 8, 2, 1, 3, ())
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(200.0, me_dead_ok, (me_dead_ok,), (enemy,), 1550.0))
+        assert triggered == []
+
+        # 2. Crossing locked_cost (1400 < 1700 <= 1750) in medium window (25s > 20s) invalidates cache when falling behind
+        ctrl.sm._last_death_coach_mono = time.monotonic() - 120.0
+        ctrl._last_warmup_advice_mono = time.monotonic() - 25.0
+        me_alive = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 8, 2, 1, 3, ())
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(215.0, me_alive, (me_alive,), (enemy,), 1750.0))
+        triggered.clear()
+        me_dead_cross = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 8, 1, 6, 3, ())
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(220.0, me_dead_cross, (me_dead_cross,), (enemy,), 1750.0))
+        assert triggered == ["death_enemy_build_changed"]
+
+        # 3. Buying an item on 0-item warmup snapshot invalidates cache
+        triggered.clear()
+        ctrl.sm._last_death_coach_mono = time.monotonic() - 120.0
+        ctrl._last_warmup_advice_mono = time.monotonic() - 10.0
+        ctrl._last_warmup_advice_enemy_sig = enemy_sig
+        ctrl._last_warmup_advice_items_sig = ()
+        ctrl._last_warmup_advice_gold = 1400.0
+        ctrl._last_warmup_advice_locked_cost = 0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(235.0, me_alive, (me_alive,), (enemy,), 1450.0))
+        triggered.clear()
+        me_dead_item_changed = PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", True, 8, 1, 7, 3, ("1058",))
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(240.0, me_dead_item_changed, (me_dead_item_changed,), (enemy,), 1450.0))
+        assert triggered == ["death_enemy_build_changed"]
+
+        # 4. Gold surge >= 800G invalidates medium-window (25s > 20s) cache
+        triggered.clear()
+        ctrl.sm._last_death_coach_mono = time.monotonic() - 120.0
+        ctrl._last_warmup_advice_mono = time.monotonic() - 25.0
+        ctrl._last_warmup_advice_items_sig = ("1058",)
+        ctrl._last_warmup_advice_gold = 1400.0
+        ctrl._last_warmup_advice_locked_cost = 0
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(255.0, me_alive, (me_alive,), (enemy,), 2200.0))
+        triggered.clear()
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(260.0, me_dead_item_changed, (me_dead_item_changed,), (enemy,), 2200.0))
+        assert triggered == ["death_enemy_build_changed"]
+
+        # 5. AgentBridge inflight pre_death_warmup satisfies has_active_warmup
+        triggered.clear()
+        ctrl.sm._last_death_coach_mono = time.monotonic() - 120.0
+        ctrl._last_warmup_advice_mono = 0.0
+        ctrl._last_warmup_dispatched_mono = time.monotonic() - 2.0
+        ctrl._last_warmup_dispatched_enemy_sig = enemy_sig
+        ctrl._last_warmup_dispatched_items_sig = ("1058",)
+        ctrl._last_warmup_dispatched_gold = 1400.0
+        ctrl._last_warmup_dispatched_locked_cost = 2500
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(275.0, me_alive, (me_alive,), (enemy,), 1500.0))
+        triggered.clear()
+        ctrl.bridge = SimpleNamespace(
+            has_inflight_trigger=lambda trig: trig == "pre_death_warmup",
+            is_coach_online=lambda: True,
+            stop=lambda: None,
+        )  # type: ignore[assignment]
+        ctrl._apply_live_snapshot(LiveMatchSnapshot(280.0, me_dead_item_changed, (me_dead_item_changed,), (enemy,), 1500.0))
+        assert triggered == []
+
+        # 6. Same-frame lock-sync recompute in _refresh_drawer_view
+        ctrl.sm.current_hero_id = "99"
+        ctrl.sm.locked_next_item = "3089"
+        ctrl.sm.committed_plan = ["3089", "6655"]
+        ctrl._last_live = LiveMatchSnapshot(300.0, me_alive, (me_alive,), (enemy,), 1200.0)
+        seen_locks: list[str] = []
+
+        def _fake_opt(**kw: Any):
+            cur_lock = str(kw.get("locked_next_item") or "")
+            seen_locks.append(cur_lock)
+            if cur_lock == "6655":
+                recs = [
+                    DynamicItemRec("6655", "卢登的伙伴", 2850, False, 1650, 9.5, 0.54, 1000, ("locked",), ()),
+                    DynamicItemRec("3089", "灭世者的死亡之帽", 3600, False, 2400, 8.2, 0.53, 1000, (), ()),
+                ]
+            else:
+                recs = [
+                    DynamicItemRec("3089", "灭世者的死亡之帽", 3600, False, 2400, 8.2, 0.53, 1000, (), ()),
+                    DynamicItemRec("6655", "卢登的伙伴", 2850, False, 1650, 7.9, 0.52, 1000, (), ()),
+                ]
+            return MatchupThreatProfile(1.0, 1.0, 1.0, 0.3, 0.7, 0.5, 0.2, 0.2, False, False, "亚托克斯", "2/1/1", "AD", ()), recs
+
+        def _fake_plan(**kw: Any):
+            top = kw["dynamic_recs"][0]
+            return NextBuyPlan(top, top.price, False, top.price, "", (top.name,), (top.item_id,))
+
+        monkeypatch.setattr(app_mod, "optimize_next_items", _fake_opt)
+        monkeypatch.setattr(app_mod, "build_next_buy_plan", _fake_plan)
+        monkeypatch.setattr(app_mod, "reconcile_match_build_plan", lambda **_kw: ("6655", ["6655", "3089"]))
+        monkeypatch.setattr(app_mod, "reconcile_match_build_plan_with_trace", lambda **_kw: ("6655", ["6655", "3089"], {}))
+        ctrl._refresh_drawer_view()
+        assert seen_locks == ["3089", "6655"]
+        assert ctrl.sm.locked_next_item == "6655"
+        assert ctrl._last_dyn_recs[0].item_id == "6655"
+        assert ctrl._last_next_plan is not None and ctrl._last_next_plan.target.item_id == "6655"
     finally:
         _cleanup_controller(ctrl, qapp)

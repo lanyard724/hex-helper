@@ -56,7 +56,7 @@ NON_TARGET_AUGMENT_IDS: frozenset[str] = frozenset(
 )
 
 _CHAT_STRONG_CUES: tuple[str, ...] = ("获得", "质变", "变成", "转化", "强化符文", "随机获得")
-_BRACKET_RE = re.compile(r"[【\[「《〖]([^】\]」》〗]{2,20})[】\]」》〗]")
+_BRACKET_RE = re.compile(r"[【\[「《〖]([^】\]」》〗]{1,20})[】\]」》〗]")
 _AFTER_CUE_RE = re.compile(r"(?:获得了?|质变为|质变|变成了?|转化为|强化符文[:：]?)\s*[:：\-—>]*\s*(.+)")
 _NON_AUGMENT_TOOLTIP_CUES: tuple[str, ...] = (
     "点击以购买",
@@ -277,11 +277,26 @@ class TransmuteRevealWatcher:
         rarity_hint: str | None = None,
         allow_fuzzy_3plus: bool = True,
         has_strong_context: bool = False,
+        allow_single_char_bracket: bool = False,
     ) -> tuple[AugmentInfo, float] | None:
         use_t2s = bool(getattr(matcher, "use_t2s", False))
         norm = normalize_ocr_text(text, use_t2s=use_t2s)
-        if len(norm) < 2:
+        if not norm:
             return None
+        if len(norm) == 1:
+            if isinstance(matcher, AugmentMatcher) or allow_single_char_bracket:
+                res = matcher.match_line(
+                    text,
+                    rarity_hint=rarity_hint,
+                    min_score=0.95,
+                    allow_single_char_bracket=allow_single_char_bracket,
+                )
+            else:
+                res = matcher.match_line(text, rarity_hint=rarity_hint, min_score=0.95)
+            if res is None:
+                return None
+            cand_norm = normalize_ocr_text(res.augment.name, use_t2s=use_t2s)
+            return (res.augment, 1.0) if norm == cand_norm else None
         query_min = 0.67 if (allow_fuzzy_3plus and has_strong_context) else 0.86
         res = matcher.match_line(text, rarity_hint=rarity_hint, min_score=query_min)
         if res is None:
@@ -326,6 +341,38 @@ class TransmuteRevealWatcher:
                     return True
         return False
 
+    @staticmethod
+    def _is_chat_noise_line(line_text: str, cues: Any) -> bool:
+        """Return True for battle-event or player-chat lines that should not consume follow-up budget."""
+        compact = _compact_ws(line_text)
+        if not compact:
+            return False
+        compact_t2s = t2s_normalize(compact)
+        strong_cues = (
+            getattr(cues, "chat_strong_cues", _CHAT_STRONG_CUES)
+            if cues is not None
+            else _CHAT_STRONG_CUES
+        )
+        if any(c in compact or t2s_normalize(c) in compact_t2s for c in strong_cues):
+            return False
+        non_aug_cues = (
+            getattr(cues, "non_augment_tooltip_cues", _NON_AUGMENT_TOOLTIP_CUES)
+            if cues is not None
+            else _NON_AUGMENT_TOOLTIP_CUES
+        )
+        if any(bad in compact or t2s_normalize(bad) in compact_t2s for bad in non_aug_cues):
+            return True
+        if any(ev in compact or ev in compact_t2s for ev in ("击杀了", "摧毁了", "购买了", "发起了", "投降")):
+            return True
+        if any(tag in compact or tag in compact_t2s for tag in ("[全队]", "[所有人]", "[队伍]", "[私聊]")):
+            return True
+        head = compact[:12]
+        if (":" in head or "：" in head) and not any(
+            kw in compact or kw in compact_t2s for kw in ("质变", "升级", "系统", "符文")
+        ):
+            return True
+        return False
+
     def _scan_chat_lines(
         self,
         lines: list[OcrLine],
@@ -338,6 +385,7 @@ class TransmuteRevealWatcher:
         found_ids: set[str] = set()
         use_t2s = bool(getattr(self, "_use_t2s", False))
         cues = getattr(self, "_cues", None) or get_transmute_cues("zh_cn")
+        src_norm = normalize_ocr_text(pending.source_name, use_t2s=use_t2s)
         # Sort longest candidate names first so substring extraction prefers exact full names (e.g. 珠光护手 vs 护手)
         cand_by_len = sorted(
             ((aug, normalize_ocr_text(aug.name, use_t2s=use_t2s)) for aug in candidates),
@@ -345,62 +393,150 @@ class TransmuteRevealWatcher:
             reverse=True,
         )
 
-        for line in lines:
-            raw = _compact_ws(line.text)
-            if len(raw) < 2:
-                continue
-            raw_t2s = t2s_normalize(raw)
-            has_strong_cue = any(c in raw or t2s_normalize(c) in raw_t2s for c in cues.chat_strong_cues)
-            bracket_tokens = _BRACKET_RE.findall(raw)
-
-            # 1) Explicit bracketed tokens (e.g. "获得了 【死亡之环】" or "[珠光护手] & [炼狱导管]")
-            for tok in bracket_tokens:
+        def _match_bracket_tokens(text_to_scan: str, *, has_strong_context: bool) -> tuple[int, list[str]]:
+            matched_cnt = 0
+            matched_norms: list[str] = []
+            needed = 1 if has_strong_context else 2
+            for tok in _BRACKET_RE.findall(text_to_scan):
                 m = self._strict_match_title(
                     matcher,
                     tok,
                     rarity_hint=pending.target_rarity,
-                    has_strong_context=has_strong_cue,
+                    has_strong_context=has_strong_context,
+                    allow_single_char_bracket=True,
                 )
                 if m is not None and m[0].augment_id not in found_ids:
-                    needed = 1 if has_strong_cue else 2
                     if self._record_vote(m[0].augment_id, now_mono, needed=needed):
                         found_ids.add(m[0].augment_id)
                         # Privacy redline: never persist raw chat OCR text
                         hits.append(ResolvedTransmuteHit(m[0], m[1], "chat", "", cursor_zone="other"))
+                        matched_cnt += 1
+                        matched_norms.append(normalize_ocr_text(m[0].name, use_t2s=use_t2s))
+                        if len(hits) >= pending.remaining_count:
+                            break
+            return matched_cnt, matched_norms
 
-            # 2) Strong chat notification sentence without brackets (e.g. "你获得了 死亡之环", "质变：混沌 获得 珠光护手 炼狱导管")
+        def _match_segment(
+            seg_text: str,
+            *,
+            excluded_norms: list[str] | tuple[str, ...] = (),
+        ) -> tuple[int, list[str], str]:
+            orig_norm = normalize_ocr_text(seg_text, use_t2s=use_t2s)
+            remaining_seg = orig_norm
+            if src_norm:
+                remaining_seg = remaining_seg.replace(src_norm, "")
+            for ex in excluded_norms:
+                if ex:
+                    remaining_seg = remaining_seg.replace(ex, "", 1)
+
+            matched_cnt = 0
+            matched_norms: list[str] = []
+            unbracketed_seg = _BRACKET_RE.sub("", seg_text)
+            has_unbracketed_bang = ("!" in unbracketed_seg) or ("！" in unbracketed_seg)
+            for aug, c_norm in cand_by_len:
+                if not c_norm or aug.augment_id in found_ids:
+                    continue
+                if c_norm in remaining_seg:
+                    # For 1-2 char names, require whole-segment match so short tokens never hit longer words
+                    if len(c_norm) <= 2 and remaining_seg != c_norm:
+                        continue
+                    # Unbracketed 1-char augments (e.g. 2111 邦！) strictly require explicit '!' / '！'
+                    if len(c_norm) == 1 and not has_unbracketed_bang:
+                        continue
+                    found_ids.add(aug.augment_id)
+                    hits.append(ResolvedTransmuteHit(aug, 0.98, "chat", "", cursor_zone="other"))
+                    matched_cnt += 1
+                    matched_norms.append(c_norm)
+                    remaining_seg = remaining_seg.replace(c_norm, "", 1)
+                    if len(hits) >= pending.remaining_count:
+                        return matched_cnt, matched_norms, remaining_seg
+
+            # Fallback fuzzy match if whole segment is a slightly OCR-noisy 3+ char augment name
+            if remaining_seg and len(remaining_seg) >= 3:
+                query_text = seg_text if remaining_seg == orig_norm else remaining_seg
+                m = self._strict_match_title(
+                    matcher,
+                    query_text,
+                    rarity_hint=pending.target_rarity,
+                    has_strong_context=True,
+                )
+                if m is not None and m[0].augment_id not in found_ids:
+                    found_ids.add(m[0].augment_id)
+                    hits.append(ResolvedTransmuteHit(m[0], m[1], "chat", "", cursor_zone="other"))
+                    matched_cnt += 1
+                    matched_norms.append(normalize_ocr_text(m[0].name, use_t2s=use_t2s))
+                    remaining_seg = ""
+            return matched_cnt, matched_norms, remaining_seg
+
+        idx = 0
+        follow_budget = 0
+        n_lines = len(lines)
+        while idx < n_lines:
+            raw = _compact_ws(lines[idx].text)
+            if len(raw) < 2:
+                idx += 1
+                continue
+            raw_t2s = t2s_normalize(raw)
+            has_strong_cue = any(c in raw or t2s_normalize(c) in raw_t2s for c in cues.chat_strong_cues)
+
+            if not has_strong_cue:
+                if self._is_chat_noise_line(raw, cues):
+                    idx += 1
+                    continue
+                if follow_budget <= 0:
+                    _match_bracket_tokens(raw, has_strong_context=False)
+                    if len(hits) >= pending.remaining_count:
+                        return hits
+                    idx += 1
+                    continue
+                follow_budget -= 1
+            else:
+                follow_budget = 3
+
+            # 1) Explicit bracketed tokens (e.g. "获得了 【死亡之环】" or "[珠光护手] & [炼狱导管]")
+            line_cnt, line_norms = _match_bracket_tokens(raw, has_strong_context=True)
+            if len(hits) >= pending.remaining_count:
+                return hits
+
+            # 2) Strong chat notification sentence or budgeted follow-up augment line
             if has_strong_cue:
                 tail_m = cues.after_cue_re.search(raw) or cues.after_cue_re.search(raw_t2s)
-                search_segment = normalize_ocr_text(tail_m.group(1) if tail_m else raw, use_t2s=use_t2s)
-                # Strip source transmute name so we don't match fragments of it
-                src_norm = normalize_ocr_text(pending.source_name, use_t2s=use_t2s)
-                if src_norm:
-                    search_segment = search_segment.replace(src_norm, "")
-                # Direct substring check for exact candidate names inside the grant message
-                remaining_seg = search_segment
-                for aug, c_norm in cand_by_len:
-                    if not c_norm or aug.augment_id in found_ids:
-                        continue
-                    if c_norm in remaining_seg:
-                        # For 2-char names, require whole-segment match or delimiter/bracket so "力量" doesn't hit random text
-                        if len(c_norm) <= 2 and remaining_seg != c_norm:
-                            continue
-                        found_ids.add(aug.augment_id)
-                        hits.append(ResolvedTransmuteHit(aug, 0.98, "chat", "", cursor_zone="other"))
-                        remaining_seg = remaining_seg.replace(c_norm, "", 1)
+                seg_text = tail_m.group(1) if tail_m else raw
+            else:
+                seg_text = raw
+
+            seg_cnt, seg_norms, remaining_seg = _match_segment(seg_text, excluded_norms=line_norms)
+            line_cnt += seg_cnt
+            line_norms.extend(seg_norms)
+            if len(hits) >= pending.remaining_count:
+                return hits
+
+            # 3) Cross-line stitch if current line missed or ended with an unresolved wrapped fragment
+            if (line_cnt == 0 or bool(remaining_seg)) and (idx + 1 < n_lines):
+                next_raw = _compact_ws(lines[idx + 1].text)
+                next_raw_t2s = t2s_normalize(next_raw)
+                next_has_strong_cue = any(
+                    c in next_raw or t2s_normalize(c) in next_raw_t2s for c in cues.chat_strong_cues
+                )
+                if next_raw and not next_has_strong_cue and not self._is_chat_noise_line(next_raw, cues):
+                    joined = raw + next_raw
+                    if has_strong_cue:
+                        joined_t2s = t2s_normalize(joined)
+                        j_tail_m = cues.after_cue_re.search(joined) or cues.after_cue_re.search(joined_t2s)
+                        j_seg_text = j_tail_m.group(1) if j_tail_m else joined
+                    else:
+                        j_seg_text = joined
+                    b_cnt, b_norms = _match_bracket_tokens(j_seg_text, has_strong_context=True)
+                    if len(hits) >= pending.remaining_count:
+                        return hits
+                    s_cnt, _, _ = _match_segment(j_seg_text, excluded_norms=line_norms + b_norms)
+                    if (b_cnt + s_cnt) > 0:
                         if len(hits) >= pending.remaining_count:
                             return hits
-                # Fallback fuzzy match if whole tail segment is a slightly OCR-noisy 3+ char augment name
-                if remaining_seg and len(remaining_seg) >= 3:
-                    m = self._strict_match_title(
-                        matcher,
-                        remaining_seg,
-                        rarity_hint=pending.target_rarity,
-                        has_strong_context=True,
-                    )
-                    if m is not None and m[0].augment_id not in found_ids:
-                        found_ids.add(m[0].augment_id)
-                        hits.append(ResolvedTransmuteHit(m[0], m[1], "chat", "", cursor_zone="other"))
+                        idx += 2
+                        continue
+
+            idx += 1
         return hits
 
     def _scan_reveal_or_tooltip_lines(
@@ -540,8 +676,13 @@ class TransmuteRevealWatcher:
             }
             return out_hits
 
-        # Channel 1 & 2: Active post-pick reveal window (first 12s after selecting a Transmute augment)
-        if elapsed <= self.ACTIVE_REVEAL_WINDOW_S:
+        # Channel 1 & 2: Active post-pick reveal window (extend to >=16s for multi-augment Chaos/Pandora)
+        effective_window_s = (
+            max(self.ACTIVE_REVEAL_WINDOW_S, 16.0)
+            if pending.expected_count >= 2
+            else self.ACTIVE_REVEAL_WINDOW_S
+        )
+        if elapsed <= effective_window_s:
             in_fast_chat_window = 0.0 <= elapsed <= self.FAST_CHAT_FIRST_WINDOW_S
             # 1) Bottom-left chat box (system grant announcement) — fast ~36ms single-pass first during 0..1.2s
             channels_scanned.append("chat")
@@ -562,8 +703,8 @@ class TransmuteRevealWatcher:
                 return _finalize(collected[: pending.remaining_count])
 
             # 2) Center / upper-center reveal toast / single-or-double card popup
-            # During first 0..1.2s, skip heavy reveal_banner OCR if fast chat already hit
-            if not (in_fast_chat_window and bool(chat_hits)):
+            # During first 0..1.2s, skip heavy reveal_banner OCR if fast chat already hit (only for single-target)
+            if pending.expected_count >= 2 or not (in_fast_chat_window and bool(chat_hits)):
                 channels_scanned.append("reveal_banner")
                 reveal_box = (int(fw * 0.16), int(fh * 0.12), int(fw * 0.84), int(fh * 0.72))
                 t0 = time.perf_counter()
@@ -587,7 +728,7 @@ class TransmuteRevealWatcher:
             )
             in_excl = any(l <= cx_scr <= r and t <= cy_scr <= b for (l, t, r, b) in excl)
             can_scan_hover = (
-                elapsed <= self.ACTIVE_REVEAL_WINDOW_S
+                elapsed <= effective_window_s
                 or (now_mono - self._last_hover_scan_mono) >= self.HOVER_POLL_INTERVAL_S
             )
             if in_game and not in_excl and can_scan_hover:

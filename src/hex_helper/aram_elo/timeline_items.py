@@ -207,6 +207,10 @@ def reconstruct_slot_sequences_from_timeline(
 
     frames = timeline_payload.get("frames")
     if not isinstance(frames, list) or not frames:
+        info = timeline_payload.get("info")
+        if isinstance(info, Mapping):
+            frames = info.get("frames")
+    if not isinstance(frames, list) or not frames:
         return {}
 
     cat = catalog or CompletedItemCatalog.default()
@@ -346,7 +350,7 @@ def build_high_band_dataset(
 ) -> dict[str, Any]:
     """Aggregate filtered top-Elo matches into the exact 5-file bands/high/ dataset + slot breakdown.
 
-    Compatible with `AramHexSyncer.HIGH_BAND_DATASET_FILES` and `DataStore.load_from_dir()`:
+    Compatible with `DatasetSyncer.HIGH_BAND_DATASET_FILES` and `DataStore.load_from_dir()`:
       1. `bands/high/heroes.json`
       2. `bands/high/hero_augments.json`
       3. `bands/high/hero_item_recommendations.json`

@@ -42,7 +42,7 @@ def test_register_dialog_checkbox_gate_and_existing_user_login_bypass() -> None:
     _qt_app()
     mock_client = MagicMock()
 
-    dlg = LoginRegisterDialog(mock_client, initial_mode="register")
+    dlg = LoginRegisterDialog(mock_client, initial_mode="register", registration_suspended=False)
     assert dlg.agreement_row_widget.isHidden() is False
     assert dlg.agreement_chk.isChecked() is False
     assert dlg.submit_btn.isEnabled() is False

@@ -535,3 +535,119 @@ def test_f7_picker_toggle_and_manual_collapse_never_ghost_reexpand(tmp_path: Pat
 
     ctl.combo_overlay.close()
     app.processEvents()
+
+
+def test_v159_smart_picker_gate_low_gain_and_free_local_bridge_exemption(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import hex_helper.app as app_mod
+    from hex_helper.app import GameState, HexHelperController, HexStateMachine
+    from hex_helper.vision.detector import DetectedCard
+
+    _qt_app()
+    static = StaticAssetsManager(tmp_path)
+    store = DataStore(static)
+    store._heroes["21"] = HeroStat("21", "厄运小姐", "MissFortune", 12000, 6240, 0.52, 0.09, 10)
+    store._augments["2001"] = AugmentInfo("2001", "普通符文A", "silver")
+    store._augments["2002"] = AugmentInfo("2002", "弱势符文B", "silver")
+    store._augments["2003"] = AugmentInfo("2003", "超模符文S", "silver")
+    store._hero_augments["21"] = {
+        "2001": HeroAugmentStat("2001", 2000, 1045, 0.5227, False),  # +0.27% (B tier, < +1.5%)
+        "2002": HeroAugmentStat("2002", 2000, 880, 0.44, False),     # -8.0%
+        "2003": HeroAugmentStat("2003", 2000, 1120, 0.56, False),    # +4.0% (S tier)
+    }
+
+    ctl = object.__new__(HexHelperController)
+    ctl._commercial = False
+    ctl._service_locked = False
+    ctl._force_update_required = False
+    ctl._cloud_ai_cutoff = False
+    ctl._devlab_active = False
+    ctl._overlays_hidden_by_user = True
+    ctl._combo_hidden_by_user = True
+    ctl._latest_advice = None
+    ctl._last_combo_verdict = None
+    ctl._last_combo_plan = None
+    ctl._last_next_plan = None
+    ctl._last_threat = None
+    ctl._last_dyn_recs = []
+    ctl._last_live = None
+    ctl._lobby_scout = None
+    ctl._last_smart_gate_eval = {}
+    ctl._last_smart_gate_skip_mono = 0.0
+    ctl._last_smart_gate_skip_detail = ""
+    ctl._last_picker_gate_skipped_hint = ""
+    ctl._last_coach_req_meta = {}
+    ctl._coach_request_lane_map = {}
+    ctl._coach_request_dispatched_mono = {}
+    ctl.ai_calls_this_match = 0
+    ctl.cfg = AppConfig()
+    ctl.cfg.smart_picker_ai_gate = True
+    ctl.cfg.coach_mode = "antigravity"
+    ctl.cfg.bridge_enabled = True
+    ctl.store = store
+    ctl.sm = HexStateMachine(store=store)
+    ctl.sm.state = GameState.AUGMENT_PICKING
+    ctl.sm.current_hero_id = "21"
+    ctl._is_full_locked = lambda: False  # type: ignore[method-assign]
+    ctl._current_my_stats = lambda: {}  # type: ignore[method-assign]
+    ctl._current_game_time_s = lambda: 60.0  # type: ignore[method-assign]
+    ctl._current_data_band_mode = lambda: "all"  # type: ignore[method-assign]
+    ctl._is_any_coach_online = lambda: True  # type: ignore[method-assign]
+    ctl._cancel_death_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_augment_remove_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_inflight_picker_coach = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._cancel_game_start_coach_defer = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._render_augment_badges = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._set_combo_overlay_plan = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    ctl._build_local_engine_top_items_payload = lambda *_a, **_kw: []  # type: ignore[method-assign]
+    ctl.edge_drawer = SimpleNamespace(
+        set_coach_pending=lambda *_a, **_kw: None,
+        set_coach_error=lambda *_a, **_kw: None,
+        get_gw_override_mode=lambda: "auto",
+    )  # type: ignore[assignment]
+
+    low_gain_cards = (
+        DetectedCard(0, store.get_augment("2001"), 0.95, (100, 100, 200, 200), "silver"),
+        DetectedCard(1, store.get_augment("2002"), 0.95, (300, 100, 400, 200), "silver"),
+    )
+    low_scores = [
+        (low_gain_cards[0], AugmentScore("2001", "普通符文A", "silver", "B", 0.5227, 0.5227, 0.0027, 2000, False)),
+        (low_gain_cards[1], AugmentScore("2002", "弱势符文B", "silver", "D", 0.44, 0.44, -0.08, 2000, False)),
+    ]
+    assert ctl._should_skip_picker_ai_call(low_gain_cards, scored_cards=low_scores) == (False, "")
+    assert ctl._last_smart_gate_eval["reason"] == "low_gain_no_skip"
+
+    s_tier_cards = (
+        DetectedCard(0, store.get_augment("2003"), 0.95, (100, 100, 200, 200), "silver"),
+        DetectedCard(1, store.get_augment("2002"), 0.95, (300, 100, 400, 200), "silver"),
+    )
+    s_scores = [
+        (s_tier_cards[0], AugmentScore("2003", "超模符文S", "silver", "S", 0.56, 0.56, 0.04, 2000, False)),
+        (s_tier_cards[1], AugmentScore("2002", "弱势符文B", "silver", "D", 0.44, 0.44, -0.08, 2000, False)),
+    ]
+    skip_s, _ = ctl._should_skip_picker_ai_call(s_tier_cards, scored_cards=s_scores)
+    assert skip_s is True
+
+    published: list[str] = []
+    cloud_submitted: list[str] = []
+    ctl.sm.active_cards = s_tier_cards
+    ctl.gemini_coach = None
+    ctl.bridge = SimpleNamespace(
+        is_coach_online=lambda: True,
+        publish_request=lambda req: published.append(req.request_id),
+    )  # type: ignore[assignment]
+    ctl.cloud_client = SimpleNamespace(is_logged_in=True)  # type: ignore[assignment]
+    ctl.cloud_coach = SimpleNamespace(submit=lambda req, *_a, **_kw: cloud_submitted.append(req.request_id))  # type: ignore[assignment]
+    monkeypatch.setattr(app_mod.HexHelperController, "_is_direct_gemini_active", lambda self: False)
+
+    # Free local bridge MUST exempt smart picker skip even when S-tier gap is huge!
+    req_bridge = ctl.trigger_coach_request("augment_picking")
+    assert req_bridge is not None
+    assert published == [req_bridge.request_id]
+
+    # Commercial cloud mode enforces skip to save credits
+    ctl._commercial = True
+    assert ctl.trigger_coach_request("augment_picking") is None
+    assert cloud_submitted == []

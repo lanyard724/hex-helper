@@ -9,12 +9,12 @@ build/
 *.log
 *.lnk
 .DS_Store
-.superpowers/
-*.spec.bak
 
-# Local secrets & runtime configs
-.env
-.env.*
-*.key
-*.pem
-config.json
+.superpowers/
+dist/
+build/
+*.spec.bak
+server/data/
+server/*.db
+server/*.db-*
+data/flywheel/

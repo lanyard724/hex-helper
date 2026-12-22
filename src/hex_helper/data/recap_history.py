@@ -11,7 +11,7 @@ from typing import Any
 
 from hex_helper.aram_elo.protocol import MAYHEM_VALID_QUEUE_IDS
 from hex_helper.config import get_app_data_dir
-from hex_helper.data.aramhex_sync import atomic_write_bytes
+from hex_helper.data.dataset_sync import atomic_write_bytes
 from hex_helper.data.recap_models import (
     MatchRecapData,
     match_recap_from_dict,

@@ -320,6 +320,8 @@ def write_safe_uninstall_script(
             f'if exist "{prefix}_internal\\hex_helper" rmdir /S /Q "{prefix}_internal" >nul 2>&1',
             f'if exist "{prefix}_internal\\base_library.zip" rmdir /S /Q "{prefix}_internal" >nul 2>&1',
             f'if exist "{prefix}_internal\\packaging\\apply_update.bat" rmdir /S /Q "{prefix}_internal" >nul 2>&1',
+            f'if exist "{prefix}_internal_overlay\\hex_helper" rmdir /S /Q "{prefix}_internal_overlay" >nul 2>&1',
+            f'if exist "{prefix}_internal_overlay\\packaging\\apply_update.bat" rmdir /S /Q "{prefix}_internal_overlay" >nul 2>&1',
         ]
     )
 

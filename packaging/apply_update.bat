@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 chcp 65001 >nul
-REM HEX_SAFE_APPLY_UPDATE_V2
+REM HEX_SAFE_APPLY_UPDATE_V3
 
 set "TARGET_PID=%~1"
 set "STAGE_DIR=%~2"
@@ -56,12 +56,18 @@ if "%APP_DIR:~-1%"=="\" set "APP_PREFIX=%APP_DIR%"
 
 if not exist "%APP_ROBO_DST%" mkdir "%APP_ROBO_DST%" >nul 2>&1
 
-robocopy "%STAGE_DIR%" "%APP_ROBO_DST%" /E /XD _internal /XF .hex_update_stage_marker /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+robocopy "%STAGE_DIR%" "%APP_ROBO_DST%" /E /XD _internal _internal_overlay /XF .hex_update_stage_marker /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 goto cleanup_fail
 
-if not exist "%STAGE_DIR%\_internal" goto skip_internal
+if not exist "%STAGE_DIR%\_internal" goto check_overlay
 robocopy "%STAGE_DIR%\_internal" "%APP_PREFIX%_internal" /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+set "RC=%ERRORLEVEL%"
+if %RC% GEQ 8 goto cleanup_fail
+
+:check_overlay
+if not exist "%STAGE_DIR%\_internal_overlay" goto skip_internal
+robocopy "%STAGE_DIR%\_internal_overlay" "%APP_PREFIX%_internal" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 goto cleanup_fail
 

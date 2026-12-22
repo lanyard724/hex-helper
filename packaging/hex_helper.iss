@@ -1,3 +1,4 @@
+; 实际 Windows 安装器由 packaging/hex_helper_installer.spec + packaging/installer_gui.py 生成，本文件仅作备用 Inno 脚本同步维护
 ; Inno Setup 6 script for HexHelper Commercial Windows Installer (kept in sync with hex_helper_installer.spec)
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"

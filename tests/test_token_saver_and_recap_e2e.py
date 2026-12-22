@@ -341,15 +341,15 @@ def test_opening_brief_card_render_auto_expand_dismiss_and_balance_pill(
             drawer.set_expanded(False)
             qapp.processEvents()
 
-            # Commercial balance pill leads with "约剩 X 局" and updates on tier switch
-            assert drawer.coach_balance_lbl.text() == "约剩 13 局"
-            assert "4,850 积分" in drawer.coach_balance_lbl.toolTip()
-            drawer.set_coach_tier("a")
+            # Commercial balance pill defaults to tier "a" ("约剩 28 局") and updates on tier switch
             assert drawer.coach_balance_lbl.text() == "约剩 28 局"
-            drawer.set_coach_tier("b")
-            assert drawer.coach_balance_lbl.text() == "约剩 4 局"
+            assert "4,850 积分" in drawer.coach_balance_lbl.toolTip()
             drawer.set_coach_tier("auto")
             assert drawer.coach_balance_lbl.text() == "约剩 13 局"
+            drawer.set_coach_tier("b")
+            assert drawer.coach_balance_lbl.text() == "约剩 4 局"
+            drawer.set_coach_tier("a")
+            assert drawer.coach_balance_lbl.text() == "约剩 28 局"
 
             # Enter game & receive game_start CoachAdvicePayload with 3-row opening_brief
             me = PlayerLiveInfo("me", "阿狸", "Ahri", "ORDER", False, 3, 0, 0, 0, ("3802",))
@@ -394,6 +394,12 @@ def test_opening_brief_card_render_auto_expand_dismiss_and_balance_pill(
                 geo.width(), geo.height(), max(1.0, float(screen.devicePixelRatio() or 1.0))
             )
             assert drawer.width() == expected_w
+
+            # Save headless visual audit snapshot to verify crisp LOL V16.23 Hextech styling
+            audit_dir = Path(r"C:\Users\Administrator\.gemini\antigravity\brain\c6d79029-fe63-4195-8605-30bd8143d2a5\audit_visual")
+            if audit_dir.parent.exists():
+                audit_dir.mkdir(parents=True, exist_ok=True)
+                drawer.grab().save(str(audit_dir / "edge_drawer_opening_brief.png"), "PNG")
 
             # Resizable overlay still works cleanly while opening_brief_card is visible
             drawer._on_live_resize(QRect(drawer.x(), drawer.y(), 310, 520), "bl")

@@ -22,6 +22,11 @@ from hex_helper.bridge.protocol import (
 from hex_helper.config import resolve_thinking_level
 from hex_helper.data.aram_balance import get_aram_balance
 from hex_helper.data.item_exclusions import get_item_exclusion_db, normalize_exclusion_item_id
+from hex_helper.scoring.item_plan_guards import (
+    compute_lost_chapter_late_decay,
+    is_heartsteel_midgame_blocked,
+    is_lost_chapter_plan_blocked,
+)
 from hex_helper.data.store import DataStore
 from hex_helper.scoring import build_synergy
 from hex_helper.scoring.augment_combo import estimate_effective_crit_chance
@@ -51,6 +56,14 @@ from hex_helper.scoring.matchup_optimizer import (
     infer_unified_hero_profile,
     is_valid_plan_item,
     resolve_item_id_by_name,
+)
+from hex_helper.scoring.threat_analyzer import (
+    ACTIVE_GW_ITEM_IDS,
+    ALL_GW_ITEM_IDS,
+    PASSIVE_GW_ITEM_IDS,
+    SLOT1_COMPLETE_GW_IDS,
+    normalize_gw_override,
+    score_enemy_heal_contribution,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,7 +143,6 @@ _CORE_COUNTER_GLOSSARY_IDS: tuple[str, ...] = (
     "3156",  # 玛莫提乌斯之噬 (AD饮魔刀)
     "3157",  # 中娅沙漏 (AP金身)
     "3102",  # 女妖面纱 (AP抗爆发)
-    "3026",  # 守护天使 (复活甲)
     "3139",  # 水银弯刀 (AD解控)
     "3036",  # 多米尼克领主的致意 (打坦穿甲)
     "3135",  # 虚空之杖 (AP法穿)
@@ -160,10 +172,10 @@ _PROFILE_BOOTS_IDS: dict[str, tuple[str, ...]] = {
     "HYBRID": ("3006", "3020", "3111", "3047", "3158"),
 }
 _CROSS_PROFILE_FORBIDDEN_IDS: dict[str, frozenset[str]] = {
-    "TANK": frozenset({"3165", "3089", "3135", "3031", "3033", "3036", "4645", "6655", "3137", "3916", "3123"}),
+    "TANK": frozenset({"3165", "3089", "3135", "3031", "3033", "3036", "4645", "6655", "3137", "3916", "3123", "3091"}),
     "AD": frozenset({"3165", "3089", "3135", "3137", "3916", "4645", "6655"}),
-    "AP": frozenset({"3031", "3033", "3036", "6695", "3123", "3156", "3026", "3139"}),
-    "SUPPORT": frozenset({"3031", "3033", "3036", "6695", "3123", "3156", "3026", "3139"}),
+    "AP": frozenset({"3031", "3033", "3036", "6695", "3123", "3156", "3026", "3139", "3091"}),
+    "SUPPORT": frozenset({"3031", "3033", "3036", "6695", "3123", "3156", "3026", "3139", "3091"}),
     "HYBRID": frozenset(),
 }
 _RARITY_SHORT_CN: dict[str, str] = {
@@ -177,7 +189,7 @@ _DEFENSIVE_ENEMY_SPELLS: frozenset[str] = frozenset(
 _BRUISER_AD_ITEM_IDS: frozenset[str] = frozenset(
     {"3071", "3053", "6610", "6333", "3748", "6631", "3078", "3161", "2517", "3074", "6692", "6609"}
 )
-_GW_ITEM_IDS_ALL: frozenset[str] = GRIEVOUS_WOUNDS_ITEMS | frozenset({"3076"})
+_GW_ITEM_IDS_ALL: frozenset[str] = ALL_GW_ITEM_IDS
 _ROLE_ORDER: tuple[str, ...] = ("坦", "战", "AP", "AD", "辅", "混")
 _LOBBY_SCOUT_SLIM_KEYS: tuple[str, ...] = (
     "top_enemy_champion",
@@ -311,44 +323,48 @@ MIDGAME_RESPONSE_SCHEMA: dict[str, Any] = {
     "required": ["next_items", "build_path", "next_augment_goal", "tactical_summary", "swap_sell_id"],
 }
 
-COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)参谋。思考直切核心,禁冗长自检。
-1.零脑补:仅据selected_augments,禁脑补。
-2a.选卡:offered_augments填augment_pick_advice(<=20),否""。
-2b.追卡:<4槽依next_aug_pool填next_augment_goal(<=18);余""。
-3.路线:守committed_build_plan/selected_archetype(allow_overhaul=false仅锁slot1/locked_next_item,重AP/AD/控/疗时2-5格可插队),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选;选1004禁推6696/3118/3050/2512/3073。
-4.特流:爽感优先,special_augment_builds守force/core避avoid,前3件忌插防辅。
-5.数据:依Top/comp_summary补重伤破盾抗保。
-6.控字:item_glossary(4位);next_items[0]下件(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path大件(2-5,禁鞋散);tactical_summary<=28。
+COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.24)参谋。思考直切核心,禁冗长自检。
+1.零脑补:据selected_augments。
+2a.选卡:offered_augments填augment_pick_advice<=20。
+2b.追卡:<4槽依next_aug_pool填next_augment_goal<=18。
+3.路线:守committed_build_plan/selected_archetype(allow_overhaul=false仅锁slot1/locked_next_item,重AP/AD/控/疗时2-5格可插队),禁owned_complete/互锁/互斥;0成装禁3165/3033/6609/3075,守gw_override;满暴禁余暴;1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选;选1004禁推6696/3118/3050/2512/3073。
+4.特流:爽感优先,special_augment_builds守force/core避avoid,前3件忌防辅。
+5.数据:依Top/comp_summary补抗保(无敌海克斯数)。
+6.控字:item_glossary4位;next_items[0]下件(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path大件(2-5,禁鞋散);tactical_summary<=28。
 7.满格:full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{针对理由}"。
-8.开局:仅game_start填opening_brief(lobby_scout/comp_summary+1400G,<=24字),余{}。"""
+8.开局:game_start填opening_brief(lobby_scout/comp_summary+1400G,<=24字),余{}。"""
 
-PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.23)极速选卡参谋。思考直切核心，禁冗长自检，仅据输入快速给出海克斯三/四选一结论，禁复述输入。
+PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.24)极速选卡参谋。思考直切核心，禁冗长自检，仅据输入快速给出海克斯三/四选一结论，禁复述输入。
 要求：
 1.augment_pick_advice<=20字：结合offered_augments的win_rate/delta/combo_label、selected_augments、crit_chance_pct及comp_summary/threat_summary直给最优卡与简短对比理由；注意1004回归基本功禁用R技能，与所有依赖大招的ULT_CYCLE强化(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向严格互斥，绝不并选或推荐。
 2.next_augment_goal填""。
 3.buy_now<=18字(满格换装<=38字)：仅结合金币与committed_build_plan一句话提示下步；满格守full_build_swap_analysis禁第7件。
 4.build_path：仅填未出成装大件名(严禁鞋子与散件)，无变动/满格填[]。
 5.next_items：无需变阵可填[]。
-6.tactical_summary<=22字：1句当前流派团战要点，禁提装备金币。"""
+6.tactical_summary<=22字：1句当前流派团战要点，禁提装备金币。
+7.若offered_augments含"mech"字段，依据该真实机制简述理由，禁凭卡名脑补。"""
 
-PICKER_ARBITER_PROMPT = """LOL海克斯大乱斗(26.23)选卡仲裁参谋。仅输出合法JSON，禁Markdown。
+PICKER_ARBITER_PROMPT = """LOL海克斯大乱斗(26.24)选卡仲裁参谋。仅输出合法JSON，禁Markdown。
 1. 锚定offered_augments的hex_score与is_local_best；默认遵循is_local_best=true；仅当top-2的hex_score差距<=4.5且结合ally_champs/enemy_champs具体9人阵容存在决定性机制克制(真伤/风墙/强突进/高回复/缺前排保排)时才改推次选并说明机制理由。
 2. 若local_reroll_advise=true且无明显阵容奇效卡，设action="reroll"。
 3. 严守硬禁：1004禁R且与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选；crit_chance_pct>=100禁推额外纯暴击率卡；选1004禁推6696/3118/3050/2512/3073。
-4. 契约：pick_slot填整数(无则-1)，action填"pick"或"reroll"，augment_pick_advice<=22字，tactical_summary<=26字。"""
+4. 契约：pick_slot填整数(无则-1)，action填"pick"或"reroll"，augment_pick_advice<=22字，tactical_summary<=26字。
+5. 若offered_augments含"mech"字段，依据该真实机制简述理由，禁凭卡名脑补。"""
 
-OPENING_BRIEF_PROMPT = """LOL海克斯大乱斗(26.23)开局十人定盘参谋。仅输出合法JSON，禁Markdown。
+OPENING_BRIEF_PROMPT = """LOL海克斯大乱斗(26.24)开局十人定盘参谋。仅输出合法JSON，禁Markdown。
 1. 结合allies/enemies英雄机制、aram_mod及lobby_scout真实评分(忽略unrated玩家，严禁编造段位)锁定核心威胁与突破口。
-2. 围绕selected_archetype从local_engine_top_items/item_glossary选4-5件成装组成build_path与next_items(禁鞋子/散件/互斥装；守forbid_slot1及选1004禁推6696/3118/3050/2512/3073)。
+2. 围绕selected_archetype从local_engine_top_items/item_glossary选4-5件成装组成build_path与next_items(禁鞋子/散件/互斥装；0成装禁完整重伤大件3165/3033/6609/3075；守forbid_slot1、gw_override及选1004禁推6696/3118/3050/2512/3073；无敌海克斯数据)。
 3. 从next_aug_pool选1-2个契合目标填入next_augment_goal(<=18字)。
-4. 契约：opening_brief三项(enemy_threat/augment_goal/opening_buy)各<=20字，tactical_summary<=28字。"""
+4. 契约：opening_brief三项(enemy_threat/augment_goal/opening_buy)各<=20字（opening_buy：坦克/近战技能AD/非章节近战AP优先950G守护者装，暴击ADC与章节法师优先首件散件），tactical_summary<=28字。
+5. 若hero_static.high_band_hero_samples>0优先采信高分候选取舍(仍守硬门禁)，否则按全量常态处理。"""
 
-MIDGAME_PIVOT_PROMPT = """LOL海克斯大乱斗(26.23)局内实时变阵参谋。仅输出合法JSON，禁Markdown。
+MIDGAME_PIVOT_PROMPT = """LOL海克斯大乱斗(26.24)局内实时变阵参谋。思考直切核心，禁冗长自检。仅输出合法JSON，禁Markdown。
 1. 零脑补与爽感优先：仅selected_augments为已拥有强化；若special_augment_builds非空则前3件全力围绕其force/core机制爽点成装并避开avoid，非绝境不优先工具/辅助/纯防装。
 2. 槽位防抖：allow_overhaul=false时保持locked_next_item在next_items[0]，除非敌高回复/高护盾/单系爆发急缺反制且我方无人补位；仅重排build_path第2-5格。
-3. 硬禁：严禁owned_complete、商店互斥装、forbid_slot1首件；warmog_hp_gap>0禁推狂徒(3083)；选1004禁推6696/3118/3050/2512/3073；装备ID取自local_engine_top_items或item_glossary。
+3. 硬禁：严禁owned_complete、商店互斥装、forbid_slot1及0成装完整重伤大件(3165/3033/6609/3075)；守gw_override(suppress禁重伤/force核心后补重伤)；warmog_hp_gap>0禁推狂徒(3083)；选1004禁推6696/3118/3050/2512/3073；装备ID取自local_engine_top_items或item_glossary；无敌方海克斯数据。
 4. 满格：full_6_complete/full_5_plus_boots禁第7件，prefer_elixir=true或无急缺推合剂(2138/2139/2140)；换装填swap_sell_id并在reason写"卖X换Y：理由"(<=28字)。
-5. 契约：禁算buy_now散件差价；next_items常规reason<=18字；next_augment_goal(<=18字或4槽填"")；tactical_summary<=30字。"""
+5. 契约：禁算buy_now散件差价；next_items常规reason<=18字；next_augment_goal填""；tactical_summary<=30字。
+6. 若hero_static.high_band_hero_samples>0优先采信高分候选取舍(仍守硬门禁)，否则按全量常态处理。"""
 
 
 def select_prompt_and_schema(trigger_reason: str) -> tuple[str, dict[str, Any]]:
@@ -481,7 +497,62 @@ _SPECIAL_EXCLUSION_NAME_TO_ID: dict[str, str] = {
     "水银之靴": "3111",
     "明朗之靴": "3158",
     "炼金朋克链锯剑": "6609",
+    "黯炎火炬": "2503",
+    "火炬": "2503",
+    "卢登的回声": "6655",
+    "卢登的伙伴": "6655",
+    "卢登": "6655",
+    "残疫": "3118",
+    "心之钢": "3084",
+    "遗失的章节": "3802",
+    "Lost Chapter": "3802",
+    "Blackfire Torch": "2503",
+    "Luden's Companion": "6655",
+    "Malignance": "3118",
+    "Heartsteel": "3084",
 }
+_SOFT_GUARD_AUG_NAME_TO_ID: dict[str, str] = {
+    "由心及物": "1056",
+    "溢流": "1311",
+    "钢化你心": "1152",
+    "回响施放": "2062",
+}
+
+
+def _strip_aug_rarity_suffix(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    for sep in ("(", "（"):
+        if sep in s:
+            s = s.split(sep, 1)[0].strip()
+    return s
+
+
+def _extract_guard_augment_ids(selected_augments: Sequence[Any] | None) -> list[str]:
+    """Normalize selected_augments (dict / int / raw ID / CN name with optional rarity suffix) to IDs."""
+    out: list[str] = []
+    for a in selected_augments or ():
+        if isinstance(a, dict):
+            raw_id = a.get("id")
+            if raw_id is not None and not isinstance(raw_id, bool):
+                aid_s = str(raw_id).strip()
+                if aid_s and aid_s not in out:
+                    out.append(aid_s)
+            anm_s = _strip_aug_rarity_suffix(str(a.get("name") or ""))
+            mapped_aid = _SOFT_GUARD_AUG_NAME_TO_ID.get(anm_s)
+            if mapped_aid and mapped_aid not in out:
+                out.append(mapped_aid)
+        elif isinstance(a, int) and not isinstance(a, bool):
+            aid_s = str(a)
+            if aid_s not in out:
+                out.append(aid_s)
+        elif isinstance(a, str):
+            tok = _strip_aug_rarity_suffix(a)
+            if not tok:
+                continue
+            mapped_aid = _SOFT_GUARD_AUG_NAME_TO_ID.get(tok) or (tok if tok.isdigit() else "")
+            if mapped_aid and mapped_aid not in out:
+                out.append(mapped_aid)
+    return out
 
 
 def _canonical_item_lookup(store: DataStore | None) -> tuple[dict[str, str], dict[str, str]]:
@@ -1050,33 +1121,40 @@ def _classify_roster_player(
     ap_power = 0.0
     tank_pts = 0.0
     has_bruiser_item = False
-    heal_score = 0.0
     shield_score = 0.0
-    has_gw = False
+    has_active_gw = False
+    has_passive_gw = False
     has_shield_break = False
 
-    if short_name in HIGH_HEAL_HEROES or raw_champ in HIGH_HEAL_HEROES:
-        heal_score += 1.4
     if short_name in HIGH_SHIELD_HEROES or raw_champ in HIGH_SHIELD_HEROES:
         shield_score += 1.4
     if store is not None and hid:
         alias = store.static.get_champion_alias(hid)
-        if alias in HIGH_HEAL_HEROES and heal_score == 0.0:
-            heal_score += 1.4
         if alias in HIGH_SHIELD_HEROES and shield_score == 0.0:
             shield_score += 1.4
+
+    heal_score, is_backline_healer = score_enemy_heal_contribution(
+        store,
+        champion_name=short_name or raw_champ,
+        raw_champion_name=raw_champ,
+        hero_id=hid,
+        item_ids=item_ids,
+        player_weight=1.0,
+    )
 
     for nm in items_clean:
         raw_id = name_to_id.get(nm, "")
         nid = normalize_item_id(raw_id) if raw_id else ""
         info = store.get_item_info(raw_id) if (store is not None and raw_id) else None
 
-        if nid in _GW_ITEM_IDS_ALL or (info is not None and info.has_grievous):
-            has_gw = True
+        if nid in ACTIVE_GW_ITEM_IDS:
+            has_active_gw = True
+        elif nid in PASSIVE_GW_ITEM_IDS:
+            has_passive_gw = True
+        elif info is not None and info.has_grievous:
+            has_active_gw = True
         if nid in SHIELD_BREAK_ITEMS or (info is not None and info.has_shield_break):
             has_shield_break = True
-        if nid in HEAL_ITEM_IDS:
-            heal_score += 0.65
         if nid in SHIELD_ITEM_IDS:
             shield_score += 0.65
         if nid in _BRUISER_AD_ITEM_IDS:
@@ -1090,8 +1168,6 @@ def _classify_roster_player(
                 + float(st.get("PercentAttackSpeedMod", 0.0) or 0.0) * 80.0
             )
             ap_power += float(st.get("FlatMagicDamageMod", 0.0) or 0.0) * 0.85
-            if float(st.get("PercentLifeStealMod", 0.0) or 0.0) > 0.0:
-                heal_score += 0.55
             _ad_p, _ap_p, tk_p, _sp_p = _score_item_archetype(info, is_owned_item=True)
             tank_pts += tk_p
 
@@ -1109,6 +1185,8 @@ def _classify_roster_player(
                 gw_or_sb_names.append(nm)
         elif nm not in other_sig_names:
             other_sig_names.append(nm)
+
+    has_gw = has_active_gw or has_passive_gw
 
     # Infer compact 1-2 char role tag
     if store is not None and (hid or item_ids):
@@ -1160,8 +1238,11 @@ def _classify_roster_player(
         "ad_power": ad_power,
         "ap_power": ap_power,
         "heal_score": heal_score,
+        "is_backline_healer": is_backline_healer,
         "shield_score": shield_score,
         "has_gw": has_gw,
+        "has_active_gw": has_active_gw,
+        "has_passive_gw": has_passive_gw,
         "has_shield_break": has_shield_break,
     }
 
@@ -1180,6 +1261,7 @@ def _build_comp_summary(
     threat_summary: list[str],
     *,
     is_game_start: bool = False,
+    gw_override: str = "auto",
 ) -> str:
     """Build 0ms pre-digested 1-line comp_summary (~65 chars) from both teams."""
     if not ally_infos and not enemy_infos:
@@ -1189,8 +1271,11 @@ def _build_comp_summary(
     ally_roles_str = _format_role_counts([a["role"] for a in all_allies])
     enemy_roles_str = _format_role_counts([e["role"] for e in enemy_infos])
 
-    ally_has_gw = any(a["has_gw"] for a in all_allies)
+    ally_has_active_gw = any(a.get("has_active_gw", a.get("has_gw", False)) for a in all_allies)
+    ally_has_passive_gw = any(a.get("has_passive_gw", False) for a in all_allies)
+    ally_only_passive_gw = bool(ally_has_passive_gw and not ally_has_active_gw)
     ally_has_sb = any(a["has_shield_break"] for a in all_allies)
+    has_backline_healer = any(e.get("is_backline_healer", False) for e in enemy_infos)
 
     total_ad = sum(e["ad_power"] for e in enemy_infos)
     total_ap = sum(e["ap_power"] for e in enemy_infos)
@@ -1199,15 +1284,23 @@ def _build_comp_summary(
     snowball_cnt = sum(1 for e in enemy_infos if e["has_snowball"])
 
     threat_blob = " ".join(str(t) for t in (threat_summary or []))
-    if ("高回复" in threat_blob or "回血" in threat_blob) and enemy_heal < 2.2:
-        enemy_heal = 2.4
+    if ("高回复" in threat_blob or "回血" in threat_blob) and enemy_heal < 1.8:
+        enemy_heal = 2.0
     if ("厚护盾" in threat_blob or "高护盾" in threat_blob or "多盾" in threat_blob) and enemy_shield < 2.2:
         enemy_shield = 2.4
 
+    norm_gw = normalize_gw_override(gw_override)
     ally_gaps: list[str] = []
-    if not ally_has_gw and (enemy_heal >= 1.4 or "缺重伤" in threat_blob):
-        ally_gaps.append("缺重伤")
-    if not ally_has_sb and (enemy_shield >= 1.4 or "缺破盾" in threat_blob):
+    if norm_gw == "force":
+        ally_gaps.append("标记急需重伤" if ally_has_active_gw else "标记急需重伤/缺重伤")
+    elif norm_gw == "suppress":
+        ally_gaps.append("标记免出重伤")
+    elif not ally_has_active_gw and (enemy_heal >= 1.8 or "缺重伤" in threat_blob):
+        if ally_only_passive_gw and has_backline_healer:
+            ally_gaps.append("仅反甲待补主动重伤")
+        elif not ally_only_passive_gw:
+            ally_gaps.append("缺重伤")
+    if not ally_has_sb and (enemy_shield >= 1.8 or "缺破盾" in threat_blob):
         ally_gaps.append("缺破盾")
 
     enemy_notes: list[str] = []
@@ -1215,10 +1308,10 @@ def _build_comp_summary(
         ad_pct = int(round(100.0 * total_ad / (total_ad + total_ap)))
         ap_pct = 100 - ad_pct
         enemy_notes.append(f"AD{ad_pct}%/AP{ap_pct}%")
-    if enemy_heal >= 2.2:
+    if enemy_heal >= 2.4:
         enemy_notes.append("高回复")
-    elif enemy_heal >= 1.3:
-        enemy_notes.append("中回复")
+    elif enemy_heal >= 1.8:
+        enemy_notes.append("中高回复")
     if enemy_shield >= 2.2:
         enemy_notes.append("高护盾")
     elif enemy_shield >= 1.3:
@@ -1327,6 +1420,8 @@ def _format_compact_special_builds(builds: list[dict[str, Any]]) -> list[dict[st
             slim["core"] = core
         avoid = str(sp.get("avoid_note") or sp.get("avoid") or "").strip()
         if avoid:
+            if len(avoid) > 48:
+                avoid = avoid[avoid.index("忌"):][:48] if "忌" in avoid[10:] else avoid[:48]
             slim["avoid"] = avoid
         if slim:
             out.append(slim)
@@ -1689,6 +1784,28 @@ def _resolve_hero_static_meta(
     return match_mode, aram_mod
 
 
+def _attach_high_band_hero_meta(
+    hero_static: dict[str, Any],
+    raw_my: dict[str, Any],
+    store: DataStore | None,
+    hid: str,
+) -> None:
+    """Attach compact Beta band mode and per-hero self-high sample count only when high/beta band active."""
+    band = str(raw_my.get("data_band_mode") or "").strip().lower()
+    if band not in ("high_beta", "high", "blended"):
+        return
+    hero_static["data_band_mode"] = band
+    if store is not None and hid:
+        cnt_fn = getattr(store, "get_high_band_hero_sample_count", None)
+        if callable(cnt_fn):
+            try:
+                cnt = int(cnt_fn(hid) or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            if cnt > 0:
+                hero_static["high_band_hero_samples"] = cnt
+
+
 def _resolve_roster_aram_mod(entry: dict[str, Any], store: DataStore | None) -> str:
     """Return compact aram_mod hint for an ally/enemy entry when explicit or >=10% balance modifier."""
     explicit = str(entry.get("aram_mod") or "").strip()
@@ -1742,6 +1859,9 @@ def _compact_local_hard_guards(raw_plan: dict[str, Any] | None) -> dict[str, Any
                     out["warmog_hp_gap"] = gap_int
             except (TypeError, ValueError):
                 pass
+    gw_ov = normalize_gw_override(raw_guards.get("gw_override"))
+    if gw_ov != "auto":
+        out["gw_override"] = gw_ov
     return out
 
 
@@ -1760,6 +1880,7 @@ def _build_profile_scoped_glossary(
     selected_augments: Sequence[str] = (),
     aug_forbidden_ids: set[str] | frozenset[str] = frozenset(),
     filtered_special_builds: Sequence[dict[str, Any]] | None = None,
+    band_mode: str = "all",
 ) -> dict[str, str]:
     """Build profile-scoped, 4-fold deduplicated item_glossary (~150-220 chars)."""
     if store is None or not store.static.items:
@@ -1803,12 +1924,33 @@ def _build_profile_scoped_glossary(
             if (ignore_sell_exclusions and swap_sell_ids)
             else owned_raw_ids
         )
-        if excl_owned and ex_db.is_mutually_exclusive_with_owned(
-            nid,
-            excl_owned,
-            selected_augments=selected_augments,
-            store=store,
+        if excl_owned and (
+            ex_db.is_mutually_exclusive_with_owned(
+                nid,
+                excl_owned,
+                selected_augments=selected_augments,
+                store=store,
+            )
+            or is_lost_chapter_plan_blocked(
+                nid,
+                excl_owned,
+                selected_augments=selected_augments,
+                store=store,
+            )
         ):
+            return
+        if nid == "3084" and is_heartsteel_midgame_blocked(
+            len(owned_complete_ids),
+            selected_augments=selected_augments,
+        ):
+            return
+        if compute_lost_chapter_late_decay(
+            store,
+            nid,
+            owned_raw_ids,
+            selected_augments=selected_augments,
+            owned_complete_count=len(owned_complete_ids),
+        )[2]:
             return
         # 2) Exclude item IDs already present in local_engine_top_items
         if nid in local_top_ids:
@@ -1834,21 +1976,22 @@ def _build_profile_scoped_glossary(
                 return
         glossary[nid] = f"{info.name}|{info.gold}"
 
+    eff_band = str(band_mode or "all").strip().lower() or "all"
     # Static prefix items FIRST (prefix-cache friendly)
     sel_arch = str((req.committed_build_plan or {}).get("selected_archetype") or "").strip().upper()
     if hid and sel_arch:
-        for tmpl in get_hero_build_templates(store, hid):
+        for tmpl in get_hero_build_templates(store, hid, data_band_mode=eff_band):
             if tmpl.profile == prof:
                 for iid in tmpl.items:
                     _add(iid)
-        for b in store.get_core_builds(hid):
+        for b in store.get_core_builds(hid, band_mode=eff_band):
             if _classify_items_profile(store, b.items) == prof:
                 for iid in b.items:
                     if not _is_item_off_active_profile(store, str(iid), prof):
                         _add(iid)
                 break
     elif hid:
-        for b in store.get_core_builds(hid)[:2]:
+        for b in store.get_core_builds(hid, band_mode=eff_band)[:2]:
             for iid in b.items:
                 _add(iid)
     if include_sig_hint and isinstance(req.hero_signature_hint, dict):
@@ -1895,11 +2038,13 @@ def _build_compact_core_builds(
     store: DataStore | None,
     hid: str,
     forbidden_ids: set[str] | frozenset[str] = frozenset(),
+    *,
+    band_mode: str = "all",
 ) -> list[str]:
     if store is None or not hid:
         return []
     routes: list[str] = []
-    for b in store.get_core_builds(hid)[:2]:
+    for b in store.get_core_builds(hid, band_mode=band_mode)[:2]:
         names = [
             store.get_item_info(iid).name
             for iid in b.items
@@ -1934,11 +2079,7 @@ def _resolve_hero_and_inventory(
     _, name_to_id = _canonical_item_lookup(store) if (store is not None and store.static.items) else ({}, {})
     my_items_clean = _clean_item_names(raw_my.get("items"))
     owned_ids = _resolve_owned_item_ids(my_items_clean, name_to_id)
-    sel_augs = [
-        str(a.get("id", "")).strip()
-        for a in (req.selected_augments or [])
-        if isinstance(a, dict) and str(a.get("id", "")).strip()
-    ]
+    sel_augs = _extract_guard_augment_ids(req.selected_augments)
 
     # Resolve damage profile (honoring explicit player-selected archetype override first)
     raw_plan_cfg = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
@@ -2016,9 +2157,16 @@ def _build_game_start_high_snr_payload(
         hero_static["match_mode"] = match_mode
     if aram_mod:
         hero_static["aram_mod"] = aram_mod
+    _attach_high_band_hero_meta(hero_static, raw_my, store, hid)
 
+    eff_band_mode = str(raw_my.get("data_band_mode") or "all").strip().lower() or "all"
     aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or [])
-    big_data_builds = _build_compact_core_builds(store, hid, forbidden_ids=aug_forbidden_ids)
+    big_data_builds = _build_compact_core_builds(
+        store,
+        hid,
+        forbidden_ids=aug_forbidden_ids,
+        band_mode=eff_band_mode,
+    )
     compact_sig_hint = _prune_empty(req.hero_signature_hint) if req.hero_signature_hint else {}
 
     local_top_ids: set[str] = set()
@@ -2038,11 +2186,7 @@ def _build_game_start_high_snr_payload(
         if line:
             pipe_local_items.append(line)
 
-    sel_augs_gs = [
-        str(a.get("id", "")).strip()
-        for a in (req.selected_augments or [])
-        if isinstance(a, dict) and str(a.get("id", "")).strip()
-    ]
+    sel_augs_gs = _extract_guard_augment_ids(req.selected_augments)
     selected_special_gs = _filter_selected_special_builds(
         req.special_augment_builds, req.selected_augments
     )
@@ -2059,6 +2203,7 @@ def _build_game_start_high_snr_payload(
         selected_augments=sel_augs_gs,
         aug_forbidden_ids=aug_forbidden_ids,
         filtered_special_builds=selected_special_gs,
+        band_mode=eff_band_mode,
     )
 
     deduped_allies_raw, _self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -2072,12 +2217,18 @@ def _build_game_start_high_snr_payload(
     ally_infos = [_classify_roster_player(a, store, name_to_id) for a in deduped_allies_raw]
     enemy_infos = [_classify_roster_player(e, store, name_to_id) for e in cleaned_enemies_raw]
 
+    gs_gw_ov = normalize_gw_override(
+        ((req.committed_build_plan or {}).get("local_hard_guards") or {}).get("gw_override")
+        if isinstance(req.committed_build_plan, dict)
+        else "auto"
+    )
     comp_summary = _build_comp_summary(
         my_roster_info,
         ally_infos,
         enemy_infos,
         list(req.threat_summary or []),
         is_game_start=True,
+        gw_override=gs_gw_ov,
     )
     allies_lines = [_format_single_line_ally(a, game_start=True) for a in ally_infos]
     enemies_lines = [_format_single_line_enemy(e, game_start=True) for e in enemy_infos]
@@ -2139,6 +2290,9 @@ def _build_game_start_high_snr_payload(
         data["local_engine_top_items"] = pipe_local_items
     if comp_summary:
         data["comp_summary"] = comp_summary
+    _gs_combo_raw = req.augment_combo_context if isinstance(req.augment_combo_context, dict) else {}
+    if str(_gs_combo_raw.get("stage_matchup_summary") or "").strip():
+        data["stage_matchup_summary"] = str(_gs_combo_raw["stage_matchup_summary"]).strip()[:48]
     if slim_scout:
         data["lobby_scout"] = slim_scout
     if allies_lines:
@@ -2146,6 +2300,38 @@ def _build_game_start_high_snr_payload(
     if enemies_lines:
         data["enemies"] = enemies_lines
     return data
+
+
+def _compact_offered_augments(
+    raw_offered: Any,
+    *,
+    limit: int | None = None,
+) -> list[Any]:
+    """Normalize offered_augments while preserving bounded 'mech' (str <= 24 chars)."""
+    if not isinstance(raw_offered, (list, tuple)):
+        return []
+    items = list(raw_offered)[:limit] if limit is not None else list(raw_offered)
+    out: list[Any] = []
+    for card in items:
+        if not isinstance(card, dict):
+            if card not in (None, "", [], {}):
+                out.append(card)
+            continue
+        cleaned_card = _prune_empty(card)
+        if not isinstance(cleaned_card, dict):
+            continue
+        raw_mech = card.get("mech")
+        if raw_mech is not None and not isinstance(raw_mech, bool):
+            mech_str = str(raw_mech).strip()[:24]
+            if mech_str:
+                cleaned_card["mech"] = mech_str
+            else:
+                cleaned_card.pop("mech", None)
+        else:
+            cleaned_card.pop("mech", None)
+        if cleaned_card:
+            out.append(cleaned_card)
+    return out
 
 
 def _build_midgame_high_snr_payload(
@@ -2167,6 +2353,7 @@ def _build_midgame_high_snr_payload(
         hero_static["match_mode"] = match_mode
     if aram_mod:
         hero_static["aram_mod"] = aram_mod
+    _attach_high_band_hero_meta(hero_static, raw_my, store, hid)
 
     raw_plan = dict(req.committed_build_plan or {})
     allow_overhaul_val = bool(raw_plan.get("allow_overhaul", False))
@@ -2204,13 +2391,15 @@ def _build_midgame_high_snr_payload(
         rid = _resolve_single_owned_item_id(comp_nm, name_to_id)
         if rid and rid not in owned_raw_ids:
             owned_raw_ids.append(rid)
-    sel_augs_ids = [
-        str(a.get("id", "")).strip()
-        for a in (req.selected_augments or [])
-        if isinstance(a, dict) and str(a.get("id", "")).strip()
-    ]
+    sel_augs_ids = _extract_guard_augment_ids(req.selected_augments)
 
-    big_data_builds = _build_compact_core_builds(store, hid, forbidden_ids=aug_forbidden_ids)
+    eff_band_mode = str(raw_my.get("data_band_mode") or "all").strip().lower() or "all"
+    big_data_builds = _build_compact_core_builds(
+        store,
+        hid,
+        forbidden_ids=aug_forbidden_ids,
+        band_mode=eff_band_mode,
+    )
     glossary = _build_profile_scoped_glossary(
         req=req,
         store=store,
@@ -2225,6 +2414,7 @@ def _build_midgame_high_snr_payload(
         selected_augments=sel_augs_ids,
         aug_forbidden_ids=aug_forbidden_ids,
         filtered_special_builds=selected_special_builds,
+        band_mode=eff_band_mode,
     )
 
     deduped_allies_raw, self_kda = _dedup_allies(req.allies or [], raw_my, my_items_clean, store)
@@ -2238,12 +2428,18 @@ def _build_midgame_high_snr_payload(
     ally_infos = [_classify_roster_player(a, store, name_to_id) for a in deduped_allies_raw]
     enemy_infos = [_classify_roster_player(e, store, name_to_id) for e in cleaned_enemies_raw]
 
+    comp_gw_ov = normalize_gw_override(
+        ((req.committed_build_plan or {}).get("local_hard_guards") or {}).get("gw_override")
+        if isinstance(req.committed_build_plan, dict)
+        else "auto"
+    )
     comp_summary = _build_comp_summary(
         my_roster_info,
         ally_infos,
         enemy_infos,
         list(req.threat_summary or []),
         is_game_start=False,
+        gw_override=comp_gw_ov,
     )
     allies_lines = [_format_single_line_ally(a, game_start=False) for a in ally_infos]
     enemies_lines = [_format_single_line_enemy(e, game_start=False) for e in enemy_infos]
@@ -2398,7 +2594,7 @@ def _build_midgame_high_snr_payload(
     data["inventory_status"] = compact_inv
     data["selected_augments"] = compact_selected_augs
     if req.offered_augments:
-        data["offered_augments"] = list(req.offered_augments)
+        data["offered_augments"] = _compact_offered_augments(req.offered_augments)
     if compact_special_builds:
         data["special_augment_builds"] = compact_special_builds
     if compact_combo_ctx:
@@ -2409,6 +2605,14 @@ def _build_midgame_high_snr_payload(
         data["local_engine_top_items"] = pipe_local_items
     if comp_summary:
         data["comp_summary"] = comp_summary
+    _mg_combo_raw = req.augment_combo_context if isinstance(req.augment_combo_context, dict) else {}
+    if str(_mg_combo_raw.get("stage_matchup_summary") or "").strip():
+        data["stage_matchup_summary"] = str(_mg_combo_raw["stage_matchup_summary"]).strip()[:48]
+    _mg_plan_raw = req.committed_build_plan if isinstance(req.committed_build_plan, dict) else {}
+    if isinstance(_mg_plan_raw.get("trap_warnings"), (list, tuple)) and _mg_plan_raw["trap_warnings"]:
+        data["trap_warnings"] = list(_mg_plan_raw["trap_warnings"])[:2]
+    if isinstance(_mg_plan_raw.get("slot_alternatives"), (list, tuple)) and _mg_plan_raw["slot_alternatives"]:
+        data["slot_alternatives"] = list(_mg_plan_raw["slot_alternatives"])[:3]
     if extra_threats:
         data["threat_summary"] = extra_threats[:3]
     if slim_scout:
@@ -2755,6 +2959,20 @@ def build_coach_prompt_payload(
     data["threat_summary"] = list(req.threat_summary or [])
     if compact_lobby_scout:
         data["lobby_scout"] = compact_lobby_scout
+    _legacy_combo_raw = req.augment_combo_context or {}
+    if isinstance(_legacy_combo_raw, dict) and str(_legacy_combo_raw.get("stage_matchup_summary") or "").strip():
+        data["stage_matchup_summary"] = str(_legacy_combo_raw["stage_matchup_summary"]).strip()[:48]
+    raw_plan_dict = req.committed_build_plan or {}
+    raw_trap_warnings = (
+        raw_plan_dict.get("trap_warnings")
+        if isinstance(raw_plan_dict, dict)
+        else None
+    )
+    if isinstance(raw_trap_warnings, (list, tuple)) and raw_trap_warnings:
+        data["trap_warnings"] = list(raw_trap_warnings)[:2]
+    raw_slot_alts = raw_plan_dict.get("slot_alternatives") if isinstance(raw_plan_dict, dict) else None
+    if isinstance(raw_slot_alts, (list, tuple)) and raw_slot_alts:
+        data["slot_alternatives"] = list(raw_slot_alts)[:3]
     data["allies"] = deduped_allies
     data["enemies"] = cleaned_enemies
     return data
@@ -2802,6 +3020,7 @@ def build_picker_fast_prompt_payload(
         hero_static["match_mode"] = match_mode
     if aram_mod:
         hero_static["aram_mod"] = aram_mod
+    _attach_high_band_hero_meta(hero_static, raw_my, store, hid)
 
     _, name_to_id = _canonical_item_lookup(store) if (store is not None and store.static.items) else ({}, {})
     my_items_clean = _clean_item_names(raw_my.get("items"))
@@ -2844,13 +3063,7 @@ def build_picker_fast_prompt_payload(
         if entry:
             selected_compact.append(entry)
 
-    offered_compact: list[dict[str, Any]] = []
-    for card in (req.offered_augments or [])[:4]:
-        if not isinstance(card, dict):
-            continue
-        cleaned_card = _prune_empty(card)
-        if cleaned_card:
-            offered_compact.append(cleaned_card)
+    offered_compact = _compact_offered_augments(req.offered_augments, limit=4)
 
     raw_combo = req.augment_combo_context or {}
     combo_compact = _compact_augment_combo_context(
@@ -2897,12 +3110,18 @@ def build_picker_fast_prompt_payload(
     )
     ally_infos = [_classify_roster_player(a, store, name_to_id) for a in deduped_allies]
     enemy_infos = [_classify_roster_player(e, store, name_to_id) for e in cleaned_enemies_raw]
+    comp_gw_ov = normalize_gw_override(
+        ((req.committed_build_plan or {}).get("local_hard_guards") or {}).get("gw_override")
+        if isinstance(req.committed_build_plan, dict)
+        else "auto"
+    )
     comp_summary = _build_comp_summary(
         my_roster_info,
         ally_infos,
         enemy_infos,
         list(req.threat_summary or []),
         is_game_start=False,
+        gw_override=comp_gw_ov,
     )
 
     def _format_picker_champ(entry: dict[str, Any]) -> str:
@@ -2943,6 +3162,8 @@ def build_picker_fast_prompt_payload(
         data["committed_build_plan"] = plan_compact
     if comp_summary:
         data["comp_summary"] = comp_summary
+    if isinstance(raw_combo, dict) and str(raw_combo.get("stage_matchup_summary") or "").strip():
+        data["stage_matchup_summary"] = str(raw_combo["stage_matchup_summary"]).strip()[:48]
     if threats:
         data["threat_summary"] = threats
     if not compact_comp:
@@ -3057,12 +3278,8 @@ def ground_coach_advice(
     invalid_route_blocked = 0
     mutually_exclusive_blocked = 0
 
-    sel_augs = [
-        str(a.get("id", "")).strip()
-        for a in (req.selected_augments or [])
-        if isinstance(a, dict) and str(a.get("id", "")).strip()
-    ]
-    aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or [])
+    sel_augs = _extract_guard_augment_ids(req.selected_augments)
+    aug_forbidden_ids = _collect_augment_forbidden_ids(store, req.selected_augments or []) | {"3026"}
     raw_local_guards = (req.committed_build_plan or {}).get("local_hard_guards")
     local_guards: dict[str, Any] = raw_local_guards if isinstance(raw_local_guards, dict) else {}
     for raw_fg in local_guards.get("forbid_augment_items") or ():
@@ -3070,11 +3287,12 @@ def ground_coach_advice(
         if fg_tok:
             aug_forbidden_ids.add(normalize_item_id(fg_tok))
 
-    forbid_slot1_set: set[str] = set(SLOT1_HARD_LATE_AMPLIFIER_IDS | {"3135", "3036"})
+    forbid_slot1_set: set[str] = set(SLOT1_HARD_LATE_AMPLIFIER_IDS | SLOT1_COMPLETE_GW_IDS | {"3135", "3036"})
     for raw_fs in local_guards.get("forbid_slot1") or ():
         fs_tok = _extract_item_id_token(raw_fs)
         if fs_tok:
             forbid_slot1_set.add(normalize_item_id(fs_tok))
+    gw_override_guard = normalize_gw_override(local_guards.get("gw_override"))
 
     raw_warmog_gap = local_guards.get("warmog_hp_gap")
     warmog_hp_gap = 0
@@ -3141,6 +3359,15 @@ def ground_coach_advice(
     elif len(owned_complete_names) >= 6 or bool((req.committed_build_plan or {}).get("is_full_build")):
         inv_full_build = True
 
+    explicit_owned_complete = isinstance(req.committed_build_plan, dict) and (
+        "owned_complete" in req.committed_build_plan
+    )
+    enforce_slot1_forbid = (len(owned_complete_norm) == 0) and (
+        explicit_owned_complete
+        or (store is not None and bool(store.static.items))
+        or not raw_owned_list
+    )
+
     grounded_items: list[CoachAdviceItem] = []
     seen_item_ids: set[str] = set()
     has_store_catalog = bool(store is not None and store.static.items) or bool(id_to_name)
@@ -3202,6 +3429,13 @@ def ground_coach_advice(
             mutually_exclusive_blocked += 1
             logger.debug("Dropping augment-forbidden Gemini item: %s (%s)", canon_name, guard_nid)
             continue
+        if gw_override_guard == "suppress" and (
+            (guard_nid and guard_nid in ALL_GW_ITEM_IDS)
+            or (store is not None and canon_id and store.get_item_info(canon_id).has_grievous)
+        ):
+            invalid_route_blocked += 1
+            logger.debug("Dropping GW item under suppress override: %s (%s)", canon_name, guard_nid or canon_id)
+            continue
         priority_str = str(it.get("priority") or ("下件必出" if not grounded_items else "次选")).strip()
         reason_str = str(it.get("reason", "")).strip()
         if inv_full_build and canon_id not in ELIXIR_IDS and not _is_explicit_swap_item(priority_str, reason_str):
@@ -3218,11 +3452,19 @@ def ground_coach_advice(
             excl_cid
             and resolved_owned_raw_ids
             and not _is_explicit_swap_item(priority_str, reason_str)
-            and ex_db.is_mutually_exclusive_with_owned(
-                excl_cid,
-                resolved_owned_raw_ids,
-                selected_augments=sel_augs,
-                store=store,
+            and (
+                ex_db.is_mutually_exclusive_with_owned(
+                    excl_cid,
+                    resolved_owned_raw_ids,
+                    selected_augments=sel_augs,
+                    store=store,
+                )
+                or is_lost_chapter_plan_blocked(
+                    excl_cid,
+                    resolved_owned_raw_ids,
+                    selected_augments=sel_augs,
+                    store=store,
+                )
             )
         ):
             mutually_exclusive_blocked += 1
@@ -3232,6 +3474,30 @@ def ground_coach_advice(
                 excl_cid,
                 resolved_owned_raw_ids,
             )
+            continue
+        _owned_complete_cnt_gc = max(len(owned_complete_norm), len(owned_complete_names))
+        if (
+            (guard_nid == "3084" or excl_cid == "3084")
+            and "3084" not in owned_complete_norm
+            and not _is_explicit_swap_item(priority_str, reason_str)
+            and is_heartsteel_midgame_blocked(_owned_complete_cnt_gc, selected_augments=sel_augs)
+        ):
+            invalid_route_blocked += 1
+            logger.debug("Dropping midgame 3084 Heartsteel recommendation: %s", canon_name)
+            continue
+        if (
+            (guard_nid or excl_cid)
+            and not _is_explicit_swap_item(priority_str, reason_str)
+            and compute_lost_chapter_late_decay(
+                store,
+                excl_cid or guard_nid,
+                resolved_owned_raw_ids,
+                selected_augments=sel_augs,
+                owned_complete_count=_owned_complete_cnt_gc,
+            )[2]
+        ):
+            invalid_route_blocked += 1
+            logger.debug("Dropping late-slot Lost Chapter recommendation: %s", canon_name)
             continue
         if canon_id and canon_id in seen_item_ids:
             continue
@@ -3249,7 +3515,7 @@ def ground_coach_advice(
     reason_norm = (req.trigger_reason or "").strip().lower()
     while grounded_items:
         head_nid = _resolve_guard_nid(grounded_items[0].item_id, grounded_items[0].name)
-        if len(owned_complete_norm) == 0 and head_nid and head_nid in forbid_slot1_set:
+        if enforce_slot1_forbid and head_nid and head_nid in forbid_slot1_set:
             grounded_items.pop(0)
             invalid_route_blocked += 1
             continue
@@ -3258,6 +3524,29 @@ def ground_coach_advice(
             invalid_route_blocked += 1
             continue
         break
+
+    if (
+        gw_override_guard == "suppress"
+        and not grounded_items
+        and not inv_full_build
+        and reason_norm != "augment_picking"
+    ):
+        for loc in req.local_engine_top_items or ():
+            if not isinstance(loc, dict):
+                continue
+            lid_raw = str(loc.get("item_id") or "").strip()
+            lnid = normalize_item_id(lid_raw) if lid_raw else ""
+            lnm = str(loc.get("name") or "").strip()
+            if not lnid or lnid in ALL_GW_ITEM_IDS or lnid in owned_complete_norm or lnid in aug_forbidden_ids:
+                continue
+            if enforce_slot1_forbid and lnid in forbid_slot1_set:
+                continue
+            disp_nm = id_to_name.get(lnid, lnm) if has_store_catalog else (lnm or lnid)
+            if disp_nm and not disp_nm.startswith("装备#"):
+                grounded_items.append(
+                    CoachAdviceItem(item_id=lnid, name=disp_nm, priority="下件必出", reason="已设免出重伤，按核心路线推进")
+                )
+                break
 
     buy_now_out = str(raw_json.get("buy_now", "")).strip()
     if inv_full_build and grounded_items and _is_explicit_swap_item(grounded_items[0].priority, grounded_items[0].reason):
@@ -3335,26 +3624,68 @@ def ground_coach_advice(
             if aug_forbidden_ids and path_guard_nid and path_guard_nid in aug_forbidden_ids:
                 mutually_exclusive_blocked += 1
                 continue
-            excl_path_id = normalize_exclusion_item_id(cid) or _resolve_single_owned_item_id(s, name_to_id)
-            if excl_path_id and resolved_owned_raw_ids and ex_db.is_mutually_exclusive_with_owned(
-                excl_path_id,
-                resolved_owned_raw_ids,
-                selected_augments=sel_augs,
-                store=store,
+            if gw_override_guard == "suppress" and (
+                (path_guard_nid and path_guard_nid in ALL_GW_ITEM_IDS)
+                or (store is not None and cid and store.get_item_info(cid).has_grievous)
+            ):
+                invalid_route_blocked += 1
+                continue
+            excl_path_id = normalize_exclusion_item_id(cid or pipe_id) or _resolve_single_owned_item_id(s, name_to_id)
+            if excl_path_id and resolved_owned_raw_ids and (
+                ex_db.is_mutually_exclusive_with_owned(
+                    excl_path_id,
+                    resolved_owned_raw_ids,
+                    selected_augments=sel_augs,
+                    store=store,
+                )
+                or is_lost_chapter_plan_blocked(
+                    excl_path_id,
+                    resolved_owned_raw_ids,
+                    selected_augments=sel_augs,
+                    store=store,
+                )
             ):
                 mutually_exclusive_blocked += 1
                 continue
-            if excl_path_id and any(
-                ex_db.are_mutually_exclusive_in_plan(
+            if excl_path_id and (
+                any(
+                    ex_db.are_mutually_exclusive_in_plan(
+                        excl_path_id,
+                        prev_pid,
+                        selected_augments=sel_augs,
+                        owned_items=resolved_owned_raw_ids,
+                        store=store,
+                    )
+                    for prev_pid in accepted_path_ids
+                )
+                or is_lost_chapter_plan_blocked(
                     excl_path_id,
-                    prev_pid,
+                    accepted_path_ids,
                     selected_augments=sel_augs,
-                    owned_items=resolved_owned_raw_ids,
                     store=store,
                 )
-                for prev_pid in accepted_path_ids
             ):
                 mutually_exclusive_blocked += 1
+                continue
+            _owned_complete_cnt_path = max(len(owned_complete_norm), len(owned_complete_names))
+            if (
+                (path_guard_nid == "3084" or excl_path_id == "3084")
+                and "3084" not in owned_complete_norm
+                and is_heartsteel_midgame_blocked(_owned_complete_cnt_path, selected_augments=sel_augs)
+            ):
+                invalid_route_blocked += 1
+                continue
+            if (
+                (excl_path_id or path_guard_nid)
+                and compute_lost_chapter_late_decay(
+                    store,
+                    excl_path_id or path_guard_nid,
+                    resolved_owned_raw_ids,
+                    selected_augments=sel_augs,
+                    owned_complete_count=_owned_complete_cnt_path,
+                )[2]
+            ):
+                invalid_route_blocked += 1
                 continue
             if s in build_path:
                 invalid_route_blocked += 1
@@ -3364,7 +3695,7 @@ def ground_coach_advice(
                 accepted_path_ids.append(excl_path_id)
         while build_path:
             head_path_nid = _resolve_guard_nid("", build_path[0])
-            if len(owned_complete_norm) == 0 and head_path_nid and head_path_nid in forbid_slot1_set:
+            if enforce_slot1_forbid and head_path_nid and head_path_nid in forbid_slot1_set:
                 build_path.pop(0)
                 invalid_route_blocked += 1
                 continue

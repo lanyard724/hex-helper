@@ -4,21 +4,149 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import inspect
 import json
 import logging
 import os
+import re
 import sys
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from hex_helper.config import get_app_data_dir, load_config, save_config
 from hex_helper.edition import is_commercial_edition, is_devlab_allowed
-from hex_helper.logging_ring import install_match_log_handler
+from hex_helper.logging_ring import install_match_log_handler, sanitize_log_text
 from hex_helper.setup.preflight import run_windows_preflight
 
-ERROR_ALREADY_EXISTS = 183
+
+_CRASH_FAULT_FH: TextIO | None = None
+_PREV_SYS_EXCEPTHOOK: Any = None
+_PREV_THREAD_EXCEPTHOOK: Any = None
+_QUOTED_WIN_USER_PATH_RE = re.compile(r'(?i)(["\'][A-Z]:[/\\]Users[/\\])[^/\\"\'<>|:*?\r\n]+(?=[/\\])')
+_WIN_USER_PATH_RE = re.compile(r'(?i)([A-Z]:[/\\]Users[/\\])[^/\\\s"\'<>|]+')
+
+
+def _sanitize_crash_text(text: str) -> str:
+    cleaned = sanitize_log_text(text)
+    cleaned = _QUOTED_WIN_USER_PATH_RE.sub(r"\1<USER>", cleaned)
+    return _WIN_USER_PATH_RE.sub(r"\1<USER>", cleaned)
+
+
+def _install_crash_hooks(data_dir: Path, log: logging.Logger) -> None:
+    """Enable native faulthandler dump + unhandled Python exception hooks for primary instance."""
+    global _CRASH_FAULT_FH, _PREV_SYS_EXCEPTHOOK, _PREV_THREAD_EXCEPTHOOK
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    crash_path = log_dir / "crash_fault.log"
+    prev_path = log_dir / "crash_fault.prev.log"
+    try:
+        if crash_path.is_file() and crash_path.stat().st_size > 0:
+            raw_prev = crash_path.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_prev:
+                snippet = _sanitize_crash_text(raw_prev[:3500])
+                log.error("Previous native crash dump detected (%s):\n%s", crash_path.name, snippet)
+                try:
+                    prev_path.write_text(_sanitize_crash_text(raw_prev[:32768]), encoding="utf-8")
+                except Exception:
+                    pass
+    except Exception:
+        log.debug("Failed reading previous crash_fault.log", exc_info=True)
+
+    fh: TextIO | None = None
+    try:
+        if _CRASH_FAULT_FH is not None:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                _CRASH_FAULT_FH.close()
+            except Exception:
+                pass
+            _CRASH_FAULT_FH = None
+        fh = crash_path.open("w", encoding="utf-8", errors="replace")
+        faulthandler.enable(file=fh, all_threads=True)
+        _CRASH_FAULT_FH = fh
+        fh = None
+    except Exception:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        log.debug("Failed enabling faulthandler crash dump", exc_info=True)
+
+    if _PREV_SYS_EXCEPTHOOK is None:
+        _PREV_SYS_EXCEPTHOOK = sys.excepthook
+
+        def _sys_hook(exc_type: type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+            if isinstance(exc_type, type) and not issubclass(exc_type, KeyboardInterrupt):
+                try:
+                    log.critical("Unhandled main-thread exception", exc_info=(exc_type, exc_val, exc_tb))
+                    for h in logging.getLogger().handlers:
+                        try:
+                            h.flush()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            prev = _PREV_SYS_EXCEPTHOOK
+            if callable(prev):
+                prev(exc_type, exc_val, exc_tb)
+
+        sys.excepthook = _sys_hook
+
+    if _PREV_THREAD_EXCEPTHOOK is None and hasattr(threading, "excepthook"):
+        _PREV_THREAD_EXCEPTHOOK = threading.excepthook
+
+        def _thread_hook(args: Any) -> None:
+            exc_type = getattr(args, "exc_type", Exception)
+            if isinstance(exc_type, type) and not issubclass(exc_type, KeyboardInterrupt):
+                try:
+                    tname = getattr(getattr(args, "thread", None), "name", "unknown")
+                    log.critical(
+                        "Unhandled exception in background thread %s",
+                        tname,
+                        exc_info=(exc_type, getattr(args, "exc_value", None), getattr(args, "exc_traceback", None)),
+                    )
+                    for h in logging.getLogger().handlers:
+                        try:
+                            h.flush()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            prev = _PREV_THREAD_EXCEPTHOOK
+            if callable(prev):
+                prev(args)
+
+        threading.excepthook = _thread_hook
+
+
+def _close_crash_hooks() -> None:
+    """Disable faulthandler, close crash_fault.log handle, and restore exception hooks cleanly."""
+    global _CRASH_FAULT_FH, _PREV_SYS_EXCEPTHOOK, _PREV_THREAD_EXCEPTHOOK
+    try:
+        if faulthandler.is_enabled():
+            faulthandler.disable()
+    except Exception:
+        pass
+    if _CRASH_FAULT_FH is not None:
+        try:
+            _CRASH_FAULT_FH.flush()
+            _CRASH_FAULT_FH.close()
+        except Exception:
+            pass
+        _CRASH_FAULT_FH = None
+    if _PREV_SYS_EXCEPTHOOK is not None:
+        sys.excepthook = _PREV_SYS_EXCEPTHOOK
+        _PREV_SYS_EXCEPTHOOK = None
+    if _PREV_THREAD_EXCEPTHOOK is not None and hasattr(threading, "excepthook"):
+        threading.excepthook = _PREV_THREAD_EXCEPTHOOK
+        _PREV_THREAD_EXCEPTHOOK = None
 
 
 def _setup_logging() -> None:
@@ -53,16 +181,14 @@ def _show_fatal_box(title: str, text: str) -> None:
         pass
 
 
-def _acquire_single_instance_mutex() -> int | None:
-    kernel32 = ctypes.windll.kernel32
-    mutex_name = os.environ.get("HEX_SINGLE_INSTANCE_MUTEX") or "Local\\HexHelperSingleInstance"
-    handle = kernel32.CreateMutexW(None, False, mutex_name)
-    if not handle:
-        return None
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
-        return None
-    return int(handle)
+def _resolve_single_instance_mutex_name() -> str:
+    return (os.environ.get("HEX_SINGLE_INSTANCE_MUTEX") or "").strip() or "Local\\HexHelperSingleInstance"
+
+
+def _acquire_single_instance_mutex(mutex_name: str | None = None) -> int | None:
+    from hex_helper.ui.win32_window import acquire_single_instance_mutex
+
+    return acquire_single_instance_mutex(mutex_name or _resolve_single_instance_mutex_name())
 
 
 def _run_preflight_cli(report_out: str | None) -> int:
@@ -124,6 +250,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable isolated per-match DEBUG runtime log in DevLab mode",
     )
+    parser.add_argument(
+        "--unelevated-relaunch",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
@@ -143,11 +274,29 @@ def resolve_devlab_flags(args: argparse.Namespace) -> dict[str, bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        from hex_helper.cloud.updater import apply_pending_internal_overlay
+
+        apply_pending_internal_overlay()
+    except Exception:
+        pass
+
+    effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
 
     if args.preflight_check_only:
         return _run_preflight_cli(args.preflight_report_out or None)
+
+    elevation_warning = ""
+    try:
+        from hex_helper.setup.admin_guard import guard_non_admin_launch
+
+        should_exit_elevated, elevation_warning = guard_non_admin_launch(effective_argv)
+        if should_exit_elevated:
+            return 0
+    except Exception:
+        elevation_warning = ""
 
     devlab_flags = resolve_devlab_flags(args)
 
@@ -157,9 +306,19 @@ def main(argv: list[str] | None = None) -> int:
     from hex_helper.app import HexHelperController
     from hex_helper.ui.setup_wizard import SetupWizardDialog
     from hex_helper.ui.theme import init_hextech_fonts, load_app_icon
+    from hex_helper.ui.win32_window import (
+        close_win32_handle,
+        create_wake_event,
+        derive_wake_event_name,
+        signal_wake_event,
+    )
 
     _setup_logging()
     logger = logging.getLogger(__name__)
+    if getattr(args, "unelevated_relaunch", False):
+        logger.info("Started via non-admin relaunch guard (--unelevated-relaunch)")
+    elif elevation_warning:
+        logger.warning("Admin launch guard active: %s", elevation_warning)
     try:
         from hex_helper.setup.uninstall_guard import heal_legacy_uninstall_script
 
@@ -167,68 +326,81 @@ def main(argv: list[str] | None = None) -> int:
             logger.warning("Self-healed legacy uninstall_hexhelper.cmd to safe whitelist-only uninstaller")
     except Exception:
         logger.warning("Failed checking/healing legacy uninstall_hexhelper.cmd", exc_info=True)
-    mutex = _acquire_single_instance_mutex()
+    mutex_name = _resolve_single_instance_mutex_name()
+    wake_name = derive_wake_event_name(mutex_name)
+    mutex = _acquire_single_instance_mutex(mutex_name)
     if mutex is None:
-        logger.info("HexHelper is already running; skipping duplicate launch.")
+        signaled = signal_wake_event(wake_name)
+        logger.info("HexHelper is already running; signaled existing instance to wake (signaled=%s).", signaled)
         return 0
 
+    wake_event = create_wake_event(wake_name)
+    controller = None
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HexHelper.AramMayhem.Client.1")
-    except Exception:
-        pass
+        data_dir = get_app_data_dir()
+        _install_crash_hooks(data_dir, logger)
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HexHelper.AramMayhem.Client.1")
+        except Exception:
+            pass
 
-    data_dir = get_app_data_dir()
-    config_path = data_dir / "config.json"
-    had_config = config_path.exists()
-    cfg = load_config(config_path)
-    report = run_windows_preflight(cfg, data_dir)
-    if report.lol_install is not None or not had_config:
-        save_config(cfg, config_path)
+        config_path = data_dir / "config.json"
+        had_config = config_path.exists()
+        cfg = load_config(config_path)
+        report = run_windows_preflight(cfg, data_dir)
+        if report.lol_install is not None or not had_config:
+            save_config(cfg, config_path)
 
-    QApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
-    qt_app = QApplication(sys.argv)
-    init_hextech_fonts()
-    qt_app.setWindowIcon(load_app_icon())
-    qt_app.setQuitOnLastWindowClosed(False)
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        qt_app = QApplication(sys.argv)
+        init_hextech_fonts()
+        qt_app.setWindowIcon(load_app_icon())
+        qt_app.setQuitOnLastWindowClosed(False)
 
-    if not args.no_wizard and (not had_config or not report.all_critical_ok or not cfg.lockfile_path):
-        wizard = SetupWizardDialog(cfg, report, data_dir)
-        if wizard.exec() != QDialog.DialogCode.Accepted:
-            ctypes.windll.kernel32.CloseHandle(mutex)
-            return 0
+        if not args.no_wizard and (not had_config or not report.all_critical_ok or not cfg.lockfile_path):
+            wizard = SetupWizardDialog(cfg, report, data_dir)
+            if wizard.exec() != QDialog.DialogCode.Accepted:
+                return 0
 
-    try:
-        controller_kwargs: dict[str, Any] = {"show_lookup_on_start": not args.minimized}
-        if not is_commercial_edition() and is_devlab_allowed():
-            if devlab_flags["devlab"]:
-                os.environ["HEX_DEVLAB"] = "1"
-            if devlab_flags["devlab_roi_snapshots"]:
-                os.environ["HEX_DEVLAB_ROI"] = "1"
-            if devlab_flags["devlab_debug"]:
-                os.environ["HEX_DEVLAB_DEBUG"] = "1"
+        try:
+            controller_kwargs: dict[str, Any] = {"show_lookup_on_start": not args.minimized}
             sig_params = inspect.signature(HexHelperController.__init__).parameters
-            if "devlab_enabled" in sig_params:
-                controller_kwargs["devlab_enabled"] = devlab_flags["devlab"]
-            if "devlab_roi_snapshots" in sig_params:
-                controller_kwargs["devlab_roi_snapshots"] = devlab_flags["devlab_roi_snapshots"]
-            if "devlab_debug_log" in sig_params:
-                controller_kwargs["devlab_debug_log"] = devlab_flags["devlab_debug"]
-        controller = HexHelperController(qt_app, **controller_kwargs)
-        port_info = controller.bridge.bound_port if controller.bridge is not None else "cloud"
-        logger.info("HexHelper started successfully (mode=%s)", port_info)
-    except Exception as exc:
-        logger.exception("HexHelper failed during startup")
-        _show_fatal_box("HexHelper 启动失败", f"启动异常：{exc}\n请查看日志：{get_app_data_dir() / 'logs' / 'hex_helper.log'}")
-        ctypes.windll.kernel32.CloseHandle(mutex)
-        return 1
+            if "wake_event_handle" in sig_params and wake_event:
+                controller_kwargs["wake_event_handle"] = wake_event
+            if elevation_warning and "elevation_warning" in sig_params:
+                controller_kwargs["elevation_warning"] = elevation_warning
+            if not is_commercial_edition() and is_devlab_allowed():
+                if devlab_flags["devlab"]:
+                    os.environ["HEX_DEVLAB"] = "1"
+                if devlab_flags["devlab_roi_snapshots"]:
+                    os.environ["HEX_DEVLAB_ROI"] = "1"
+                if devlab_flags["devlab_debug"]:
+                    os.environ["HEX_DEVLAB_DEBUG"] = "1"
+                if "devlab_enabled" in sig_params:
+                    controller_kwargs["devlab_enabled"] = devlab_flags["devlab"]
+                if "devlab_roi_snapshots" in sig_params:
+                    controller_kwargs["devlab_roi_snapshots"] = devlab_flags["devlab_roi_snapshots"]
+                if "devlab_debug_log" in sig_params:
+                    controller_kwargs["devlab_debug_log"] = devlab_flags["devlab_debug"]
+            controller = HexHelperController(qt_app, **controller_kwargs)
+            port_info = controller.bridge.bound_port if controller.bridge is not None else "cloud"
+            logger.info("HexHelper started successfully (mode=%s)", port_info)
+        except Exception as exc:
+            logger.exception("HexHelper failed during startup")
+            _show_fatal_box("HexHelper 启动失败", f"启动异常：{exc}\n请查看日志：{get_app_data_dir() / 'logs' / 'hex_helper.log'}")
+            return 1
 
-    try:
         return qt_app.exec()
     finally:
-        controller.shutdown()
-        ctypes.windll.kernel32.CloseHandle(mutex)
+        try:
+            if controller is not None:
+                controller.shutdown()
+        finally:
+            _close_crash_hooks()
+            close_win32_handle(wake_event)
+            close_win32_handle(mutex)
 
 
 if __name__ == "__main__":

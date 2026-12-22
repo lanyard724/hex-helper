@@ -729,7 +729,10 @@ def test_wave_c_twin_matcher_chogath_ap_and_devlab_self_heal(tmp_path: Path) -> 
     assert infer_unified_hero_profile("31", store, my_items=("4645", "3067", "1004"), selected_augments=("3150",)) == "AP"
     for aura_tank in ("3068", "6664", "6667", "3110"):
         assert _is_item_off_active_profile(store, aura_tank, "AP") is True
-    assert _is_item_off_active_profile(store, "3190", "AP") is False
+    # Zero-AP tank aura Locket (3190) is blocked on AP mage profile, allowed on SUPPORT/TANK
+    assert _is_item_off_active_profile(store, "3190", "AP") is True
+    assert _is_item_off_active_profile(store, "3190", "SUPPORT") is False
+    assert _is_item_off_active_profile(store, "3190", "TANK") is False
 
     me_cho = PlayerLiveInfo("me", "科加斯", "Chogath", "ORDER", False, 10, 4, 2, 5, ("4645", "3067", "1004"))
     enemy = PlayerLiveInfo("e1", "金克丝", "Jinx", "CHAOS", False, 10, 3, 2, 1, ("3032",))

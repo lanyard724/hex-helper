@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 import zipfile
@@ -24,12 +25,29 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ALLOWED_ARCHIVE_SUFFIXES = frozenset({".exe", ".zip"})
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-SAFE_APPLY_UPDATE_MARKER = "REM HEX_SAFE_APPLY_UPDATE_V2"
+SAFE_APPLY_UPDATE_MARKER = "REM HEX_SAFE_APPLY_UPDATE_V3"
+PATCH_OVERLAY_DIR_NAME = "_internal_overlay"
+PATCH_SAFE_OVERLAY_EXTENSIONS = frozenset(
+    {
+        ".json",
+        ".md",
+        ".txt",
+        ".bat",
+        ".png",
+        ".ico",
+        ".webp",
+        ".svg",
+        ".ttf",
+        ".otf",
+        ".woff",
+        ".woff2",
+    }
+)
 
 HARDENED_APPLY_UPDATE_BAT = r"""@echo off
 setlocal EnableExtensions
 chcp 65001 >nul
-REM HEX_SAFE_APPLY_UPDATE_V2
+REM HEX_SAFE_APPLY_UPDATE_V3
 
 set "TARGET_PID=%~1"
 set "STAGE_DIR=%~2"
@@ -84,12 +102,18 @@ if "%APP_DIR:~-1%"=="\" set "APP_PREFIX=%APP_DIR%"
 
 if not exist "%APP_ROBO_DST%" mkdir "%APP_ROBO_DST%" >nul 2>&1
 
-robocopy "%STAGE_DIR%" "%APP_ROBO_DST%" /E /XD _internal /XF .hex_update_stage_marker /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+robocopy "%STAGE_DIR%" "%APP_ROBO_DST%" /E /XD _internal _internal_overlay /XF .hex_update_stage_marker /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 goto cleanup_fail
 
-if not exist "%STAGE_DIR%\_internal" goto skip_internal
+if not exist "%STAGE_DIR%\_internal" goto check_overlay
 robocopy "%STAGE_DIR%\_internal" "%APP_PREFIX%_internal" /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+set "RC=%ERRORLEVEL%"
+if %RC% GEQ 8 goto cleanup_fail
+
+:check_overlay
+if not exist "%STAGE_DIR%\_internal_overlay" goto skip_internal
+robocopy "%STAGE_DIR%\_internal_overlay" "%APP_PREFIX%_internal" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 if %RC% GEQ 8 goto cleanup_fail
 
@@ -268,6 +292,30 @@ def check_for_update(
     return UpdateInfo.from_manifest(data, fallback_current_version=clean_cur)
 
 
+def _verify_cached_artifact(path: Path, expected_sha: str, expected_size: int) -> int | None:
+    """Verify an existing downloaded artifact against expected size and SHA-256."""
+    try:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        if expected_size > 0 and size != expected_size:
+            return None
+        hasher = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        if hasher.hexdigest().lower() != expected_sha.lower():
+            return None
+        return size
+    except OSError:
+        return None
+
+
 def download_and_verify_update(
     info: UpdateInfo,
     dest_dir: Path,
@@ -285,6 +333,15 @@ def download_and_verify_update(
     dest_root = Path(dest_dir)
     dest_root.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_root.resolve()
+
+    pre_name = _safe_artifact_filename(info, target_url, "")
+    cached_path = (resolved_root / pre_name).resolve()
+    if cached_path.is_relative_to(resolved_root):
+        cached_size = _verify_cached_artifact(cached_path, expected_sha, int(info.file_size or 0))
+        if cached_size is not None:
+            if progress_cb is not None:
+                progress_cb(cached_size, max(cached_size, int(info.file_size or 0)))
+            return cached_path
 
     tmp_path: Path | None = None
     tmp_handle: Any = None
@@ -376,6 +433,118 @@ def download_and_verify_update(
                 pass
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def is_safe_internal_overlay_rel(inner_rel_posix: str) -> bool:
+    """Return True iff a path relative to _internal/ is whitelisted pure data/script for /E overlay."""
+    raw = str(inner_rel_posix or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/") or "\x00" in raw or ":" in raw:
+        return False
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    norm = "/".join(parts)
+    if norm == "packaging/apply_update.bat":
+        return True
+    if norm.startswith("hex_helper/assets/"):
+        return Path(norm).suffix.lower() in PATCH_SAFE_OVERLAY_EXTENSIONS
+    return False
+
+
+def _has_symlink_component(path: Path, stop_root: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == stop_root or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+def apply_pending_internal_overlay(
+    *,
+    app_dir: Path | None = None,
+    internal_dir: Path | None = None,
+) -> int:
+    """Merge a pending _internal_overlay/ directory left by legacy V2 apply_update.bat into _internal/.
+
+    Legacy v1.5.8-v1.6.2 clients run V2 apply_update.bat (which copies non-_internal entries into
+    app_dir without running /MIR on _internal/). Calling this at the very start of main() makes
+    data-asset incremental patches work retroactively from v1.5.8+ before any asset JSON is read.
+    """
+    if app_dir is None:
+        if not getattr(sys, "frozen", False):
+            return 0
+        resolved_app = Path(sys.executable).resolve().parent
+    else:
+        resolved_app = Path(app_dir).resolve()
+
+    if internal_dir is None:
+        meipass = getattr(sys, "_MEIPASS", None)
+        resolved_internal = (
+            Path(str(meipass)).resolve() if meipass else (resolved_app / "_internal").resolve()
+        )
+    else:
+        resolved_internal = Path(internal_dir).resolve()
+
+    overlay_raw = resolved_app / PATCH_OVERLAY_DIR_NAME
+    if overlay_raw.is_symlink() or not overlay_raw.is_dir() or not resolved_internal.is_dir():
+        return 0
+
+    overlay_root = overlay_raw.resolve()
+    if not overlay_root.is_relative_to(resolved_app) or overlay_root == resolved_internal:
+        return 0
+
+    applied = 0
+    had_failure = False
+    had_rejected = False
+    for src in sorted(overlay_root.rglob("*")):
+        if src.is_dir() and not src.is_symlink():
+            continue
+        if _has_symlink_component(src, overlay_root):
+            logger.warning("Skipping symlink in _internal_overlay: %s", src)
+            had_rejected = True
+            continue
+        if not src.is_file():
+            continue
+
+        rel_posix = src.relative_to(overlay_root).as_posix()
+        if not is_safe_internal_overlay_rel(rel_posix):
+            logger.warning("Skipping non-whitelisted _internal_overlay entry: %s", rel_posix)
+            had_rejected = True
+            continue
+
+        dst = (resolved_internal / rel_posix).resolve()
+        if not dst.is_relative_to(resolved_internal):
+            logger.warning("Skipping escaping _internal_overlay target: %s", rel_posix)
+            had_rejected = True
+            continue
+
+        tmp_dst = dst.with_name(f".{dst.name}.overlay.tmp")
+        replaced = False
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
+                replaced = True
+                break
+            except OSError as exc:
+                last_exc = exc
+                tmp_dst.unlink(missing_ok=True)
+                if attempt < 2:
+                    time.sleep(0.1)
+        if replaced:
+            applied += 1
+            src.unlink(missing_ok=True)
+        else:
+            had_failure = True
+            logger.warning("Failed applying _internal_overlay entry %s: %s", rel_posix, last_exc)
+
+    if not had_failure and not had_rejected:
+        shutil.rmtree(overlay_root, ignore_errors=True)
+    return applied
 
 
 def _find_apply_update_script(app_dir: Path) -> Path:

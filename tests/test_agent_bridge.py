@@ -127,3 +127,65 @@ def test_bridge_relay_and_push_roundtrip(tmp_path: Path):
         assert (tmp_path / "bridge" / "advice.json").exists()
     finally:
         bridge.stop()
+
+
+def test_agent_bridge_has_inflight_trigger(tmp_path: Path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("hex_helper.bridge.agent_bridge.time.monotonic", lambda: now[0])
+
+    bridge = AgentBridgeServer(bridge_dir=tmp_path / "bridge", port=0)
+
+    # No heartbeat and no request yet -> False
+    assert bridge.has_inflight_trigger("pre_death_warmup") is False
+
+    # Coach online + matching pre_death_warmup request -> True
+    bridge.touch_heartbeat()
+    assert bridge.has_inflight_trigger("pre_death_warmup") is False
+
+    req1 = CoachRequestPayload(
+        request_id="req-warmup-1",
+        trigger_reason="pre_death_warmup",
+        timestamp="2026-12-06T16:50:00+08:00",
+        dataset_patch="26.23",
+        my_hero={"hero_id": "222", "name": "金克丝"},
+    )
+    bridge.publish_request(req1)
+
+    now[0] = 1010.0
+    assert bridge.has_inflight_trigger("pre_death_warmup") is True
+    assert bridge.has_inflight_trigger("manual_f6") is False
+
+    # Advice for an unrelated request_id keeps req-warmup-1 inflight -> True
+    bridge.submit_advice(CoachAdvicePayload(request_id="req-other-0", tactical_summary="old"))
+    assert bridge.has_inflight_trigger("pre_death_warmup") is True
+
+    # Advice matching req-warmup-1 resolves inflight state -> False
+    bridge.submit_advice(CoachAdvicePayload(request_id="req-warmup-1", tactical_summary="ready"))
+    assert bridge.has_inflight_trigger("pre_death_warmup") is False
+
+    # Publish req-warmup-2 at t=1010.0 (heartbeat also refreshed at t=1010.0)
+    req2 = CoachRequestPayload(
+        request_id="req-warmup-2",
+        trigger_reason="pre_death_warmup",
+        timestamp="2026-12-06T16:51:00+08:00",
+        dataset_patch="26.23",
+        my_hero={"hero_id": "222", "name": "金克丝"},
+    )
+    bridge.publish_request(req2)
+
+    now[0] = 1054.5  # age = 44.5s <= 45.0s -> True
+    assert bridge.has_inflight_trigger("pre_death_warmup") is True
+
+    now[0] = 1055.1  # age = 45.1s > max_age_s (45.0s) -> False
+    assert bridge.has_inflight_trigger("pre_death_warmup") is False
+    assert bridge.has_inflight_trigger("pre_death_warmup", max_age_s=60.0) is True
+
+    # Coach offline (heartbeat age = 1105.0 - 1010.0 = 95.0s > 90.0s) -> False even within max_age_s
+    now[0] = 1105.0
+    assert bridge.has_inflight_trigger("pre_death_warmup", max_age_s=200.0) is False
+
+    # Re-heartbeating restores True until stop()
+    bridge.touch_heartbeat()
+    assert bridge.has_inflight_trigger("pre_death_warmup", max_age_s=200.0) is True
+    bridge.stop()
+    assert bridge.has_inflight_trigger("pre_death_warmup", max_age_s=200.0) is False

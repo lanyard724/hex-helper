@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from hex_helper.config import format_display_patch
+from hex_helper.edition import PAYMENT_AND_REG_SUSPENDED
 from hex_helper.data.aram_balance import get_aram_balance, get_hero_ceiling_tag
 from hex_helper.data.store import DataStore
 from hex_helper.game.models import ChampSelectState
@@ -30,6 +31,7 @@ from hex_helper.scoring.team_comp import (
     TeamCompAnalysis,
     analyze_champ_select_pool,
     classify_hero_role,
+    is_true_engage_tank,
 )
 from hex_helper.scoring.tier import score_hero_tier
 from hex_helper.ui.data_band_status import resolve_champ_select_band_header
@@ -121,6 +123,7 @@ _ROLE_GAP_BADGE: dict[str, str] = {
     "TANK": "补前排",
     "AD": "补AD",
     "AP": "补AP",
+    "CARRY": "补输出",
 }
 
 
@@ -128,42 +131,46 @@ def analyze_team_needs(
     team_hero_ids: tuple[str, ...] | list[str],
     store: DataStore,
 ) -> tuple[str, bool, set[str]]:
-    """Analyze current 3-5 ally champions; return `(summary_text, is_warn, needed_roles)`."""
+    """Analyze current 3-5 ally champions via single-source team_comp; return `(summary_text, is_warn, needed_roles)`."""
     unique_ids = list(dict.fromkeys(str(h) for h in team_hero_ids if h))
     if len(unique_ids) < 3:
         return "", False, set()
 
-    ap_cnt = 0
-    ad_cnt = 0
-    tank_cnt = 0
-    for hid in unique_ids:
-        role = _classify_hero_role(hid, store)
-        if role == "AP":
-            ap_cnt += 1
-        elif role == "AD":
-            ad_cnt += 1
-        else:
-            tank_cnt += 1
-
+    analysis = analyze_champ_select_pool(
+        my_hero_id=None,
+        team_hero_ids=unique_ids,
+        bench_hero_ids=(),
+        store=store,
+        goal_mode="climb",
+    )
+    ad_cnt, ap_cnt, tank_cnt, sup_cnt = analysis.role_counts
+    needed = set(analysis.needed_roles)
     total = len(unique_ids)
-    needed: set[str] = set()
-    if tank_cnt == 0 and total >= 3:
-        needed.add("TANK")
-    if ap_cnt >= 4 or (total >= 3 and ap_cnt == total) or (ap_cnt >= 3 and ad_cnt == 0):
-        needed.add("AD")
-    if ad_cnt >= 4 or (total >= 3 and ad_cnt == total) or (ad_cnt >= 3 and ap_cnt == 0):
-        needed.add("AP")
+    counts_txt = (
+        f"{ad_cnt}AD · {ap_cnt}AP · {tank_cnt}前排 · {sup_cnt}辅"
+        if sup_cnt > 0
+        else f"{ad_cnt}AD · {ap_cnt}AP · {tank_cnt}前排"
+    )
 
-    if ap_cnt >= 4 or (total >= 3 and ap_cnt == total):
-        return f"⚠ 队内重AP ({ap_cnt}AP · {tank_cnt}前排) · 优先看备战席物理/前排", True, needed
-    if ad_cnt >= 4 or (total >= 3 and ad_cnt == total):
-        return f"⚠ 队内重AD ({ad_cnt}AD · {tank_cnt}前排) · 优先看备战席法师/前排", True, needed
-    if total >= 4 and tank_cnt == 0:
-        return f"⚠ 队内缺前排开团 ({ad_cnt}AD · {ap_cnt}AP · 0坦) · 可看备战席坦克", True, needed
+    if "AD" in needed and (ap_cnt >= 4 or (total >= 3 and ap_cnt == total)):
+        return f"⚠ 队内重AP ({counts_txt}) · 优先看备战席物理/前排", True, needed
+    if "AP" in needed and (ad_cnt >= 4 or (total >= 3 and ad_cnt == total)):
+        return f"⚠ 队内重AD ({counts_txt}) · 优先看备战席法师/前排", True, needed
+    if total >= 4 and "TANK" in needed:
+        if tank_cnt == 0:
+            return f"⚠ 队内缺前排开团 ({counts_txt}) · 可看备战席坦克", True, needed
+        sup_part = f" · {sup_cnt}辅" if sup_cnt > 0 else ""
+        return (
+            f"⚠ 队内缺开团前排 ({ad_cnt}AD · {ap_cnt}AP · {tank_cnt}无控重装{sup_part}) · 可看备战席开团坦",
+            True,
+            needed,
+        )
+    if "CARRY" in needed:
+        return f"⚠ 队内输出不足 ({counts_txt}) · 可看备战席输出核", True, needed
     if needed:
-        gaps = "/".join(_ROLE_GAP_BADGE[r] for r in ("TANK", "AD", "AP") if r in needed)
-        return f"◈ 阵容参考 ({ad_cnt}AD · {ap_cnt}AP · {tank_cnt}前排 · 备战席可{gaps})", False, needed
-    return f"✓ 阵容均衡 ({ad_cnt}AD · {ap_cnt}AP · {tank_cnt}前排)", False, needed
+        gaps = "/".join(_ROLE_GAP_BADGE[r] for r in ("TANK", "AD", "AP", "CARRY") if r in needed)
+        return f"◈ 阵容参考 ({counts_txt} · 备战席可{gaps})", False, needed
+    return f"✓ 阵容均衡 ({counts_txt})", False, needed
 
 
 def summarize_team_composition(team_hero_ids: tuple[str, ...] | list[str], store: DataStore) -> tuple[str, bool]:
@@ -681,6 +688,13 @@ class ChampSelectOverlay(QWidget):
         if snapshot.snoozed and st in (CoreEnergyState.GUEST_UNCLAIMED, CoreEnergyState.CORRODED_TRIAL_END):
             self.ai_readiness_bar.hide()
             return
+        if PAYMENT_AND_REG_SUSPENDED and st in (
+            CoreEnergyState.GUEST_UNCLAIMED,
+            CoreEnergyState.CORRODED_TRIAL_END,
+            CoreEnergyState.CORRODED_RETURNING,
+        ):
+            self.ai_readiness_bar.hide()
+            return
 
         tier_short = {"auto": "智能", "a": "A档", "b": "B档"}.get(snapshot.tier, "智能")
         if st == CoreEnergyState.GUEST_UNCLAIMED:
@@ -717,7 +731,7 @@ class ChampSelectOverlay(QWidget):
             self.ai_readiness_btn.show()
         elif st in (CoreEnergyState.TRIAL_ACTIVE, CoreEnergyState.TRIAL_LOW):
             low = st == CoreEnergyState.TRIAL_LOW
-            self._ai_bar_action = "recharge" if low else ""
+            self._ai_bar_action = "" if PAYMENT_AND_REG_SUSPENDED else ("recharge" if low else "")
             self.ai_readiness_lbl.setText(
                 f"● 体验 AI 待命（约剩 {snapshot.est_matches} 局）· 进局 5 秒定盘"
             )
@@ -725,10 +739,10 @@ class ChampSelectOverlay(QWidget):
                 f"border: none; background: transparent; color: {'#FDE68A' if low else '#0AC8B9'}; font-size: 10px; font-weight: bold;"
             )
             self.ai_readiness_btn.setText("续能")
-            self.ai_readiness_btn.setVisible(low)
+            self.ai_readiness_btn.setVisible(low and not PAYMENT_AND_REG_SUSPENDED)
         else:
             low = st == CoreEnergyState.PAID_LOW
-            self._ai_bar_action = "recharge" if low else ""
+            self._ai_bar_action = "" if PAYMENT_AND_REG_SUSPENDED else ("recharge" if low else "")
             self.ai_readiness_lbl.setText(
                 f"● AI 参谋就绪（{tier_short} · 约剩 {snapshot.est_matches} 局）· 进局定盘"
             )
@@ -736,7 +750,7 @@ class ChampSelectOverlay(QWidget):
                 f"border: none; background: transparent; color: {'#FDE68A' if low else '#09C269'}; font-size: 10px; font-weight: bold;"
             )
             self.ai_readiness_btn.setText("续能")
-            self.ai_readiness_btn.setVisible(low)
+            self.ai_readiness_btn.setVisible(low and not PAYMENT_AND_REG_SUSPENDED)
         self.ai_readiness_bar.show()
 
     @property
@@ -745,7 +759,7 @@ class ChampSelectOverlay(QWidget):
 
     def set_data_band_mode(self, mode: str) -> None:
         raw = str(mode or "all").strip().lower()
-        self._data_band_mode = raw if raw in ("all", "blended", "high") else "all"
+        self._data_band_mode = raw if raw in ("all", "blended", "high", "high_beta") else "all"
 
     def _sync_goal_mode_buttons(self) -> None:
         is_climb = self._goal_mode == "climb"
@@ -1200,8 +1214,7 @@ class ChampSelectOverlay(QWidget):
             if h is None:
                 continue
             seen.add(hid)
-            h_role = classify_hero_role(hid, store)
-            gap_badge = _ROLE_GAP_BADGE.get(h_role, "") if h_role in needed_roles else ""
+            gap_badge = analysis.bench_gap_badges.get(hid, "")
             sd_entry = analysis.swap_deltas.get(hid)
             swap_delta = sd_entry[0] if sd_entry is not None else None
             swap_reason = sd_entry[1] if sd_entry is not None else ""

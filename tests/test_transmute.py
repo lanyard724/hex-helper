@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from hex_helper.app import GameState, HexStateMachine
+from hex_helper.data.locale_pack import get_transmute_cues
 from hex_helper.data.provider import AugmentInfo
 from hex_helper.game.models import LiveMatchSnapshot, PlayerLiveInfo
 from hex_helper.vision.capture import WindowRect
@@ -256,3 +257,366 @@ def test_passive_hud_hover_auto_sync_recovers_missing_augment_and_rejects_skills
         assert hit.channel == "hud_hover_sync"
     finally:
         ocr.close()
+
+
+def test_pandora_four_augments_multiline_chat_with_noise_wrap_and_extended_window():
+    assert TransmuteRevealWatcher.ACTIVE_REVEAL_WINDOW_S == 12.0
+
+    cues = get_transmute_cues("zh_cn")
+    assert TransmuteRevealWatcher._is_chat_noise_line("[队伍] 玩家：打团", cues) is True
+    assert TransmuteRevealWatcher._is_chat_noise_line("[全队] 对手：推塔", cues) is True
+    assert TransmuteRevealWatcher._is_chat_noise_line("路人甲：快撤退", cues) is True
+    assert TransmuteRevealWatcher._is_chat_noise_line("亚托克斯 击杀了 金克丝", cues) is True
+    assert TransmuteRevealWatcher._is_chat_noise_line("点击以购买", cues) is True
+    assert TransmuteRevealWatcher._is_chat_noise_line("系统提示：你获得了 【死亡之环】", cues) is False
+    assert TransmuteRevealWatcher._is_chat_noise_line("系统：死亡之环", cues) is False
+    assert TransmuteRevealWatcher._is_chat_noise_line("质变：黄金阶", cues) is False
+    assert TransmuteRevealWatcher._is_chat_noise_line("珠光护手", cues) is False
+
+    ocr = WinRtOcrEngine("zh-Hans-CN")
+    catalog = _make_catalog()
+    watcher = TransmuteRevealWatcher(ocr, catalog)
+    rect = WindowRect(hwnd=1, left=0, top=0, width=2560, height=1440)
+
+    try:
+        # 1) 4-card Pandora chat lines inside bottom-left chat box (with noise + wrapped 4th augment) at elapsed=13.5s
+        img_pandora, draw_p = _render_canvas()
+        draw_p.rectangle([40, 720, 960, 1120], fill=(10, 16, 26), outline=(80, 70, 45), width=2)
+        font_chat = _load_cn_font(28)
+        chat_lines = [
+            "系统提示：你获得了 死亡之环",
+            "珠光护手",
+            "[队伍] 玩家：打团",
+            "炼狱导管",
+            "没法力，",
+            "没问题",
+        ]
+        for idx, txt in enumerate(chat_lines):
+            draw_p.text((65, 745 + idx * 52), txt, fill=(245, 232, 198), font=font_chat)
+
+        pending_pandora = PendingTransmute(
+            source_augment_id="12317",
+            source_name="潘朵拉的盒子",
+            expected_count=4,
+            target_rarity=None,
+            started_mono=10.0,
+            replaces_all=True,
+        )
+        hits = watcher.process_frame(
+            _pil_to_bgr(img_pandora),
+            rect,
+            pending=pending_pandora,
+            already_owned_ids={"12317"},
+            now_mono=23.5,  # elapsed = 13.5s (> 12.0s ACTIVE_REVEAL_WINDOW_S, <= 16.0s effective_window_s)
+        )
+        assert len(hits) == 4
+        assert {h.augment.augment_id for h in hits} == {"1015", "1048", "1045", "3059"}
+        assert all(h.channel == "chat" for h in hits)
+        diag = watcher.last_trace_diagnostics()
+        assert diag["elapsed_s"] == 13.5
+        assert "chat" in diag["channels_scanned"]
+
+        # 2) Single-target transmute (expected_count=1) still stops active chat/banner scan after 12.0s
+        watcher.reset()
+        pending_single = PendingTransmute(
+            source_augment_id="1238",
+            source_name="质变：棱彩阶",
+            expected_count=1,
+            target_rarity="prismatic",
+            started_mono=10.0,
+        )
+        hits_expired = watcher.process_frame(
+            _pil_to_bgr(img_pandora),
+            rect,
+            pending=pending_single,
+            already_owned_ids={"1238"},
+            now_mono=23.5,  # elapsed = 13.5s > 12.0s
+        )
+        assert hits_expired == []
+        assert watcher.last_trace_diagnostics()["channels_scanned"] == []
+
+        # 3) Multi-target (expected_count >= 2) in fast chat window (0..1.2s) MUST NOT skip reveal_banner when chat hits partial
+        watcher.reset()
+        img_partial, draw_part = _render_canvas()
+        draw_part.rectangle([40, 860, 820, 1140], fill=(10, 16, 26), outline=(80, 70, 45), width=2)
+        draw_part.text((70, 920), "系统提示：你获得了 【死亡之环】", fill=(245, 232, 198), font=_load_cn_font(34))
+        draw_part.rectangle([940, 340, 1620, 620], fill=(12, 22, 38), outline=(200, 160, 80), width=3)
+        draw_part.text((1160, 390), "珠光护手", fill=(250, 235, 190), font=_load_cn_font(44))
+        draw_part.text((1000, 470), "棱彩阶 强化符文：技能可以暴击", fill=(210, 220, 235), font=_load_cn_font(28))
+        pending_chaos = PendingTransmute(
+            source_augment_id="1243",
+            source_name="质变：混沌",
+            expected_count=2,
+            target_rarity=None,
+            started_mono=30.0,
+        )
+        hits_fast = watcher.process_frame(
+            _pil_to_bgr(img_partial),
+            rect,
+            pending=pending_chaos,
+            already_owned_ids={"1243"},
+            now_mono=30.5,  # elapsed = 0.5s <= FAST_CHAT_FIRST_WINDOW_S
+        )
+        assert {h.augment.augment_id for h in hits_fast} == {"1015", "1048"}
+        assert watcher.last_trace_diagnostics()["channels_scanned"] == ["chat", "reveal_banner"]
+    finally:
+        ocr.close()
+
+
+def test_v159_pandora_batch_evaluation_and_timeout_dedup(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from hex_helper.app import HexHelperController
+    from hex_helper.config import AppConfig
+    from hex_helper.data.static_assets import StaticAssetsManager
+    from hex_helper.data.store import DataStore
+    from hex_helper.vision.detector import DetectedCard, PickerDetectionResult
+
+    static = StaticAssetsManager(tmp_path)
+    store = DataStore(static)
+    for aid, nm, rar in (
+        ("12317", "潘朵拉的盒子", "prismatic"),
+        ("1015", "死亡之环", "prismatic"),
+        ("1048", "珠光护手", "prismatic"),
+        ("1045", "炼狱导管", "prismatic"),
+        ("3059", "双刀流", "prismatic"),
+    ):
+        store._augments[aid] = AugmentInfo(aid, nm, rar)
+
+    def _make_ctl() -> tuple[HexHelperController, list[str], list[str]]:
+        ctl = object.__new__(HexHelperController)
+        ctl._devlab_active = False
+        ctl._aug_source_by_id = {}
+        ctl._transmute_assessed_ids = set()
+        ctl.cfg = AppConfig()
+        ctl.cfg.auto_trigger_coach = True
+        ctl.store = store
+        ctl.sm = HexStateMachine(store=store)
+        ctl.transmute_watcher = None
+        ctl.edge_drawer = SimpleNamespace(
+            set_pending_transmute=lambda *_a, **_kw: None,
+            flash_new_augment=lambda *_a, **_kw: None,
+        )  # type: ignore[assignment]
+        assessed: list[str] = []
+        coach_calls: list[str] = []
+        ctl._flag_if_transformative_augment = lambda aid: assessed.append(str(aid))  # type: ignore[method-assign]
+        ctl._save_match_state = lambda: None  # type: ignore[method-assign]
+        ctl._refresh_drawer_view = lambda: None  # type: ignore[method-assign]
+        ctl._push_recent_unrecorded_augments = lambda: None  # type: ignore[method-assign]
+        ctl._is_any_coach_online = lambda: True  # type: ignore[method-assign]
+        ctl.trigger_coach_request = lambda reason: coach_calls.append(reason)  # type: ignore[method-assign]
+        return ctl, assessed, coach_calls
+
+    # Scenario 1: All 4 Pandora augments resolve normally -> skip intermediate calls, batch assess on completion!
+    ctl1, assessed1, coach1 = _make_ctl()
+    me = PlayerLiveInfo("me", "布兰德", "Brand", "ORDER", False, 6, 1, 1, 4, ())
+    enemy = PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 6, 1, 1, 2, ())
+    ctl1.sm.on_live_snapshot(LiveMatchSnapshot(120.0, me, (me,), (enemy,), 1400.0), "63", now_mono=10.0)
+    ctl1.sm.selected_augments = ["1101", "1102", "1103"]
+    ctl1.sm.on_picker_result(
+        PickerDetectionResult(
+            True,
+            True,
+            False,
+            (
+                DetectedCard(0, store.get_augment("12317"), 0.99, (400, 450, 700, 500), "prismatic"),
+                DetectedCard(1, store.get_augment("1015"), 0.99, (1100, 450, 1400, 500), "prismatic"),
+                DetectedCard(2, store.get_augment("1048"), 0.99, (1800, 450, 2100, 500), "prismatic"),
+            ),
+        ),
+        clicked_slot=None,
+        now_mono=15.0,
+    )
+    ctl1.sm.on_picker_result(PickerDetectionResult(False, False, False, (), 0, False, False), clicked_slot=0, now_mono=16.0)
+    eff = ctl1.sm.on_picker_result(PickerDetectionResult(False, False, False, (), 0, False, False), clicked_slot=0, now_mono=16.4)
+    assert eff.transmute_started is True
+    assert ctl1.sm.pending_transmute is not None and ctl1.sm.pending_transmute.expected_count == 4
+
+    for intermediate_id in ("1015", "1048", "1045"):
+        ctl1._on_resolve_transmute_augment(intermediate_id, source="ocr")
+        assert assessed1 == []
+        assert coach1 == []
+
+    ctl1._on_resolve_transmute_augment("3059", source="ocr")
+    assert ctl1.sm.pending_transmute is None
+    assert assessed1 == ["1015", "1048", "1045", "3059"]
+    assert coach1 == ["augment_selected"]
+
+    # Scenario 2: 16s timeout fires partial_coach_fired on first 3, then late 4th arrives -> evaluates ONLY 4th!
+    ctl2, assessed2, coach2 = _make_ctl()
+    ctl2.sm.state = GameState.IN_GAME
+    ctl2.sm.selected_augments = ["1015", "1048", "1045", "12317"]
+    ctl2.sm.start_transmute_if_applicable("12317", now_mono=10.0)
+    assert ctl2.sm.pending_transmute is not None and ctl2.sm.pending_transmute.expected_count == 4
+    for intermediate_id in ("1015", "1048", "1045"):
+        ctl2._on_resolve_transmute_augment(intermediate_id, source="ocr")
+    assert assessed2 == []
+
+    pt = ctl2.sm.pending_transmute
+    assert pt is not None
+    pt.partial_coach_fired = True
+    ctl2._assess_transmute_batch_once(pt.resolved_ids)
+    ctl2.trigger_coach_request("augment_selected")
+    assert assessed2 == ["1015", "1048", "1045"]
+    assert coach2 == ["augment_selected"]
+
+    ctl2._on_resolve_transmute_augment("3059", source="hover_tooltip")
+    assert assessed2 == ["1015", "1048", "1045", "3059"]
+    assert coach2 == ["augment_selected", "augment_selected"]
+
+
+def test_transmute_single_char_2111_bang_bracket_unbracket_and_tooltip_gates():
+    from hex_helper.vision.ocr_winrt import OcrLine
+
+    catalog = _make_catalog() + [AugmentInfo("2111", "邦！", "gold")]
+    rect = WindowRect(hwnd=1, left=0, top=0, width=2560, height=1440)
+    frame = np.full((1440, 2560, 3), 30, dtype=np.uint8)
+    frame[::2, ::2] = 70  # Ensure std(gray) >= 10 on any crop
+
+    class _StubOcr:
+        def __init__(self, lines_by_call: list[list[OcrLine]]) -> None:
+            self._lines_by_call = list(lines_by_call)
+
+        def recognize_lines(self, _crop: np.ndarray, dual_pass: bool = True) -> list[OcrLine]:
+            if self._lines_by_call:
+                return self._lines_by_call.pop(0)
+            return []
+
+    pending_chaos = PendingTransmute(
+        source_augment_id="1243",
+        source_name="质变：混沌",
+        expected_count=2,
+        target_rarity=None,
+        started_mono=10.0,
+    )
+    pending_gold = PendingTransmute(
+        source_augment_id="1237",
+        source_name="质变：黄金阶",
+        expected_count=1,
+        target_rarity="gold",
+        started_mono=10.0,
+    )
+
+    # 1. Bracketed 【邦】 and 【邦！】 under Chaos Transmute (target_rarity=None) -> allowed
+    for chat_line in ("系统提示：你获得了 【邦】", "系统提示：你获得了 【邦！】"):
+        watcher = TransmuteRevealWatcher(_StubOcr([[OcrLine(chat_line, 40, 40, 320, 32)]]), catalog)  # type: ignore[arg-type]
+        hits = watcher.process_frame(frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0)
+        assert [h.augment.augment_id for h in hits] == ["2111"]
+        assert hits[0].channel == "chat"
+
+    # 2. Unbracketed '邦！' with explicit bang -> allowed (including multi-line Chaos chat)
+    watcher_bang = TransmuteRevealWatcher(
+        _StubOcr([[OcrLine("系统提示：你获得了 邦！", 40, 40, 320, 32)]]),  # type: ignore[arg-type]
+        catalog,
+    )
+    hits_bang = watcher_bang.process_frame(
+        frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0
+    )
+    assert [h.augment.augment_id for h in hits_bang] == ["2111"]
+
+    watcher_multi = TransmuteRevealWatcher(
+        _StubOcr(
+            [
+                [
+                    OcrLine("系统提示：你获得了 珠光护手", 40, 40, 320, 32),
+                    OcrLine("邦！", 40, 90, 80, 32),
+                ]
+            ]
+        ),  # type: ignore[arg-type]
+        catalog,
+    )
+    hits_multi = watcher_multi.process_frame(
+        frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0
+    )
+    assert [h.augment.augment_id for h in hits_multi] == ["1048", "2111"]
+
+    # 3. Unbracketed bare '邦' WITHOUT '!' / '！' -> MUST be rejected even under target_rarity='gold'
+    for pend in (pending_chaos, pending_gold):
+        watcher_bare = TransmuteRevealWatcher(
+            _StubOcr([[OcrLine("系统提示：你获得了 邦", 40, 40, 300, 32)], []]),  # type: ignore[arg-type]
+            catalog,
+        )
+        assert (
+            watcher_bare.process_frame(frame, rect, pending=pend, already_owned_ids={pend.source_augment_id}, now_mono=11.0)
+            == []
+        )
+
+    watcher_multi_bare = TransmuteRevealWatcher(
+        _StubOcr(
+            [
+                [
+                    OcrLine("系统提示：你获得了 珠光护手", 40, 40, 320, 32),
+                    OcrLine("邦", 40, 90, 40, 32),
+                ],
+                [],
+            ]
+        ),  # type: ignore[arg-type]
+        catalog,
+    )
+    hits_multi_bare = watcher_multi_bare.process_frame(
+        frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0
+    )
+    assert [h.augment.augment_id for h in hits_multi_bare] == ["1048"]
+
+    # 4. Unbracketed false positives ('城邦护盾！', '的！') -> rejected
+    for bad_line in ("系统提示：你获得了 城邦护盾！", "系统提示：你获得了 的！"):
+        watcher_bad = TransmuteRevealWatcher(
+            _StubOcr([[OcrLine(bad_line, 40, 40, 320, 32)], []]),  # type: ignore[arg-type]
+            catalog,
+        )
+        assert (
+            watcher_bad.process_frame(frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0)
+            == []
+        )
+
+    # 5. Reveal banner & passive HUD hover: bare '邦' + '黄金阶 强化符文' resolves 2111, wrong rarity or noise rejected
+    watcher_banner = TransmuteRevealWatcher(
+        _StubOcr(
+            [
+                [],
+                [
+                    OcrLine("邦", 200, 80, 40, 36),
+                    OcrLine("黄金阶 强化符文：造成额外真实伤害", 100, 140, 360, 28),
+                ],
+            ]
+        ),  # type: ignore[arg-type]
+        catalog,
+    )
+    banner_hits = watcher_banner.process_frame(
+        frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0
+    )
+    assert [h.augment.augment_id for h in banner_hits] == ["2111"]
+    assert banner_hits[0].channel == "reveal_banner"
+
+    watcher_wrong_rarity = TransmuteRevealWatcher(
+        _StubOcr(
+            [
+                [],
+                [
+                    OcrLine("邦", 200, 80, 40, 36),
+                    OcrLine("白银阶 强化符文：描述文本长度足够", 100, 140, 360, 28),
+                ],
+            ]
+        ),  # type: ignore[arg-type]
+        catalog,
+    )
+    assert (
+        watcher_wrong_rarity.process_frame(
+            frame, rect, pending=pending_chaos, already_owned_ids={"1243"}, now_mono=11.0
+        )
+        == []
+    )
+
+    watcher_hud = TransmuteRevealWatcher(
+        _StubOcr(
+            [
+                [
+                    OcrLine("邦", 120, 40, 40, 36),
+                    OcrLine("黄金阶 强化符文：造成额外真实伤害", 80, 100, 360, 28),
+                ]
+            ]
+        ),  # type: ignore[arg-type]
+        catalog,
+    )
+    assert watcher_hud.scan_passive_hud_hover(frame, rect, set(), cursor_pos=(920, 1240), now_mono=10.0) is None
+    hud_hit = watcher_hud.scan_passive_hud_hover(frame, rect, set(), cursor_pos=(920, 1240), now_mono=10.3)
+    assert hud_hit is not None and hud_hit.augment.augment_id == "2111"

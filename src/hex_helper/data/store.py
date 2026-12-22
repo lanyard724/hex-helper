@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from hex_helper.data.provider import (
     AugmentInfo,
@@ -48,6 +50,7 @@ DATA_BAND_HIGH_WEIGHTS: dict[str, float] = {
     "all": 0.0,
     "blended": 0.5,
     "high": 1.0,
+    "high_beta": 1.0,
 }
 HIGH_BAND_FULL_WEIGHT_GAMES: float = 300.0
 AUGMENT_POOL_MIN_GAMES: int = 20
@@ -130,6 +133,128 @@ def _read_json_safe(path: Path) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _read_json_any_safe(path: Path) -> Any:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(float(val)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_equipment_rec_hero_games(raw: Any) -> dict[str, int]:
+    """Parse optional equipment_recommendation_heroes.json supporting dict/list/nested shapes."""
+    out: dict[str, int] = {}
+    if raw is None:
+        return out
+    if isinstance(raw, dict):
+        for container_key in ("heroes", "data", "items"):
+            nested = raw.get(container_key)
+            if isinstance(nested, (dict, list)) and not any(str(k).isdigit() for k in raw.keys()):
+                raw = nested
+                break
+    if isinstance(raw, dict):
+        for hid, entry in raw.items():
+            hid_s = str(hid).strip()
+            if not hid_s:
+                continue
+            if isinstance(entry, dict):
+                g = _safe_nonneg_int(entry.get("games"))
+            else:
+                g = _safe_nonneg_int(entry)
+            if g > 0:
+                out[hid_s] = g
+    elif isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            hid_raw = entry.get("hero_id") or entry.get("heroId") or entry.get("id")
+            hid_s = str(hid_raw or "").strip()
+            g = _safe_nonneg_int(entry.get("games"))
+            if hid_s and g > 0:
+                out[hid_s] = g
+    return out
+
+
+def _parse_equipment_rec_hero_win_rates(raw: Any) -> dict[str, float]:
+    """Parse optional hero win_rate baseline aligned with equipment_recommendation_heroes.json."""
+    out: dict[str, float] = {}
+    if raw is None:
+        return out
+    if isinstance(raw, dict):
+        for container_key in ("heroes", "data", "items"):
+            nested = raw.get(container_key)
+            if isinstance(nested, (dict, list)) and not any(str(k).isdigit() for k in raw.keys()):
+                raw = nested
+                break
+    entries: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw, dict):
+        for hid, entry in raw.items():
+            hid_s = str(hid).strip()
+            if hid_s and isinstance(entry, dict):
+                entries.append((hid_s, entry))
+    elif isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            hid_raw = entry.get("hero_id") or entry.get("heroId") or entry.get("id")
+            hid_s = str(hid_raw or "").strip()
+            if hid_s:
+                entries.append((hid_s, entry))
+    for hid_s, entry in entries:
+        g = _safe_nonneg_int(entry.get("games"))
+        if g <= 0:
+            continue
+        wr_raw = entry.get("win_rate")
+        wr: float | None = None
+        if wr_raw is not None:
+            try:
+                cand = float(wr_raw)
+                if 0.05 <= cand <= 0.95:
+                    wr = cand
+            except (TypeError, ValueError):
+                wr = None
+        if wr is None and entry.get("wins") is not None:
+            w = _safe_nonneg_int(entry.get("wins"))
+            cand = w / max(1, g)
+            if 0.05 <= cand <= 0.95:
+                wr = cand
+        if wr is not None:
+            out[hid_s] = wr
+    return out
+
+
+def _resolve_equipment_rec_hero_games(
+    hero_games: int,
+    item_recs_for_hero: Mapping[str, ItemRecStat] | None,
+    equip_hero_games: int = 0,
+) -> int:
+    """Resolve authoritative hero game denominator for item recommendation pick-rate (PR).
+
+    Uses `equipment_recommendation_heroes.json` when > 0; otherwise falls back to
+    `max(hero_games, max_item_games)` when cross-patch reused item tables exceed
+    current-patch hero games, preventing PR amplification.
+    """
+    eq_g = _safe_nonneg_int(equip_hero_games)
+    if eq_g > 0:
+        return eq_g
+    base_g = _safe_nonneg_int(hero_games)
+    if item_recs_for_hero:
+        max_item_g = max((_safe_nonneg_int(getattr(r, "games", 0)) for r in item_recs_for_hero.values()), default=0)
+        if max_item_g > base_g:
+            return max(1, base_g, max_item_g)
+    return max(1, base_g)
 
 
 def compute_tear_backfill_scale(
@@ -333,6 +458,16 @@ class _ModeSnapshot:
     high_core_builds: dict[str, list[CoreBuild]] = field(default_factory=dict)
     high_destiny: dict[str, DestinyData] = field(default_factory=dict)
     high_augment_items: dict[tuple[str, str], DestinyData] = field(default_factory=dict)
+    self_high_items_loaded: bool = False
+    self_high_overlay_version: str = ""
+    self_high_hero_samples: dict[str, int] = field(default_factory=dict)
+    self_high_item_recs: dict[str, dict[str, ItemRecStat]] = field(default_factory=dict)
+    self_high_core_builds: dict[str, list[CoreBuild]] = field(default_factory=dict)
+    self_high_augment_items: dict[tuple[str, str], DestinyData] = field(default_factory=dict)
+    equipment_rec_hero_games: dict[str, int] = field(default_factory=dict)
+    high_equipment_rec_hero_games: dict[str, int] = field(default_factory=dict)
+    equipment_rec_hero_win_rates: dict[str, float] = field(default_factory=dict)
+    high_equipment_rec_hero_win_rates: dict[str, float] = field(default_factory=dict)
 
 
 class DataStore:
@@ -366,6 +501,16 @@ class DataStore:
         self._high_core_builds: dict[str, list[CoreBuild]] = {}
         self._high_destiny: dict[str, DestinyData] = {}
         self._high_augment_items: dict[tuple[str, str], DestinyData] = {}
+        self._self_high_items_loaded: bool = False
+        self._self_high_overlay_version: str = ""
+        self._self_high_hero_samples: dict[str, int] = {}
+        self._self_high_item_recs: dict[str, dict[str, ItemRecStat]] = {}
+        self._self_high_core_builds: dict[str, list[CoreBuild]] = {}
+        self._self_high_augment_items: dict[tuple[str, str], DestinyData] = {}
+        self._equipment_rec_hero_games: dict[str, int] = {}
+        self._high_equipment_rec_hero_games: dict[str, int] = {}
+        self._equipment_rec_hero_win_rates: dict[str, float] = {}
+        self._high_equipment_rec_hero_win_rates: dict[str, float] = {}
 
         # Fast reverse lookup: normalized name / alias / title -> hero_id
         self._hero_name_index: dict[str, str] = {}
@@ -429,35 +574,56 @@ class DataStore:
         tank_s = 0.0
         sup_s = 0.0
 
-        sample_items: list[str] = []
-        for cb in core_builds[:2]:
-            sample_items.extend(cb.items)
-        if not sample_items and item_recs:
-            top_recs = sorted(item_recs.values(), key=lambda r: r.games, reverse=True)[:5]
-            sample_items = [r.item_id for r in top_recs]
+        def _accum_items(items: list[str] | tuple[str, ...], weight: float) -> None:
+            nonlocal ad_s, ap_s, tank_s, sup_s
+            n_it = max(1, len(items))
+            b_ad = b_ap = b_tk = b_sp = 0.0
+            for iid in items:
+                info = self.get_item_info(iid)
+                st = info.stats or {}
+                tags = set(info.tags or ())
+                nid = _canonical_item_key(iid)
+                ap_v = float(st.get("FlatMagicDamageMod", 0.0) or 0.0)
+                ad_v = float(st.get("FlatPhysicalDamageMod", 0.0) or 0.0)
+                if (nid in _ENCHANTER_SUPPORT_ITEM_IDS) or (
+                    ("ManaRegen" in tags or "Heal" in tags) and ap_v <= 75.0 and ad_v <= 0.0 and info.category != "consumable"
+                ):
+                    b_sp += 85.0
+                    b_ap += ap_v * 0.35
+                    b_tk += float(st.get("FlatHPPoolMod", 0.0) or 0.0) * 0.03
+                    continue
+                b_ad += ad_v * 1.1 + float(st.get("FlatCritChanceMod", 0.0) or 0.0) * 100.0
+                b_ap += ap_v * 0.85
+                b_tk += (
+                    float(st.get("FlatArmorMod", 0.0) or 0.0) * 1.1
+                    + float(st.get("FlatSpellBlockMod", 0.0) or 0.0) * 1.1
+                    + float(st.get("FlatHPPoolMod", 0.0) or 0.0) * 0.10
+                )
+            ad_s += weight * (b_ad / n_it)
+            ap_s += weight * (b_ap / n_it)
+            tank_s += weight * (b_tk / n_it)
+            sup_s += weight * (b_sp / n_it)
 
-        for iid in sample_items:
-            info = self.get_item_info(iid)
-            st = info.stats or {}
-            tags = set(info.tags or ())
-            nid = _canonical_item_key(iid)
-            ap_v = float(st.get("FlatMagicDamageMod", 0.0) or 0.0)
-            ad_v = float(st.get("FlatPhysicalDamageMod", 0.0) or 0.0)
-            if (nid in _ENCHANTER_SUPPORT_ITEM_IDS) or (
-                ("ManaRegen" in tags or "Heal" in tags) and ap_v <= 75.0 and ad_v <= 0.0 and info.category != "consumable"
-            ):
-                sup_s += 85.0
-                ap_s += ap_v * 0.35
-                tank_s += float(st.get("FlatHPPoolMod", 0.0) or 0.0) * 0.03
-                continue
-            ad_s += ad_v * 1.1
-            ad_s += float(st.get("FlatCritChanceMod", 0.0) or 0.0) * 100.0
-            ap_s += ap_v * 0.85
-            tank_s += (
-                float(st.get("FlatArmorMod", 0.0) or 0.0) * 1.1
-                + float(st.get("FlatSpellBlockMod", 0.0) or 0.0) * 1.1
-                + float(st.get("FlatHPPoolMod", 0.0) or 0.0) * 0.10
-            )
+        total_w = 0.0
+        if core_builds:
+            best_wr = max(float(getattr(cb, "win_rate", 0.50) or 0.50) for cb in core_builds)
+            for cb in core_builds:
+                g = int(getattr(cb, "games", 1) or 1)
+                wr = float(getattr(cb, "win_rate", 0.50) or 0.50)
+                w = (max(1, g) ** 0.35) * math.exp(22.0 * min(0.0, wr - best_wr)) * max(0.05, min(1.0, max(0, g) / 200.0))
+                _accum_items(cb.items, w)
+                total_w += w
+        elif item_recs:
+            top_recs = sorted(item_recs.values(), key=lambda r: r.games, reverse=True)[:5]
+            _accum_items([r.item_id for r in top_recs], 1.0)
+            total_w = 1.0
+
+        if total_w > 0.0:
+            scale = 6.0 / total_w
+            ad_s *= scale
+            ap_s *= scale
+            tank_s *= scale
+            sup_s *= scale
 
         if sup_s >= max(ad_s, ap_s, tank_s) * 1.05 and sup_s > 45.0:
             return "SUPPORT"
@@ -495,24 +661,57 @@ class DataStore:
                     if bl_wins <= 0 and 0.0 < hero_stat.win_rate < 1.0:
                         bl_wins = int(round(hero_stat.win_rate * bl_games))
                 items_list: list[DestinyItemEntry] = []
-                for it in entry_raw.get("items") or []:
-                    if not isinstance(it, dict):
-                        continue
-                    item_id_s = str(it.get("item", ""))
-                    ctrl = it.get("control")
-                    ctrl_dict = ctrl if isinstance(ctrl, dict) else {}
-                    items_list.append(
-                        DestinyItemEntry(
-                            item_id=item_id_s,
-                            name=str(it.get("name") or self.static.get_item_name(item_id_s)),
-                            games=int(it.get("games", 0) or 0),
-                            wins=int(it.get("wins", 0) or 0),
-                            low_sample=bool(it.get("low_sample", False)),
-                            control_games=int(ctrl_dict.get("games", 0) or 0),
-                            control_wins=int(ctrl_dict.get("wins", 0) or 0),
-                            style=str(it.get("style") or "").strip(),
+                raw_items = entry_raw.get("items")
+                if isinstance(raw_items, list):
+                    for it in raw_items:
+                        if not isinstance(it, dict):
+                            continue
+                        item_id_s = str(it.get("item", ""))
+                        if not item_id_s:
+                            continue
+                        ctrl = it.get("control")
+                        ctrl_dict = ctrl if isinstance(ctrl, dict) else {}
+                        items_list.append(
+                            DestinyItemEntry(
+                                item_id=item_id_s,
+                                name=str(it.get("name") or self.static.get_item_name(item_id_s)),
+                                games=int(it.get("games", 0) or 0),
+                                wins=int(it.get("wins", 0) or 0),
+                                low_sample=bool(it.get("low_sample", False)),
+                                control_games=int(ctrl_dict.get("games", 0) or 0),
+                                control_wins=int(ctrl_dict.get("wins", 0) or 0),
+                                style=str(it.get("style") or "").strip(),
+                            )
                         )
-                    )
+                else:
+                    # Legacy flat dict fallback: {item_id: {"games", "wins", "win_rate"}}
+                    for raw_iid, it in entry_raw.items():
+                        if raw_iid in ("baseline", "items") or not isinstance(it, dict):
+                            continue
+                        item_id_s = str(raw_iid).strip()
+                        if not item_id_s:
+                            continue
+                        g_val = int(it.get("games", 0) or 0)
+                        if "wins" in it and it.get("wins") is not None:
+                            w_val = int(it.get("wins") or 0)
+                        elif "win_rate" in it and it.get("win_rate") is not None and g_val > 0:
+                            w_val = max(0, min(g_val, int(round(g_val * float(it["win_rate"])))))
+                        else:
+                            w_val = 0
+                        items_list.append(
+                            DestinyItemEntry(
+                                item_id=item_id_s,
+                                name=str(it.get("name") or self.static.get_item_name(item_id_s)),
+                                games=g_val,
+                                wins=w_val,
+                                low_sample=bool(it.get("low_sample", g_val < 15)),
+                                control_games=0,
+                                control_wins=0,
+                                style="",
+                            )
+                        )
+                if not isinstance(raw_items, list) and not items_list:
+                    continue
                 parsed_entry = DestinyData(
                     baseline_games=bl_games,
                     baseline_wins=bl_wins,
@@ -551,6 +750,14 @@ class DataStore:
         item_recs_raw = _read_json_safe(base / "hero_item_recommendations.json")
         items_raw = _read_json_safe(base / "hero_items_raw.json")
         item_meta_raw = _read_json_safe(base / "item_metadata.json")
+        equip_rec_raw = _read_json_any_safe(base / "equipment_recommendation_heroes.json")
+        equip_all_raw = _read_json_any_safe(base / "equipment_heroes.json")
+        equip_rec_hero_games = _parse_equipment_rec_hero_games(
+            equip_rec_raw
+        ) or _parse_equipment_rec_hero_games(equip_all_raw)
+        equip_rec_hero_win_rates = _parse_equipment_rec_hero_win_rates(
+            equip_rec_raw
+        ) or _parse_equipment_rec_hero_win_rates(equip_all_raw)
 
         # Refresh static item merge with dataset item_metadata.json on primary load
         if refresh_static:
@@ -619,6 +826,8 @@ class DataStore:
         high_core_builds: dict[str, list[CoreBuild]] = {}
         high_destiny: dict[str, DestinyData] = {}
         high_augment_items: dict[tuple[str, str], DestinyData] = {}
+        high_equip_rec_hero_games: dict[str, int] = {}
+        high_equip_rec_hero_win_rates: dict[str, float] = {}
         if high_dir.is_dir():
             high_heroes = _parse_heroes_map(_read_json_safe(high_dir / "heroes.json"))
             high_hero_augments = _parse_hero_augments_map(_read_json_safe(high_dir / "hero_augments.json"))
@@ -632,11 +841,49 @@ class DataStore:
                 _read_json_safe(high_dir / "hero_item_recommendations.json"),
                 _read_json_safe(high_dir / "hero_items_raw.json"),
             )
+            high_equip_rec_raw = _read_json_any_safe(high_dir / "equipment_recommendation_heroes.json")
+            high_equip_all_raw = _read_json_any_safe(high_dir / "equipment_heroes.json")
+            high_equip_rec_hero_games = _parse_equipment_rec_hero_games(
+                high_equip_rec_raw
+            ) or _parse_equipment_rec_hero_games(high_equip_all_raw)
+            high_equip_rec_hero_win_rates = _parse_equipment_rec_hero_win_rates(
+                high_equip_rec_raw
+            ) or _parse_equipment_rec_hero_win_rates(high_equip_all_raw)
         has_high_augments = bool(high_hero_augments or high_heroes)
         has_high_items = bool(high_item_recs or high_core_builds or high_destiny)
         has_high_band = bool(has_high_augments or has_high_items)
 
+        # Load isolated self-trained flywheel high-band overlay if verified on disk (never fakes high augments: DL-07)
+        from hex_helper.data.overlay_sync import load_verified_high_overlay
+
+        ov_cache_root = Path(getattr(self.static, "cache_dir", base.parents[2] if len(base.parents) >= 3 else base.parent))
+        ov_patch = str(getattr(descriptor, "patch", "") or "").strip()
+        ov_data = load_verified_high_overlay(ov_cache_root / "flywheel_overlay" / ov_patch / mode_name / "high") if ov_patch else None
+        self_high_recs = _parse_item_recs_with_tear_backfill(ov_data.item_recs_raw, {}) if ov_data else {}
+        self_high_cores = _parse_core_builds_map(ov_data.core_builds_raw) if ov_data else {}
+        _, self_high_aug_items = (
+            self._parse_augment_items_tables(ov_data.augment_items_raw, heroes)
+            if (ov_data is not None and ov_data.augment_items_raw)
+            else ({}, {})
+        )
+        self_high_samples = dict(ov_data.hero_sample_counts) if ov_data else {}
+        self_high_items_loaded = bool(
+            ov_data is not None and (self_high_recs or self_high_cores or self_high_aug_items)
+        )
+        self_high_ver = ov_data.overlay_version if self_high_items_loaded and ov_data is not None else ""
+        has_high_items = bool(has_high_items or self_high_items_loaded)
+
         # Precompute canonical per-hero item stats for mainstream global bias & hierarchical role priors
+        hero_games_sorted = sorted(h.games for h in heroes.values() if h.games > 0)
+        max_hero_games = hero_games_sorted[-1] if hero_games_sorted else 0
+        med_hero_games = hero_games_sorted[len(hero_games_sorted) // 2] if hero_games_sorted else 0
+        is_compact_dataset = 0 < max_hero_games < 5000
+        eff_global_bias_min_g = (
+            max(10, int(med_hero_games * 0.08)) if is_compact_dataset else ITEM_GLOBAL_BIAS_MIN_GAMES
+        )
+        eff_role_prior_min_g = max(4, int(med_hero_games * 0.02)) if is_compact_dataset else 300
+        eff_rarity_dist_min_g = max(3, int(med_hero_games * 0.015)) if is_compact_dataset else 30
+
         global_weighted_num: dict[str, float] = {}
         global_weighted_den: dict[str, int] = {}
         global_hero_cnt: dict[str, int] = {}
@@ -646,8 +893,13 @@ class DataStore:
             hero = heroes.get(hid)
             if hero is None:
                 continue
-            h_wr = hero.win_rate if 0.05 <= hero.win_rate <= 0.95 else 0.50
-            h_games = max(1, hero.games)
+            raw_h_wr = equip_rec_hero_win_rates.get(hid, hero.win_rate)
+            h_wr = raw_h_wr if 0.05 <= raw_h_wr <= 0.95 else (hero.win_rate if 0.05 <= hero.win_rate <= 0.95 else 0.50)
+            h_games = _resolve_equipment_rec_hero_games(
+                hero.games,
+                imap,
+                equip_rec_hero_games.get(hid, 0),
+            )
             profile = self._infer_static_hero_profile(core_builds.get(hid, []), imap)
 
             # Aggregate canonical keys per hero without double-counting merged Tear stacked aliases
@@ -662,12 +914,16 @@ class DataStore:
             for cid, (g, w) in canon_agg.items():
                 if g <= 0:
                     continue
-                delta = (w / g) - h_wr
-                if g >= ITEM_GLOBAL_BIAS_MIN_GAMES and (g / h_games) >= ITEM_GLOBAL_BIAS_MIN_PR:
+                if is_compact_dataset:
+                    # Empirical-Bayes shrinkage prevents small-sample (e.g. 4/4) win-rate spikes from poisoning priors
+                    delta = ((w + 40.0 * h_wr) / (g + 40.0)) - h_wr
+                else:
+                    delta = (w / g) - h_wr
+                if g >= eff_global_bias_min_g and (g / h_games) >= ITEM_GLOBAL_BIAS_MIN_PR:
                     global_weighted_num[cid] = global_weighted_num.get(cid, 0.0) + delta * g
                     global_weighted_den[cid] = global_weighted_den.get(cid, 0) + g
                     global_hero_cnt[cid] = global_hero_cnt.get(cid, 0) + 1
-                if g >= 300:
+                if g >= eff_role_prior_min_g:
                     role_deltas.setdefault((profile, cid), []).append(delta)
 
         item_global_bias: dict[str, float] = {}
@@ -677,8 +933,9 @@ class DataStore:
                 item_global_bias[cid] = round(max(-0.06, min(0.06, mean_d)), 6)
 
         role_item_priors: dict[tuple[str, str], float] = {}
+        min_role_heroes = 10 if is_compact_dataset else 2
         for key, ds in role_deltas.items():
-            if len(ds) >= 2:
+            if len(ds) >= min_role_heroes:
                 mean_d = sum(ds) / len(ds)
                 role_item_priors[key] = round(max(-0.10, min(0.08, mean_d)), 6)
 
@@ -689,7 +946,7 @@ class DataStore:
             prior = hero.win_rate if (hero and 0.05 <= hero.win_rate <= 0.95) else 0.50
             by_rarity: dict[str, list[float]] = {}
             for aid, st in aug_map.items():
-                if st.games < 30:
+                if st.games < eff_rarity_dist_min_g:
                     continue
                 aug = augments.get(aid)
                 rar = (aug.rarity if aug is not None else "gold").strip().lower() or "gold"
@@ -741,6 +998,16 @@ class DataStore:
             high_core_builds=high_core_builds,
             high_destiny=high_destiny,
             high_augment_items=high_augment_items,
+            self_high_items_loaded=self_high_items_loaded,
+            self_high_overlay_version=self_high_ver,
+            self_high_hero_samples=self_high_samples,
+            self_high_item_recs=self_high_recs,
+            self_high_core_builds=self_high_cores,
+            self_high_augment_items=self_high_aug_items,
+            equipment_rec_hero_games=equip_rec_hero_games,
+            high_equipment_rec_hero_games=high_equip_rec_hero_games,
+            equipment_rec_hero_win_rates=equip_rec_hero_win_rates,
+            high_equipment_rec_hero_win_rates=high_equip_rec_hero_win_rates,
         )
 
     def _apply_snapshot_locked(self, snap: _ModeSnapshot) -> None:
@@ -766,6 +1033,16 @@ class DataStore:
         self._high_core_builds = snap.high_core_builds
         self._high_destiny = snap.high_destiny
         self._high_augment_items = snap.high_augment_items
+        self._self_high_items_loaded = snap.self_high_items_loaded
+        self._self_high_overlay_version = snap.self_high_overlay_version
+        self._self_high_hero_samples = snap.self_high_hero_samples
+        self._self_high_item_recs = snap.self_high_item_recs
+        self._self_high_core_builds = snap.self_high_core_builds
+        self._self_high_augment_items = snap.self_high_augment_items
+        self._equipment_rec_hero_games = snap.equipment_rec_hero_games
+        self._high_equipment_rec_hero_games = snap.high_equipment_rec_hero_games
+        self._equipment_rec_hero_win_rates = snap.equipment_rec_hero_win_rates
+        self._high_equipment_rec_hero_win_rates = snap.high_equipment_rec_hero_win_rates
         self._hero_name_index = snap.hero_name_index
         self._item_global_bias = snap.item_global_bias
         self._hero_rarity_dists = snap.hero_rarity_dists
@@ -884,13 +1161,75 @@ class DataStore:
                 return False
             return bool(snap.has_high_items if snap.high_band_split_loaded else snap.has_high_band)
 
+    def has_self_high_items(self, mode: str | None = None) -> bool:
+        """Return True if a verified self-trained flywheel high overlay is loaded."""
+        with self._lock:
+            if mode is None:
+                return self._self_high_items_loaded
+            snap = self._mode_snapshots.get(str(mode).strip())
+            return bool(snap.self_high_items_loaded) if snap is not None else False
+
+    def has_augment_stage_empirical(self) -> bool:
+        """Single-source delegation to augment_stage_matchup stage validity flag (DL-07)."""
+        from hex_helper.scoring.augment_stage_matchup import has_augment_stage_empirical_data
+
+        return bool(has_augment_stage_empirical_data())
+
+    def has_augment_matchup_empirical(self) -> bool:
+        """Single-source delegation to augment_stage_matchup damage-skew validity flag (DL-07)."""
+        from hex_helper.scoring.augment_stage_matchup import has_augment_matchup_empirical_data
+
+        return bool(has_augment_matchup_empirical_data())
+
+    def has_recap_percentiles(self) -> bool:
+        """Single-source delegation to hero_insights recap percentile flag (DL-07)."""
+        from hex_helper.data.hero_insights import has_recap_percentile_data
+
+        return bool(has_recap_percentile_data())
+
+    def get_self_high_overlay_version(self, mode: str | None = None) -> str:
+        """Return the loaded self-trained flywheel high overlay version string, or ''."""
+        with self._lock:
+            if mode is None:
+                return self._self_high_overlay_version
+            snap = self._mode_snapshots.get(str(mode).strip())
+            return str(snap.self_high_overlay_version) if snap is not None else ""
+
+    def get_high_band_hero_sample_count(self, hero_id: str | int, mode: str | None = None) -> int:
+        """Return the high-band overlay sample count for a specific hero (0 when absent/unqualified)."""
+        hid_s = str(hero_id)
+        with self._lock:
+            if mode is None:
+                return int(self._self_high_hero_samples.get(hid_s, 0))
+            snap = self._mode_snapshots.get(str(mode).strip())
+            return int(snap.self_high_hero_samples.get(hid_s, 0)) if snap is not None else 0
+
+    def has_high_items_for_hero(self, hero_id: str | int, mode: str | None = None) -> bool:
+        """Return True if hero_id has verified self-high samples or native high item records."""
+        hid_s = str(hero_id)
+        with self._lock:
+            if mode is None:
+                return bool(
+                    self._self_high_hero_samples.get(hid_s, 0) > 0
+                    or self._high_item_recs.get(hid_s)
+                    or self._high_core_builds.get(hid_s)
+                )
+            snap = self._mode_snapshots.get(str(mode).strip())
+            if snap is None:
+                return False
+            return bool(
+                snap.self_high_hero_samples.get(hid_s, 0) > 0
+                or snap.high_item_recs.get(hid_s)
+                or snap.high_core_builds.get(hid_s)
+            )
+
     def _resolve_high_weight_locked(
         self,
         *,
         high_weight: float | None = None,
         band_mode: str | None = None,
     ) -> float:
-        if not self._has_high_band:
+        if not (self._has_high_band or self._self_high_items_loaded):
             return 0.0
         if high_weight is not None:
             return max(0.0, min(1.0, float(high_weight)))
@@ -916,7 +1255,8 @@ class DataStore:
                 continue
             has_pool_data = True
             hero_g = hero.games
-            if hero_g < AUGMENT_POOL_REAL_HERO_MIN_GAMES:
+            max_hmap_g = max((hh.games for hh in hmap.values()), default=hero_g)
+            if hero_g < AUGMENT_POOL_REAL_HERO_MIN_GAMES or max_hmap_g < 5000:
                 for aid, st in aug_map.items():
                     if st.games > 0:
                         eligible.add(aid)
@@ -1025,6 +1365,8 @@ class DataStore:
             base_hero = self._heroes.get(hid_s)
             if base_hero is None:
                 return None
+            if str(band_mode or "").strip().lower() == "high_beta":
+                return base_hero
             base_w = self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
             if base_w <= 0.0:
                 return base_hero
@@ -1160,6 +1502,8 @@ class DataStore:
         aid_s = str(aug_id)
         with self._lock:
             base_st = (self._hero_augments.get(hid_s) or {}).get(aid_s)
+            if str(band_mode or "").strip().lower() == "high_beta":
+                return base_st
             base_w = self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
             if base_w <= 0.0:
                 return base_st
@@ -1203,7 +1547,17 @@ class DataStore:
             base_w = self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
             if base_w <= 0.0:
                 return all_builds
-            hi_builds = list(self._high_core_builds.get(hid_s) or [])
+            is_beta = str(band_mode or "").strip().lower() == "high_beta"
+            sh_samples = int(self._self_high_hero_samples.get(hid_s, 0))
+            if is_beta:
+                hi_builds = list(self._self_high_core_builds.get(hid_s) or []) if sh_samples > 0 else []
+                hi_denom = 50.0
+            else:
+                hi_builds = list(self._high_core_builds.get(hid_s) or [])
+                hi_denom = HIGH_BAND_FULL_WEIGHT_GAMES
+                if not hi_builds and sh_samples > 0:
+                    hi_builds = list(self._self_high_core_builds.get(hid_s) or [])
+                    hi_denom = 50.0
             if not hi_builds:
                 return all_builds
             if not all_builds:
@@ -1214,10 +1568,14 @@ class DataStore:
             all_tot_g = max(1, sum(max(1, cb.games) for cb in all_builds))
             hi_tot_g = max(1, sum(max(1, cb.games) for cb in hi_builds))
             target_tot = (1.0 - base_w) * all_tot_g + base_w * hi_tot_g
-            top_hi_w = base_w * min(1.0, max((cb.games for cb in hi_builds), default=0) / HIGH_BAND_FULL_WEIGHT_GAMES)
+            max_hi_stat = sh_samples if (hi_denom == 50.0 and sh_samples > 0) else max((cb.games for cb in hi_builds), default=0)
+            top_hi_w = base_w * min(1.0, max_hi_stat / hi_denom)
 
             # Fast exact path when full high-band mode has adequate sample across all high builds
-            if base_w >= 0.9999 and all(cb.games >= HIGH_BAND_FULL_WEIGHT_GAMES for cb in hi_builds):
+            if base_w >= 0.9999 and (
+                (hi_denom == 50.0 and sh_samples >= 50)
+                or (hi_denom != 50.0 and all(cb.games >= HIGH_BAND_FULL_WEIGHT_GAMES for cb in hi_builds))
+            ):
                 return hi_builds
 
             merged: list[CoreBuild] = []
@@ -1226,7 +1584,7 @@ class DataStore:
                 a_cb = all_by_key.get(items_key)
                 h_cb = hi_by_key.get(items_key)
                 if a_cb is not None and h_cb is not None:
-                    w_eff = base_w * min(1.0, h_cb.games / HIGH_BAND_FULL_WEIGHT_GAMES)
+                    w_eff = top_hi_w if hi_denom == 50.0 else (base_w * min(1.0, h_cb.games / hi_denom))
                     if w_eff >= 0.9999:
                         merged.append(h_cb)
                         continue
@@ -1246,7 +1604,7 @@ class DataStore:
                         )
                     )
                 elif h_cb is not None:
-                    w_eff = base_w * min(1.0, h_cb.games / HIGH_BAND_FULL_WEIGHT_GAMES)
+                    w_eff = top_hi_w if hi_denom == 50.0 else (base_w * min(1.0, h_cb.games / hi_denom))
                     if w_eff >= 0.9999:
                         merged.append(h_cb)
                         continue
@@ -1294,7 +1652,12 @@ class DataStore:
         hid_s = str(hero_id)
         aid_s = str(augment_id)
         with self._lock:
-            base_w = self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
+            is_beta = str(band_mode or "").strip().lower() == "high_beta"
+            if is_beta and self._self_high_hero_samples.get(hid_s, 0) > 0:
+                sh_hit = self._self_high_augment_items.get((hid_s, aid_s))
+                if sh_hit is not None and sh_hit.items:
+                    return sh_hit
+            base_w = 0.0 if is_beta else self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
             if base_w >= 0.5:
                 hi_hit = self._high_augment_items.get((hid_s, aid_s))
                 if hi_hit is None and aid_s == "3081":
@@ -1317,6 +1680,83 @@ class DataStore:
     ) -> DestinyData | None:
         return self.get_augment_item_data(hero_id, "3081", high_weight=high_weight, band_mode=band_mode)
 
+    def get_equipment_rec_hero_games(
+        self,
+        hero_id: str | int,
+        *,
+        band_mode: str = "all",
+    ) -> int:
+        """Return effective hero game denominator aligned with get_hero_item_recs()."""
+        hid_s = str(hero_id).strip()
+        with self._lock:
+            all_hero = self._heroes.get(hid_s)
+            all_recs = self._item_recs.get(hid_s) or {}
+            all_equip_g = self._equipment_rec_hero_games.get(hid_s, 0)
+            all_denom = _resolve_equipment_rec_hero_games(
+                all_hero.games if all_hero else 0,
+                all_recs,
+                all_equip_g,
+            )
+            base_w = self._resolve_high_weight_locked(band_mode=band_mode)
+            if base_w <= 0.0:
+                return all_denom
+
+            is_beta = str(band_mode or "").strip().lower() == "high_beta"
+            sh_samples = int(self._self_high_hero_samples.get(hid_s, 0))
+            if is_beta:
+                hi_recs = (self._self_high_item_recs.get(hid_s) or {}) if sh_samples > 0 else {}
+                hi_denom_g = max(1, sh_samples)
+            else:
+                hi_recs = self._high_item_recs.get(hid_s) or {}
+                if not hi_recs and sh_samples > 0:
+                    hi_recs = self._self_high_item_recs.get(hid_s) or {}
+                    hi_denom_g = max(1, sh_samples)
+                else:
+                    hi_hero = self._high_heroes.get(hid_s)
+                    hi_equip_g = self._high_equipment_rec_hero_games.get(hid_s, 0)
+                    hi_denom_g = _resolve_equipment_rec_hero_games(
+                        hi_hero.games if hi_hero else 0,
+                        hi_recs,
+                        hi_equip_g,
+                    )
+
+            if not hi_recs:
+                return all_denom
+            if not all_recs:
+                return hi_denom_g
+            return max(1, int(round((1.0 - base_w) * all_denom + base_w * hi_denom_g)))
+
+    def get_equipment_rec_hero_win_rate(
+        self,
+        hero_id: str | int,
+        *,
+        band_mode: str = "all",
+    ) -> float:
+        """Return hero baseline win_rate aligned with get_hero_item_recs() denominator pool."""
+        hid_s = str(hero_id).strip()
+        with self._lock:
+            all_hero = self._heroes.get(hid_s)
+            fallback_wr = (
+                all_hero.win_rate
+                if (all_hero is not None and 0.05 <= all_hero.win_rate <= 0.95)
+                else 0.50
+            )
+            all_wr = self._equipment_rec_hero_win_rates.get(hid_s, fallback_wr)
+            base_w = self._resolve_high_weight_locked(band_mode=band_mode)
+            if base_w <= 0.0:
+                return all_wr
+            hi_recs = self._high_item_recs.get(hid_s) or {}
+            if not hi_recs:
+                return all_wr
+            hi_hero = self._high_heroes.get(hid_s)
+            hi_fallback = (
+                hi_hero.win_rate
+                if (hi_hero is not None and 0.05 <= hi_hero.win_rate <= 0.95)
+                else all_wr
+            )
+            hi_wr = self._high_equipment_rec_hero_win_rates.get(hid_s, hi_fallback)
+            return (1.0 - base_w) * all_wr + base_w * hi_wr
+
     def get_hero_item_recs(
         self,
         hero_id: str | int,
@@ -1330,16 +1770,40 @@ class DataStore:
             base_w = self._resolve_high_weight_locked(high_weight=high_weight, band_mode=band_mode)
             if base_w <= 0.0:
                 return dict(all_recs)
-            hi_recs = self._high_item_recs.get(hid_s) or {}
+            is_beta = str(band_mode or "").strip().lower() == "high_beta"
+            sh_samples = int(self._self_high_hero_samples.get(hid_s, 0))
+            if is_beta:
+                hi_recs = (self._self_high_item_recs.get(hid_s) or {}) if sh_samples > 0 else {}
+                hi_denom = 50.0
+            else:
+                hi_recs = self._high_item_recs.get(hid_s) or {}
+                hi_denom = HIGH_BAND_FULL_WEIGHT_GAMES
+                if not hi_recs and sh_samples > 0:
+                    hi_recs = self._self_high_item_recs.get(hid_s) or {}
+                    hi_denom = 50.0
             if not hi_recs:
                 return dict(all_recs)
             if not all_recs:
                 return dict(hi_recs)
 
             all_hero = self._heroes.get(hid_s)
-            hi_hero = self._high_heroes.get(hid_s)
-            all_hero_g = all_hero.games if (all_hero and all_hero.games > 0) else sum(r.games for r in all_recs.values())
-            hi_hero_g = hi_hero.games if (hi_hero and hi_hero.games > 0) else sum(r.games for r in hi_recs.values())
+            hi_hero = None if hi_denom == 50.0 else self._high_heroes.get(hid_s)
+            all_equip_g = self._equipment_rec_hero_games.get(hid_s, 0)
+            all_hero_g = (
+                _resolve_equipment_rec_hero_games(all_hero.games if all_hero else 0, all_recs, all_equip_g)
+                if (all_hero and all_hero.games > 0) or all_equip_g > 0
+                else sum(r.games for r in all_recs.values())
+            )
+            hi_equip_g = self._high_equipment_rec_hero_games.get(hid_s, 0)
+            hi_hero_g = (
+                sh_samples
+                if hi_denom == 50.0
+                else (
+                    _resolve_equipment_rec_hero_games(hi_hero.games if hi_hero else 0, hi_recs, hi_equip_g)
+                    if (hi_hero and hi_hero.games > 0) or hi_equip_g > 0
+                    else sum(r.games for r in hi_recs.values())
+                )
+            )
             use_pr_scale = all_hero_g > 0 and hi_hero_g > 0
             target_hero_g = (1.0 - base_w) * all_hero_g + base_w * hi_hero_g if use_pr_scale else 0.0
 
@@ -1348,7 +1812,8 @@ class DataStore:
                 a_rec = all_recs.get(iid)
                 h_rec = hi_recs.get(iid)
                 if a_rec is not None and h_rec is not None:
-                    w_eff = base_w * min(1.0, max(0, h_rec.games) / HIGH_BAND_FULL_WEIGHT_GAMES)
+                    hi_stat = sh_samples if hi_denom == 50.0 else max(0, h_rec.games)
+                    w_eff = base_w * min(1.0, hi_stat / hi_denom)
                     if w_eff <= 0.0:
                         if use_pr_scale:
                             g = max(1, int(round((a_rec.games / all_hero_g) * target_hero_g)))

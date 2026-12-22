@@ -23,7 +23,7 @@ _PRESERVED_6DIGIT_IDS: frozenset[str] = frozenset({"226668", "223069", "228002"}
 
 _FALLBACK_EXCLUSION_DATA: dict[str, Any] = {
     "schema_version": 1,
-    "patch": "16.23.1",
+    "patch": "16.24.1",
     "groups": [
         {"group_id": "last_whisper", "label_cn": "穿甲系", "max_ownable": 1, "enforce_in_plan": True, "items": ["3033", "3035", "3036", "3071", "3302", "6694"]},
         {"group_id": "void_pen", "label_cn": "法穿系", "max_ownable": 1, "enforce_in_plan": True, "items": ["3135", "3137", "3302", "4630", "8010"]},
@@ -67,6 +67,14 @@ _FALLBACK_EXCLUSION_DATA: dict[str, Any] = {
         {"augment_id": "2141", "name": "终极九头蛇", "group_id": "cleave", "allowed_items": ["3074", "3077", "3748", "6698"], "merged_item_id": "226668"},
         {"augment_id": "1361", "name": "艾卡西亚的陷落", "group_id": "immolate", "allowed_items": ["3068", "6660", "6664"], "merged_item_id": "223069"},
     ],
+    "soft_plan_groups": [
+        {
+            "group_id": "lost_chapter_mana_core",
+            "label_cn": "遗失的章节蓝量核心系",
+            "items": ["2503", "6655", "3118"],
+            "exempt_augments": ["1056", "1311"],
+        },
+    ],
 }
 
 
@@ -105,6 +113,16 @@ class QuestExclusionException:
     name: str = ""
 
 
+@dataclass(frozen=True)
+class SoftPlanExclusionGroup:
+    """Soft build-plan mutual exclusion group (non-shop-locked redundant core lines)."""
+
+    group_id: str
+    label_cn: str
+    items: frozenset[str]
+    exempt_augments: frozenset[str] = frozenset()
+
+
 class ItemExclusionDatabase:
     """Lookup engine for Riot ARAM mutual-exclusion groups, component upgrades, and quest exemptions."""
 
@@ -117,6 +135,8 @@ class ItemExclusionDatabase:
         self._item_to_groups: dict[str, tuple[str, ...]] = {}
         self._component_upgrades: dict[str, frozenset[str]] = {}
         self._quest_exceptions: dict[str, list[QuestExclusionException]] = {}
+        self._soft_plan_groups: dict[str, SoftPlanExclusionGroup] = {}
+        self._item_to_soft_groups: dict[str, tuple[str, ...]] = {}
 
         loaded = False
         if bundled_path.exists():
@@ -205,15 +225,55 @@ class ItemExclusionDatabase:
                 )
             )
 
+        soft_groups: dict[str, SoftPlanExclusionGroup] = {}
+        item_to_soft_acc: dict[str, list[str]] = {}
+        raw_soft = raw.get("soft_plan_groups")
+        if raw_soft is None:
+            raw_soft = _FALLBACK_EXCLUSION_DATA.get("soft_plan_groups") or ()
+        for sg in raw_soft or ():
+            if not isinstance(sg, dict):
+                continue
+            sgid = str(sg.get("group_id") or "").strip()
+            if not sgid:
+                continue
+            s_items = frozenset(
+                nid
+                for nid in (normalize_exclusion_item_id(x) for x in (sg.get("items") or ()))
+                if nid
+            )
+            if len(s_items) < 2:
+                continue
+            exempt = frozenset(
+                str(a).strip() for a in (sg.get("exempt_augments") or ()) if str(a).strip()
+            )
+            soft_groups[sgid] = SoftPlanExclusionGroup(
+                group_id=sgid,
+                label_cn=str(sg.get("label_cn") or sgid).strip(),
+                items=s_items,
+                exempt_augments=exempt,
+            )
+            for iid in s_items:
+                acc = item_to_soft_acc.setdefault(iid, [])
+                if sgid not in acc:
+                    acc.append(sgid)
+
         if groups:
             self._groups = groups
             self._item_to_groups = {iid: tuple(gids) for iid, gids in item_to_groups_acc.items()}
             self._component_upgrades = upgrades
             self._quest_exceptions = quests
+            self._soft_plan_groups = soft_groups
+            self._item_to_soft_groups = {
+                iid: tuple(gids) for iid, gids in item_to_soft_acc.items()
+            }
 
     @property
     def groups(self) -> dict[str, ItemExclusionGroup]:
         return dict(self._groups)
+
+    @property
+    def soft_plan_groups(self) -> dict[str, SoftPlanExclusionGroup]:
+        return dict(self._soft_plan_groups)
 
     def get_group(self, group_id: str) -> ItemExclusionGroup | None:
         return self._groups.get(group_id)
@@ -367,6 +427,63 @@ class ItemExclusionDatabase:
                 continue
             return True
         return False
+
+    def find_soft_plan_conflict(
+        self,
+        candidate_id: str | int,
+        existing_items: Sequence[str | int],
+        *,
+        selected_augments: Sequence[str | int] = (),
+        store: Any | None = None,
+    ) -> tuple[str, str] | None:
+        """Return `(existing_norm_id, group_id)` if `candidate_id` duplicates a soft-exclusive core line."""
+        _ = store
+        cid = normalize_exclusion_item_id(candidate_id)
+        if not cid:
+            return None
+        cand_groups = self._item_to_soft_groups.get(cid)
+        if not cand_groups:
+            return None
+
+        aug_set = {str(a).strip() for a in (selected_augments or ()) if str(a).strip()}
+        cand_group_set = set(cand_groups)
+        seen_existing: set[str] = set()
+        for raw in existing_items or ():
+            eid = normalize_exclusion_item_id(raw)
+            if not eid or eid == cid or eid in seen_existing:
+                continue
+            seen_existing.add(eid)
+            egroups = self._item_to_soft_groups.get(eid)
+            if not egroups:
+                continue
+            shared = cand_group_set.intersection(egroups)
+            for gid in sorted(shared):
+                sgrp = self._soft_plan_groups.get(gid)
+                if sgrp is None:
+                    continue
+                if aug_set and (aug_set & sgrp.exempt_augments):
+                    continue
+                return eid, gid
+        return None
+
+    def is_soft_plan_exclusive_with(
+        self,
+        candidate_id: str | int,
+        existing_items: Sequence[str | int],
+        *,
+        selected_augments: Sequence[str | int] = (),
+        store: Any | None = None,
+    ) -> bool:
+        """Return True iff `candidate_id` violates a soft build-plan mutual-exclusion rule."""
+        return (
+            self.find_soft_plan_conflict(
+                candidate_id,
+                existing_items,
+                selected_augments=selected_augments,
+                store=store,
+            )
+            is not None
+        )
 
 
 @lru_cache(maxsize=1)

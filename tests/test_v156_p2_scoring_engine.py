@@ -473,7 +473,7 @@ def test_p2_5_reconcile_slot1_anti_flip_flop_under_major_threat(tmp_path: Path) 
         summary_tags=("敌方重AP(85%)",),
     )
 
-    # 1. Routine death with 0G toward locked 3031 & non-urgent top proposal (6676) MUST keep 3031 at slot 1
+    # 1. Routine threat update MUST keep committed order ["3031", "6676", "3036"] and only pad tail slot 4
     lock1, plan1 = reconcile_match_build_plan(
         store,
         (),
@@ -495,12 +495,11 @@ def test_p2_5_reconcile_slot1_anti_flip_flop_under_major_threat(tmp_path: Path) 
         threat=heavy_ap,
     )
     assert (lock1, plan1) == (lock1_tr, plan1_tr)
-    assert lock1_tr == "3031" and plan1_tr[0] == "3031"
-    assert "3156" in plan1_tr[1:4]
+    assert lock1_tr == "3031" and plan1_tr[:3] == ["3031", "6676", "3036"]
+    assert "3156" in plan1_tr[3:]
     assert trace1["overridden"] is False
-    assert trace1["override_reason"] == "threat_counter_reorder"
 
-    # 2. Urgent missing threat counter (3156) at proposed[0] with <800G overrides slot 1
+    # 2. Helper unit check remains intact while reconciler no longer evicts slot 1 or shuffles committed slots
     assert _is_urgent_missing_threat_counter("3156", "3031", heavy_ap, eff_lock_credit=0) is True
     assert _is_urgent_missing_threat_counter("6676", "3031", heavy_ap, eff_lock_credit=0) is False
     assert _is_urgent_missing_threat_counter("3156", "3031", heavy_ap, eff_lock_credit=800) is False
@@ -515,11 +514,10 @@ def test_p2_5_reconcile_slot1_anti_flip_flop_under_major_threat(tmp_path: Path) 
         hero_id="222",
         threat=heavy_ap,
     )
-    assert lock2 == "3156" and plan2[0] == "3156"
-    assert trace2["overridden"] is True
-    assert trace2["override_reason"] == "threat_counter_reorder"
+    assert lock2 == "3031" and plan2[:3] == ["3031", "6676", "3036"]
+    assert trace2["overridden"] is False
 
-    # 3. With >=800G invested in 3031 (1038 = 1300G), even urgent 3156 slots into slot 2
+    # 3. With >=800G invested in 3031 (1038 = 1300G), committed line stays intact with 3156 padded in open tail
     lock3, plan3, _ = reconcile_match_build_plan_with_trace(
         store,
         ("1038",),
@@ -530,7 +528,7 @@ def test_p2_5_reconcile_slot1_anti_flip_flop_under_major_threat(tmp_path: Path) 
         hero_id="222",
         threat=heavy_ap,
     )
-    assert lock3 == "3031" and plan3[:2] == ["3031", "3156"]
+    assert lock3 == "3031" and plan3[:3] == ["3031", "6676", "3036"]
 
 
 def test_p2_compute_warmog_hp_gap_export(tmp_path: Path) -> None:

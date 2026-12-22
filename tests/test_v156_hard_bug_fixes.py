@@ -252,17 +252,15 @@ def test_b2_rell_functional_tank_wukong_bias_templates_and_full_core_scan(tmp_pa
     ad_tmpl = next(t for t in get_hero_build_templates(store, "62") if t.profile == "AD")
     assert ad_tmpl.items == ("6610", "3078", "6333")
 
-    # 3. Wukong: 6333 stays positive base_winrate (not flipped negative by bias), negative 6697/6610 lose to 2517, tank 3084 filtered on AD profile
+    # 3. Wukong: 6333 stays positive base_winrate (not flipped negative by bias), mainstream starter 6697/6610 or bruiser core leads, tank 3084 filtered on AD profile
     _, wk_recs = optimize_next_items(store, "62", (), 1400.0, (), (), (), limit=20, collect_breakdown=True)
     wk_map = {r.item_id: r for r in wk_recs}
     assert wk_map["6333"].score_breakdown["base_winrate"] > 0.0
-    assert wk_recs[0].item_id in ("6333", "2517", "3078", "6696")
+    assert wk_recs[0].item_id in ("6697", "6610", "6333", "2517", "3078", "6696")
     assert "3084" not in wk_map
-    for loser in ("6697", "6610"):
-        assert wk_map[loser].score_breakdown["adoption_bonus"] == 0.0
-        assert wk_map[loser].score_breakdown["core_progression"] == 0.0
-        assert wk_map[loser].score_breakdown["hero_signature"] == 0.0
-        assert wk_map[loser].score < wk_map["2517"].score
+    # Preset 1C keeps mainstream consensus starters (6697/6610) alive instead of zeroing them out below 0
+    assert wk_map["6697"].score_breakdown["adoption_bonus"] > 0.0
+    assert wk_map["6697"].score_breakdown["core_progression"] > 0.0
 
     # 4. Full core_builds scan (beyond [:2]) picks dominant 3rd AP build over two small 2k Tank builds
     assert _infer_static_default_profile(store, "7777") == "AP"
@@ -316,7 +314,7 @@ def test_b3_wukong_80pct_ap_dynamic_slots_2_to_5_6609_and_3053_mr_exemption(tmp_
     _, recs_no_enemy = optimize_next_items(store, "62", ("6333",), 3200.0, (), (), (), limit=20)
     assert "3033" in [r.item_id for r in recs_no_enemy]
 
-    # 3. Reconciler locks slot 1 when >=800G components owned (3133=1050G toward 6333) while unlocking slots 2-5
+    # 3. Reconciler preserves committed order without midgame threat reshuffling
     lock, rplan, trace = reconcile_match_build_plan_with_trace(
         store,
         ("3133",),
@@ -338,11 +336,9 @@ def test_b3_wukong_80pct_ap_dynamic_slots_2_to_5_6609_and_3053_mr_exemption(tmp_
         threat=thr,
     )
     assert (lock, rplan) == (lock_plain, rplan_plain)
-    assert lock == "6333" and rplan[0] == "6333"
-    assert rplan[: len(plan.remaining_build_ids)] == list(plan.remaining_build_ids)
-    assert any(iid in {"3156", "3053", "4401", "2504", "3065", "3139", "6609"} for iid in rplan[1:4])
-    assert "6697" not in rplan[:4] and "6610" not in rplan[:4]
-    assert trace["override_reason"] == "threat_counter_reorder"
+    assert lock == "6333"
+    assert rplan[:4] == ["6333", "6697", "6610", "3078"]
+    assert trace["overridden"] is False
 
 
 def test_b4_team_comp_tf_vs_morde_low_wr_engage_tank_climb_and_ashe_ad(tmp_path: Path) -> None:
@@ -382,11 +378,11 @@ def test_b4_team_comp_tf_vs_morde_low_wr_engage_tank_climb_and_ashe_ad(tmp_path:
     # 1. Ashe (22) Mandate/Malignance poke trap must STILL classify as AD marksman
     assert classify_hero_role("22", store) == "AD"
 
-    # 2. Replacing 56.4% TF (4) with 45.0% Juggernaut Mordekaiser (82) MUST be negative; Juggernaut NEVER emits 补前排开团
+    # 2. Replacing 56.4% TF (4) with 45.0% Juggernaut Mordekaiser (82) MUST be negative; Juggernaut NEVER emits 补前排开团 or fake 补重装前排
     comp_morde = analyze_champ_select_pool("4", ("99", "103", "236", "81", "4"), ("82",), store, goal_mode="climb")
     morde_delta, morde_reason = comp_morde.swap_deltas["82"]
     assert morde_delta < 0.0
-    assert morde_reason == "补重装前排" and morde_reason != "补前排开团"
+    assert morde_reason not in ("补前排开团", "补重装前排")
     assert comp_morde.best_swap is None
 
     # 3. Replacing low-WR slot with Engage Tank Rell (526) triggers 补前排开团

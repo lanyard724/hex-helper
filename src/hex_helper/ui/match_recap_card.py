@@ -70,6 +70,10 @@ from hex_helper.ui.recap_palette import (
     mono_font,
     sans_font,
 )
+from hex_helper.ui.recap_templates_collector import (
+    COLLECTOR_TEMPLATE_IDS,
+    COLLECTOR_TEMPLATE_PAINTERS,
+)
 from hex_helper.ui.recap_templates_new import NEW_TEMPLATE_PAINTERS
 from hex_helper.ui.theme import ASSETS_DIR
 
@@ -152,6 +156,70 @@ class RecapTemplateSpec:
 RECAP_TEMPLATE_ORDER: tuple[str, ...] = _CFG_RECAP_TEMPLATES
 
 RECAP_TEMPLATES: dict[str, RecapTemplateSpec] = {
+    "c01_artbook_spread": RecapTemplateSpec(
+        id="c01_artbook_spread",
+        short_label="C1 画册横版",
+        display_name="高定画册横版对页",
+        subtitle="1160×640 骨白宣纸基底 · 黑绯双色破框评级桥",
+        logical_width=1160,
+        logical_height=640,
+    ),
+    "f01_museum_ticket": RecapTemplateSpec(
+        id="f01_museum_ticket",
+        short_label="F1 馆藏票根",
+        display_name="美术馆藏三段票根横版",
+        subtitle="1160×640 左黑撕票存根 · 中轴立柱配 3×2 神装展签",
+        logical_width=1160,
+        logical_height=640,
+    ),
+    "g01_aurora_sleeve": RecapTemplateSpec(
+        id="g01_aurora_sleeve",
+        short_label="G1 极光唱片",
+        display_name="白框极光唱片封套横版",
+        subtitle="1160×640 珠光白框极光细带 · 曲目式海克斯与神装清单",
+        logical_width=1160,
+        logical_height=640,
+    ),
+    "a01_editorial_stamp": RecapTemplateSpec(
+        id="a01_editorial_stamp",
+        short_label="A1 潮刊破框",
+        display_name="潮刊纸墨破框横版",
+        subtitle="1160×640 暖白印刷纸纹 · 朱红评级印章跨图缝对齐",
+        logical_width=1160,
+        logical_height=640,
+    ),
+    "c02_artbook_cover": RecapTemplateSpec(
+        id="c02_artbook_cover",
+        short_label="C2 画册竖版",
+        display_name="9:16 高定画册竖版封面",
+        subtitle="675×1200 全出血半身封面 · 黑绯跨缝评级桥",
+        logical_width=675,
+        logical_height=1200,
+    ),
+    "f02_museum_ticket_v": RecapTemplateSpec(
+        id="f02_museum_ticket_v",
+        short_label="F2 馆藏竖票",
+        display_name="9:16 美术馆藏票根竖版",
+        subtitle="675×1200 展览浮签标题桥 · 底部实体虚线撕票存根",
+        logical_width=675,
+        logical_height=1200,
+    ),
+    "g02_aurora_sleeve_v": RecapTemplateSpec(
+        id="g02_aurora_sleeve_v",
+        short_label="G2 极光竖版",
+        display_name="9:16 白框极光唱片竖版封套",
+        subtitle="675×1200 极光描边暗墨评级章 · 歌单式神装目录",
+        logical_width=675,
+        logical_height=1200,
+    ),
+    "a02_editorial_stamp_v": RecapTemplateSpec(
+        id="a02_editorial_stamp_v",
+        short_label="A2 潮刊竖版",
+        display_name="9:16 潮刊纸墨破框竖版封面",
+        subtitle="675×1200 碳黑跨缝标题带 · 朱红评级印章",
+        logical_width=675,
+        logical_height=1200,
+    ),
     "l02_endfield_slash": RecapTemplateSpec(
         id="l02_endfield_slash",
         short_label="L02 斜切档案",
@@ -237,6 +305,54 @@ RECAP_TEMPLATES: dict[str, RecapTemplateSpec] = {
 DEFAULT_RECAP_TEMPLATE: str = _CFG_DEFAULT_RECAP_TEMPLATE
 
 _TEMPLATE_ALIASES: dict[str, str] = {
+    "c01": "c01_artbook_spread",
+    "c1": "c01_artbook_spread",
+    "c01_artbook_spread": "c01_artbook_spread",
+    "artbook_spread": "c01_artbook_spread",
+    "style_c": "c01_artbook_spread",
+    "11": "c01_artbook_spread",
+    "f01": "f01_museum_ticket",
+    "f1": "f01_museum_ticket",
+    "f01_museum_ticket": "f01_museum_ticket",
+    "museum_ticket": "f01_museum_ticket",
+    "style_f": "f01_museum_ticket",
+    "12": "f01_museum_ticket",
+    "g01": "g01_aurora_sleeve",
+    "g1": "g01_aurora_sleeve",
+    "g01_aurora_sleeve": "g01_aurora_sleeve",
+    "aurora_sleeve": "g01_aurora_sleeve",
+    "style_g": "g01_aurora_sleeve",
+    "13": "g01_aurora_sleeve",
+    "a01": "a01_editorial_stamp",
+    "a1": "a01_editorial_stamp",
+    "a01_editorial_stamp": "a01_editorial_stamp",
+    "editorial_stamp": "a01_editorial_stamp",
+    "style_a": "a01_editorial_stamp",
+    "14": "a01_editorial_stamp",
+    "c02": "c02_artbook_cover",
+    "c2": "c02_artbook_cover",
+    "c02_artbook_cover": "c02_artbook_cover",
+    "artbook_cover": "c02_artbook_cover",
+    "style_c2": "c02_artbook_cover",
+    "15": "c02_artbook_cover",
+    "f02": "f02_museum_ticket_v",
+    "f2": "f02_museum_ticket_v",
+    "f02_museum_ticket_v": "f02_museum_ticket_v",
+    "museum_ticket_v": "f02_museum_ticket_v",
+    "style_f2": "f02_museum_ticket_v",
+    "16": "f02_museum_ticket_v",
+    "g02": "g02_aurora_sleeve_v",
+    "g2": "g02_aurora_sleeve_v",
+    "g02_aurora_sleeve_v": "g02_aurora_sleeve_v",
+    "aurora_sleeve_v": "g02_aurora_sleeve_v",
+    "style_g2": "g02_aurora_sleeve_v",
+    "17": "g02_aurora_sleeve_v",
+    "a02": "a02_editorial_stamp_v",
+    "a2": "a02_editorial_stamp_v",
+    "a02_editorial_stamp_v": "a02_editorial_stamp_v",
+    "editorial_stamp_v": "a02_editorial_stamp_v",
+    "style_a2": "a02_editorial_stamp_v",
+    "18": "a02_editorial_stamp_v",
     "l02": "l02_endfield_slash",
     "l02_endfield_slash": "l02_endfield_slash",
     "05": "l02_endfield_slash",
@@ -1088,7 +1204,7 @@ def _render_endfield_split(
             p.drawText(QRectF(rx, tel_hdr_y, rw, 15.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "COMBAT DATA // 战绩全景")
             _draw_combat_panel_cells(p, QRectF(rx, tel_top_y, rw, tel_h), combat)
 
-    patch_txt = (data.dataset_patch or "26.23").strip()
+    patch_txt = (data.dataset_patch or "26.24").strip()
     p.setPen(QPen(QColor(200, 170, 110, 65), 1.0))
     p.drawLine(QPointF(rx, 456.0), QPointF(rx + rw, 456.0))
     p.setFont(mono_font(9, bold=False, letter_spacing=0.9))
@@ -1326,7 +1442,7 @@ def _render_cinematic_banner(
 
     # Bottom Footer: Left Player ID pill + Right/Center Engine Tag
     pid_txt = vis.effective_player_name(data.player_name)
-    patch_txt = (data.dataset_patch or "26.23").strip()
+    patch_txt = (data.dataset_patch or "26.24").strip()
     if pid_txt:
         _draw_player_id_pill(p, pad, 471.0, pid_txt, max_w=280.0, font_px=11, dot_col=stat_accent)
         p.setFont(mono_font(9, bold=False, letter_spacing=1.1))
@@ -1472,7 +1588,7 @@ def _render_diagonal_hologram(
         p.drawText(QRectF(650.0, 56.0, 146.0, 18.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, sub_stamp)
 
     # Vertical technical serial on far-right edge
-    patch_txt = (data.dataset_patch or "26.23").strip()
+    patch_txt = (data.dataset_patch or "26.24").strip()
     if vis.show_match_meta:
         serial_tail = f"SKIN-{data.skin_id}" if int(data.skin_id or 0) > 0 else f"HERO-{(data.hero_id or '0').upper()}"
         p.save()
@@ -1961,7 +2077,7 @@ def _render_editorial_glass(
 
     # Bottom baseline: Player ID pill (left) + Data engine tag
     pid_txt = vis.effective_player_name(data.player_name)
-    patch_txt = (data.dataset_patch or "26.23").strip()
+    patch_txt = (data.dataset_patch or "26.24").strip()
     if pid_txt:
         _draw_player_id_pill(p, pad, 451.0, pid_txt, max_w=270.0, font_px=11, dot_col=stat_accent)
         p.setFont(mono_font(9, bold=False, letter_spacing=1.1))
@@ -1982,7 +2098,7 @@ def _render_editorial_glass(
 
 
 # ---------------------------------------------------------------------------
-# Unified 10-Template Registry & Supersampled Public Render Entrypoints
+# Unified 18-Template Registry & Supersampled Public Render Entrypoints
 # ---------------------------------------------------------------------------
 
 
@@ -1990,12 +2106,38 @@ _TEMPLATE_PAINTERS: dict[
     str,
     Callable[[QPainter, MatchRecapData, RecapVisibilityOptions, float], None],
 ] = {
+    **COLLECTOR_TEMPLATE_PAINTERS,
     **NEW_TEMPLATE_PAINTERS,
     "endfield_split": _render_endfield_split,
     "cinematic_banner": _render_cinematic_banner,
     "diagonal_hologram": _render_diagonal_hologram,
     "editorial_glass": _render_editorial_glass,
 }
+
+
+from hex_helper.ui.recap_percentile_badge import stamp_recap_percentile_badge
+
+
+def _stamp_percentile_for_recap(
+    img: QImage,
+    data: MatchRecapData,
+    spec: Any,
+    vis: RecapVisibilityOptions,
+    base_w: float,
+    base_h: float,
+) -> QImage:
+    dur_min = max(1.0, float(data.duration_s or 0) / 60.0) if int(data.duration_s or 0) >= 60 else 0.0
+    return stamp_recap_percentile_badge(
+        img,
+        hero_id=str(data.hero_id or ""),
+        dpm=(float(data.damage_dealt or 0) / dur_min) if dur_min > 0.0 else 0.0,
+        dtpm=(float(data.damage_taken or 0) / dur_min) if dur_min > 0.0 else 0.0,
+        hspm=(float(data.heal_and_shield or 0) / dur_min) if dur_min > 0.0 else 0.0,
+        template_id=spec.id,
+        enabled=bool(getattr(vis, "show_percentile_badge", True)),
+        logical_width=base_w,
+        logical_height=base_h,
+    )
 
 
 def render_match_recap_image(
@@ -2032,7 +2174,7 @@ def render_match_recap_image(
         # Qt scales QPainter automatically by img.devicePixelRatio(); render directly in logical coords.
         painter_fn(p, data, vis, float(eff_scale))
         p.end()
-        return img
+        return _stamp_percentile_for_recap(img, data, spec, vis, base_w, base_h)
 
     w = max(320, int(width)) if width is not None else spec.logical_width
     h = max(220, int(height)) if height is not None else spec.logical_height
@@ -2054,7 +2196,7 @@ def render_match_recap_image(
 
     painter_fn(p, data, vis, max(1.0, scale))
     p.end()
-    return img
+    return _stamp_percentile_for_recap(img, data, spec, vis, base_w, base_h)
 
 
 def copy_recap_to_clipboard(

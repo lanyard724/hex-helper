@@ -198,6 +198,20 @@ def test_post_reroll_velocity_aware_pick_and_stat_anvil_block():
     assert eff.newly_selected_augment == ""
     assert sm.selected_augments == []
 
+    # Normal 3-card augment offer containing 1403 (属性叠属性！) must NOT be blocked and must commit cleanly
+    normal_with_1403 = (
+        _make_card(0, "2091", "无尽大杀四方"),
+        _make_card(1, "1403", "属性叠属性！"),
+        _make_card(2, "2096", "小小的额外帮助"),
+    )
+    eff_open = sm.on_picker_result(PickerDetectionResult(True, True, False, normal_with_1403), clicked_slot=None, now_mono=30.0)
+    assert sm.state == GameState.AUGMENT_PICKING
+    assert eff_open.coach_trigger == "augment_picking"
+    sm.on_picker_result(PickerDetectionResult(False, False, False, ()), clicked_slot=1, now_mono=31.0)
+    eff_pick_1403 = sm.on_picker_result(PickerDetectionResult(False, False, False, ()), clicked_slot=1, now_mono=31.35)
+    assert eff_pick_1403.newly_selected_augment == "1403"
+    assert sm.selected_augments == ["1403"]
+
 
 def test_correcting_misrecognized_transformative_augment_rolls_back_build_plan_immediately():
     """If 3059 (没法力，没问题) was mis-recorded and locked a mana build (3003 大天使), correcting to
@@ -301,7 +315,7 @@ def test_correcting_misrecognized_transformative_augment_rolls_back_build_plan_i
 
         store._augments["3059"] = AugmentInfo("3059", "没法力，没问题", "silver")
         store._augments["1028"] = AugmentInfo("1028", "侵蚀", "silver")
-        store._augments["2045"] = AugmentInfo("2045", "珠光护手", "prismatic")
+        store._augments["3163"] = AugmentInfo("3163", "迷人蝴蝶", "gold")
 
         class _DummyDrawer:
             def __init__(self) -> None:
@@ -345,7 +359,32 @@ def test_correcting_misrecognized_transformative_augment_rolls_back_build_plan_i
         assert ctrl._latest_advice is None
         assert ctrl.sm.locked_next_item == ""
 
-        # If player STILL owns another transformative augment (2045 珠光护手), rollback keeps THAT label only
-        sm.selected_augments = ["2045", "1028"]
+        # If player STILL owns another transformative augment (3163 迷人蝴蝶), rollback keeps THAT label only
+        sm.selected_augments = ["3163", "1028"]
         ctrl._rollback_plan_and_advice_for_augment_correction()
-        assert ctrl.sm.plan_overhaul_reason == "海克斯变阵：珠光护手"
+        assert ctrl.sm.plan_overhaul_reason == "海克斯变阵：迷人蝴蝶"
+
+
+def test_manual_hero_override_persists_within_match_and_resets_on_new_match() -> None:
+    sm = HexStateMachine()
+    me = PlayerLiveInfo("me#1", "拉克丝", "Lux", "ORDER", False, 6, 1, 1, 2, ("3089",))
+    e1 = PlayerLiveInfo("e1#1", "亚托克斯", "Aatrox", "CHAOS", False, 6, 1, 1, 1, ())
+    snap = LiveMatchSnapshot(120.0, me, (me,), (e1,), 1500.0)
+
+    sm.on_live_snapshot(snap, "99", now_mono=10.0)
+    sm.manual_hero_override = "222"
+
+    # Subsequent live polls inside the same match MUST preserve manual_hero_override
+    sm.on_live_snapshot(snap, "99", now_mono=11.0)
+    sm.on_live_snapshot(snap, "99", now_mono=12.0)
+    assert sm.current_hero_id == "99"
+    assert sm.manual_hero_override == "222"
+
+    # Leaving match (snap=None) or explicit reset_match clears manual_hero_override
+    sm.on_live_snapshot(None, None, now_mono=20.0)
+    assert sm.manual_hero_override is None
+
+    sm.on_live_snapshot(snap, "99", now_mono=30.0)
+    sm.manual_hero_override = "412"
+    sm.reset_match()
+    assert sm.manual_hero_override is None

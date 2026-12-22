@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import hashlib
 import math
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from hex_helper.aram_elo.timeline_items import (
     CompletedItemCatalog,
@@ -171,6 +171,9 @@ class FlywheelPlayerRecord:
     assists: int = 0
     damage_to_champions: int = 0
     gold_earned: int = 0
+    damage_taken: int = 0
+    ally_heal_shield: int = 0
+    cc_time_s: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -186,6 +189,9 @@ class FlywheelPlayerRecord:
             "assists": int(self.assists),
             "damage_to_champions": int(self.damage_to_champions),
             "gold_earned": int(self.gold_earned),
+            "damage_taken": max(0, int(self.damage_taken)),
+            "ally_heal_shield": max(0, int(self.ally_heal_shield)),
+            "cc_time_s": max(0, int(self.cc_time_s)),
         }
 
     @classmethod
@@ -203,6 +209,9 @@ class FlywheelPlayerRecord:
             assists=max(0, _safe_int(data.get("assists"), 0)),
             damage_to_champions=max(0, _safe_int(data.get("damage_to_champions"), 0)),
             gold_earned=max(0, _safe_int(data.get("gold_earned"), 0)),
+            damage_taken=max(0, _safe_int(data.get("damage_taken"), 0)),
+            ally_heal_shield=max(0, _safe_int(data.get("ally_heal_shield"), 0)),
+            cc_time_s=max(0, _safe_int(data.get("cc_time_s"), 0)),
         )
 
 
@@ -216,6 +225,7 @@ class LobbyPlayerPrior:
     aram_games: int = 0
     kda: float = 0.0
     hidden_history: bool = False
+    premade_size: int = 1
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "puuid_hash", str(self.puuid_hash or "").strip().lower())
@@ -224,6 +234,7 @@ class LobbyPlayerPrior:
         object.__setattr__(self, "aram_games", _clamp_int(self.aram_games, 0, 100))
         object.__setattr__(self, "kda", _clamp_float(self.kda, 0.0, 100.0))
         object.__setattr__(self, "hidden_history", bool(self.hidden_history))
+        object.__setattr__(self, "premade_size", _clamp_int(self.premade_size, 1, 5))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,6 +244,7 @@ class LobbyPlayerPrior:
             "aram_games": int(self.aram_games),
             "kda": float(self.kda),
             "hidden_history": bool(self.hidden_history),
+            "premade_size": int(self.premade_size),
         }
 
     @classmethod
@@ -244,6 +256,7 @@ class LobbyPlayerPrior:
             aram_games=_clamp_int(data.get("aram_games"), 0, 100),
             kda=_clamp_float(data.get("kda"), 0.0, 100.0),
             hidden_history=bool(data.get("hidden_history", False)),
+            premade_size=_clamp_int(data.get("premade_size", 1), 1, 5),
         )
 
 
@@ -361,6 +374,15 @@ def build_lobby_prior_from_scout(
 
     seen_hashes: set[str] = set()
     per_player_priors: list[LobbyPlayerPrior] = []
+    group_counts: dict[tuple[int, str], int] = {}
+    for card in cards:
+        if card is None:
+            continue
+        team_str = str(getattr(card, "team", "") or "").strip().upper()
+        team_id = 200 if team_str == "CHAOS" else 100
+        grp = str(getattr(card, "premade_group", "") or "").strip()
+        if grp:
+            group_counts[(team_id, grp)] = group_counts.get((team_id, grp), 0) + 1
 
     for card in cards:
         if card is None:
@@ -406,6 +428,8 @@ def build_lobby_prior_from_scout(
             puuid_hash = hash_puuid(raw_puuid, salt=salt)
             if puuid_hash not in seen_hashes and len(per_player_priors) < 10:
                 seen_hashes.add(puuid_hash)
+                grp = str(getattr(card, "premade_group", "") or "").strip()
+                premade_size = _clamp_int(group_counts.get((team_id, grp), 1), 1, 5) if grp else 1
                 per_player_priors.append(
                     LobbyPlayerPrior(
                         puuid_hash=puuid_hash,
@@ -414,6 +438,7 @@ def build_lobby_prior_from_scout(
                         aram_games=aram_games,
                         kda=kda,
                         hidden_history=hidden_history,
+                        premade_size=premade_size,
                     )
                 )
 
@@ -636,6 +661,7 @@ def extract_flywheel_match_from_lcu(
     platform_id: str = "",
     dataset_mode: str = "normal",
     lobby_prior: LobbyPriorSummary | None = None,
+    live_slot_fallback: Mapping[tuple[int, str], Sequence[str]] | None = None,
 ) -> tuple[FlywheelMatchRecord | None, str]:
     """Convert raw read-only LCU /games/{id} + /game-timelines/{id} payloads into a validated Zero-PII record.
 
@@ -679,8 +705,9 @@ def extract_flywheel_match_from_lcu(
         if pid > 0 and raw_puuid:
             pid_to_raw_puuid[pid] = raw_puuid
 
+    cat = catalog or CompletedItemCatalog.default()
     # Optional timeline Slot 1/2/3 reconstruction (strictly empty tuple when timeline unavailable)
-    slot_seqs = reconstruct_slot_sequences_from_timeline(timeline, catalog=catalog) if timeline else {}
+    slot_seqs = reconstruct_slot_sequences_from_timeline(timeline, catalog=cat) if timeline else {}
     eog_aug_fallback = _index_eog_fallback_augments(eog_snapshot)
 
     # Team-level win fallback from `teams` array
@@ -727,6 +754,29 @@ def extract_flywheel_match_from_lcu(
 
         seq = slot_seqs.get(pid)
         slot_items = seq.slot1_2_3_items if seq is not None else ()
+        if not slot_items and isinstance(live_slot_fallback, Mapping) and champ_id > 0:
+            fb_raw = live_slot_fallback.get((team_id, str(champ_id)))
+            if fb_raw:
+                cleaned_fb: list[str] = []
+                for iid in fb_raw:
+                    cid = canonicalize_item_id(iid)
+                    if cid and cid not in cleaned_fb and cat.is_completed_legendary(cid):
+                        cleaned_fb.append(cid)
+                    if len(cleaned_fb) >= 3:
+                        break
+                slot_items = tuple(cleaned_fb)
+
+        heals_on_allies = max(
+            0,
+            _safe_int(stats.get("totalHealsOnTeammates", stats.get("TOTAL_HEALS_ON_TEAMMATES")), 0),
+        )
+        shields_on_allies = max(
+            0,
+            _safe_int(
+                stats.get("totalDamageShieldedOnTeammates", stats.get("TOTAL_DAMAGE_SHIELDED_ON_TEAMMATES")),
+                0,
+            ),
+        )
 
         players.append(
             FlywheelPlayerRecord(
@@ -748,6 +798,15 @@ def extract_flywheel_match_from_lcu(
                     ),
                 ),
                 gold_earned=max(0, _safe_int(stats.get("goldEarned", stats.get("GOLD_EARNED")), 0)),
+                damage_taken=max(
+                    0,
+                    _safe_int(stats.get("totalDamageTaken", stats.get("TOTAL_DAMAGE_TAKEN")), 0),
+                ),
+                ally_heal_shield=heals_on_allies + shields_on_allies,
+                cc_time_s=max(
+                    0,
+                    _safe_int(stats.get("timeCCingOthers", stats.get("TIME_CCING_OTHERS")), 0),
+                ),
             )
         )
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QWidget
 
 from hex_helper.bridge.protocol import CoachAdviceItem, CoachAdvicePayload
-from hex_helper.data.provider import ItemStaticInfo
+from hex_helper.data.provider import HeroStat, ItemStaticInfo
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
@@ -314,7 +315,7 @@ def test_full_build_swap_sell_id_deterministic_gold_math(tmp_path: Path, monkeyp
         app.processEvents()
         assert "卖【斯塔缇克电刃】→换【死亡之舞】" in drawer.buy_now_lbl.text()
         assert "可直换" in drawer.buy_now_lbl.text()
-        assert "可直买 1200G" in drawer.next_cost_badge.text()
+        assert "合成 1200G" in drawer.next_cost_badge.text()
     finally:
         drawer.close()
         app.processEvents()
@@ -357,12 +358,32 @@ def test_stale_ai_90s_auto_yields_to_local_urgent_gw_counter(tmp_path: Path, mon
         assert "卢登的伙伴" in drawer.next_item_title_lbl.text()
         assert drawer.next_source_lbl.text() == "参谋"
 
-        # Simulate >=90s stale AI -> auto-yields to local urgent GW counter (3165)
+        # Simulate >=90s stale AI at 0 completed items -> MUST NOT auto-yield slot 1 to complete GW (3165)
         drawer._advice_received_mono = time.monotonic() - 95.0
         drawer.refresh_match_view(store, "103", [], (), 2900.0, None, [gw_rec], next_plan=gw_plan)
         app.processEvents()
-        assert "莫雷洛秘典" in drawer.next_item_title_lbl.text()
-        assert drawer.next_source_lbl.text() == "本地"
+        assert "卢登的伙伴" in drawer.next_item_title_lbl.text()
+        assert drawer.next_source_lbl.text() == "参谋"
+
+        # Simulate >=90s stale AI with 1 completed item -> preserves primary (卢登的伙伴) and surfaces local counter inside pivot_banner_lbl
+        drawer._advice_received_mono = time.monotonic() - 95.0
+        drawer.refresh_match_view(store, "103", [], ("3089",), 2900.0, None, [gw_rec], next_plan=gw_plan)
+        app.processEvents()
+        assert "卢登的伙伴" in drawer.next_item_title_lbl.text()
+        assert drawer.next_source_lbl.text() == "参谋"
+        assert not drawer.pivot_banner_lbl.isHidden()
+        assert "莫雷洛秘典" in drawer.pivot_banner_lbl.text()
+        assert "更换建议" in drawer.pivot_banner_lbl.text()
+
+        # Under suppress override, keep primary AND hide pivot_banner_lbl GW suggestion
+        drawer.set_gw_override_mode("suppress")
+        drawer._advice_received_mono = time.monotonic() - 95.0
+        drawer.refresh_match_view(store, "103", [], ("3089",), 2900.0, None, [gw_rec], next_plan=gw_plan)
+        app.processEvents()
+        assert "卢登的伙伴" in drawer.next_item_title_lbl.text()
+        assert drawer.next_source_lbl.text() == "参谋"
+        assert drawer.pivot_banner_lbl.isHidden()
+        drawer.set_gw_override_mode("auto")
 
         # If AI primary already provides GW (3033 凡性的提醒), do NOT yield
         drawer.set_coach_advice(
@@ -532,4 +553,163 @@ def test_augment_overlay_ai_override_badges_and_reroll_tip_styling() -> None:
         assert "#FF5A1F" not in styles.upper()
     finally:
         ov.close()
+        app.processEvents()
+
+
+def test_overlay_short_reason_render_sig_and_elision() -> None:
+    app = _qt_app()
+    s1 = AugmentScore("3116", "将他们放倒倒倒", "gold", "S", 0.562, 0.521, 0.041, 4200, False, percentile=88.0)
+    base_item = AugmentBadgeRenderItem(
+        slot_index=0,
+        score=s1,
+        screen_box=(360, 420, 620, 460),
+        is_best=True,
+        short_reason="普攻技能叠层魔伤回血",
+    )
+    ov = AugmentBadgesOverlay()
+    try:
+        ov.render_cards([base_item], screen_rect=(0, 0, 1920, 1080))
+        app.processEvents()
+        ids_before = [id(b) for b in ov._badges]
+        footers = ov.findChildren(QLabel, "ShortReasonFooter")
+        assert len(footers) == 1
+        assert footers[0].toolTip() == "普攻技能叠层魔伤回血"
+        assert footers[0].wordWrap() is False
+
+        # Identical short_reason hits render_sig cache
+        ov.render_cards([base_item], screen_rect=(0, 0, 1920, 1080))
+        assert [id(b) for b in ov._badges] == ids_before
+
+        # Changed short_reason invalidates render_sig
+        changed_item = AugmentBadgeRenderItem(
+            slot_index=0,
+            score=s1,
+            screen_box=(360, 420, 620, 460),
+            is_best=True,
+            short_reason="耗蓝获1.5s自保护盾并在破50%血时击退",
+        )
+        ov.render_cards([changed_item], screen_rect=(0, 0, 1920, 1080))
+        app.processEvents()
+        assert [id(b) for b in ov._badges] != ids_before
+
+        # Multi-width non-overflow & single-line guarantee (258 / 208 / 176)
+        for width in (258, 208, 176):
+            card = _SingleBadgeCard(changed_item, animate_sheen=False, card_width=width)
+            card.setParent(ov)
+            card.ensurePolished()
+            card.adjustSize()
+            if card.layout() is not None:
+                card.layout().activate()
+            assert card.minimumSizeHint().width() <= width
+            lbl = card.findChild(QLabel, "ShortReasonFooter")
+            assert lbl is not None
+            assert lbl.wordWrap() is False
+            assert lbl.toolTip() == changed_item.short_reason
+            assert lbl.minimumSizeHint().width() <= width
+            card.setParent(None)
+            card.deleteLater()
+
+        # Higher-priority shift_reason suppresses short_reason footer
+        u_shift = UnifiedAugmentDecision(
+            slot_index=1,
+            base_score=s1,
+            base_hex_score=80.0,
+            combo_shift=2.0,
+            pair_shift=0.0,
+            final_hex_score=82.0,
+            effective_delta=0.041,
+            shift_kind="synergy",
+            shift_label="连携",
+            shift_reason="已带物理装强联",
+        )
+        prioritized = AugmentBadgeRenderItem(
+            slot_index=1,
+            score=s1,
+            screen_box=(640, 420, 900, 460),
+            unified=u_shift,
+            short_reason="不应覆盖高优理由",
+        )
+        card_hi = _SingleBadgeCard(prioritized, animate_sheen=False, card_width=208)
+        assert card_hi.findChild(QLabel, "ShortReasonFooter") is None
+        card_hi.deleteLater()
+    finally:
+        ov.close()
+        app.processEvents()
+
+
+def test_edge_drawer_degraded_hint_collapse_guard_and_top_grip_clear(tmp_path: Path, monkeypatch) -> None:
+    app = _qt_app()
+    _patch_screen(monkeypatch)
+    rescan_calls: list[bool] = []
+    drawer = EdgeBuildDrawer(on_plan_b_rescan=lambda: rescan_calls.append(True))
+    try:
+        drawer.set_expanded(True)
+        drawer.show()
+        drawer.set_degraded_2999_mode(True, synced_items=[("3089", "灭世者的死亡之帽")], status_hint="已同步 1 件装备")
+        app.processEvents()
+
+        assert drawer.degraded_hint_lbl.isVisible() is True
+        assert "已同步 1 件装备" in drawer.degraded_hint_lbl.text()
+
+        drawer._handle_plan_b_rescan()
+        app.processEvents()
+        assert len(rescan_calls) == 1
+        assert "正在扫描底部装备与海克斯" in drawer.degraded_hint_lbl.text()
+        assert drawer.degraded_hint_lbl.isVisible() is True
+
+        drawer.set_degraded_2999_mode(True, status_hint="扫描完成：已同步 2 件装备 / 1 个海克斯")
+        assert "扫描完成" in drawer.degraded_hint_lbl.text()
+
+        # Top edge resize strip must NOT overlap collapse_btn across compact/default widths
+        for panel_w in (296, 360):
+            drawer._expanded_w = panel_w
+            drawer._has_custom_w = True
+            drawer._reposition_right_edge()
+            app.processEvents()
+            edge_rect = drawer._edge_t.geometry()
+            btn_tl = drawer.collapse_btn.mapTo(drawer.panel, QPoint(0, 0))
+            btn_rect = QRect(btn_tl, drawer.collapse_btn.size())
+            assert not edge_rect.intersects(btn_rect)
+
+        assert drawer.recently_collapsed_by_user(15.0) is False
+        drawer._user_collapse()
+        app.processEvents()
+        assert drawer._expanded is False
+        assert drawer.recently_collapsed_by_user(15.0) is True
+
+        drawer._user_expand()
+        assert drawer.recently_collapsed_by_user(15.0) is False
+    finally:
+        drawer.close()
+        app.processEvents()
+
+
+def test_edge_drawer_hero_combo_auto_follow_and_reset(tmp_path: Path, monkeypatch) -> None:
+    app = _qt_app()
+    _patch_screen(monkeypatch)
+    store = _make_store(tmp_path)
+    store._heroes["99"] = HeroStat("99", "拉克丝", "光辉女郎", 10000, 5200, 0.52, 0.05, 1)
+    store._heroes["555"] = HeroStat("555", "派克", "血港鬼影", 8000, 3900, 0.4875, 0.04, 5)
+    hero_calls: list[str] = []
+    drawer = EdgeBuildDrawer(on_manual_hero=hero_calls.append)
+    try:
+        drawer.populate_catalogs(store, [])
+        assert drawer.hero_combo.count() >= 2
+        assert drawer.hero_combo.itemData(0) == "__auto__"
+        assert "自动跟随" in drawer.hero_combo.itemText(0)
+        assert drawer.hero_combo.currentIndex() == 0
+
+        drawer._handle_manual_hero(1)
+        assert len(hero_calls) == 1 and hero_calls[-1]
+
+        drawer._handle_manual_hero(0)
+        assert hero_calls[-1] == ""
+
+        drawer.hero_combo.setCurrentIndex(1)
+        calls_before_reset = len(hero_calls)
+        drawer.reset_manual_hero_selection()
+        assert drawer.hero_combo.currentIndex() == 0
+        assert len(hero_calls) == calls_before_reset
+    finally:
+        drawer.close()
         app.processEvents()

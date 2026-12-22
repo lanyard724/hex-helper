@@ -373,7 +373,8 @@ def test_p2_2_fast60ms_cursor_dwell_does_not_cancel_ai_and_is_overwritten_by_cli
     # AI coach MUST NOT be cancelled during 60ms vanish!
     assert spies["cancel_picker"] == []
 
-    # While picker is still open and frozen conf < 0.75 (non-click), 600ms debounce still triggers AI
+    # While picker is still open and frozen conf < 0.75 (non-click), opt-in 600ms debounce still triggers AI
+    ctrl.cfg.auto_trigger_picker_coach = True
     ctrl._picker_closed_since = None
     monkeypatch.setattr(ctrl, "trigger_coach_request", lambda reason, **_kw: spies["trigger_reasons"].append(reason))
     ctrl._on_picker_coach_debounce_timeout()
@@ -433,7 +434,7 @@ def test_p2_2_cursor_dwell_below_non_click_threshold_schedules_icon_verify(
         now_mono=200.0,
         back_to_back=False,
     )
-    # Non-click threshold is 0.75, so 0.67 triggers delayed icon verification
+    # Non-click sources unconditionally trigger delayed HUD icon verification
     assert len(spies["icon_verify"]) == 1
     assert spies["icon_verify"][0]["committed_id"] == "1050"
 
@@ -524,8 +525,11 @@ def test_p2_5_three_lane_isolation_and_picker_build_lock_isolation(
     assert ctrl._latest_advice is None
     assert ctrl.sm.committed_plan == ["6655", "3089"]
     assert ctrl.sm.locked_next_item == "6655"
-    assert spies["pending_calls"][-1] is False
+    # Picker reply clears picker-lane pending without clobbering still-in-flight opening edge_drawer pending
+    assert ctrl._is_picker_coach_pending() is False
+    assert spies["pending_calls"][-1] is True
     assert len(spies["render_calls"]) >= 1
+    assert spies["render_calls"][-1]["coach_pending"] is False
     assert spies["render_calls"][-1]["coach_augment_tip"] == "选2号位灵巧"
 
     # Delayed game_start reply arrives LATER -> STILL accepted (not invalidated by picker)!

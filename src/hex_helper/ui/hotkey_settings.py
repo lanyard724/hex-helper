@@ -519,6 +519,7 @@ class HotkeySettingsDialog(QDialog):
         os_occupied: dict[str, str] | None = None,
         probe_available: Callable[[str], tuple[bool, str]] | None = None,
         on_suspend_hotkeys: Callable[[bool], None] | None = None,
+        safe_no_hotkey_mode: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -530,6 +531,7 @@ class HotkeySettingsDialog(QDialog):
         self._active_recording_field: str = ""
         self._pending_swap_ctx: tuple[str, str, str, str] | None = None  # (target_field, collided_field, new_key, old_target_key)
         self.result_hotkeys: HotkeyConfig | None = None
+        self.result_safe_no_hotkey_mode: bool = bool(safe_no_hotkey_mode)
 
         self.setWindowTitle("HexHelper · 游戏快捷键自定义")
         self.setWindowIcon(load_app_icon())
@@ -560,6 +562,17 @@ class HotkeySettingsDialog(QDialog):
         hdr_row.addStretch(1)
         hdr_row.addWidget(tip)
         root.addLayout(hdr_row)
+
+        from PySide6.QtWidgets import QCheckBox
+        self.safe_no_hotkey_chk = QCheckBox(
+            "国服安全免热键模式（零 RegisterHotKey 系统调用，改用悬浮轻按钮 / 顶栏 / 托盘操作）",
+            self,
+        )
+        self.safe_no_hotkey_chk.setChecked(bool(safe_no_hotkey_mode))
+        self.safe_no_hotkey_chk.setStyleSheet(
+            "QCheckBox { color: #0AC8B9; font-size: 11px; font-weight: bold; spacing: 6px; padding: 3px 2px; }"
+        )
+        root.addWidget(self.safe_no_hotkey_chk)
 
         # Inline Conflict & Game-Style Quick Resolution Banner (Swap / Overwrite / Undo)
         self.conflict_banner = QFrame(self)
@@ -769,7 +782,7 @@ class HotkeySettingsDialog(QDialog):
             self._draft[field_name] = canonical
             if collided is not None:
                 self._pending_swap_ctx = (field_name, collided, canonical, old_key)
-            elif self._probe_available is not None:
+            elif self._probe_available is not None and not self.safe_no_hotkey_chk.isChecked():
                 ok, occ_msg = self._probe_available(canonical)
                 if not ok and occ_msg:
                     self._os_occupied[field_name] = occ_msg
@@ -917,6 +930,7 @@ class HotkeySettingsDialog(QDialog):
             self._refresh_all_conflict_states()
             return
         self.result_hotkeys = dict_to_hotkey_config(self._draft)
+        self.result_safe_no_hotkey_mode = bool(self.safe_no_hotkey_chk.isChecked())
         self.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802

@@ -167,6 +167,7 @@ class AugmentComboOverlay(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -256,6 +257,15 @@ class AugmentComboOverlay(QWidget):
         self.collapse_btn.setMinimumWidth(38)
         self.collapse_btn.clicked.connect(self._user_collapse)
 
+        self.window_menu_btn = QPushButton("⋯")
+        self.window_menu_btn.setFixedSize(18, 18)
+        self.window_menu_btn.setToolTip("窗口选项与录屏显隐菜单")
+        self.window_menu_btn.setStyleSheet(
+            "QPushButton { padding: 0px; font-size: 13px; color: #C8AA6E; background: transparent; border: none; border-radius: 2px; }"
+            "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
+        )
+        self.window_menu_btn.clicked.connect(self._open_window_menu)
+
         self.close_btn = QPushButton("×")
         self.close_btn.setFixedSize(18, 18)
         self.close_btn.setToolTip("隐藏海克斯组合悬浮窗（F7 重开）")
@@ -269,6 +279,7 @@ class AugmentComboOverlay(QWidget):
         hdr.addWidget(self.profile_badge_lbl)
         hdr.addStretch(1)
         hdr.addWidget(self.collapse_btn)
+        hdr.addWidget(self.window_menu_btn)
         hdr.addWidget(self.close_btn)
         panel_lay.addLayout(hdr)
 
@@ -524,6 +535,12 @@ class AugmentComboOverlay(QWidget):
             f"font-size: {m.font_px(10)}px; font-weight: bold;"
         )
         close_sz = m.px(18, floor=16)
+        btn_r = m.px(2)
+        self.window_menu_btn.setFixedSize(close_sz, close_sz)
+        self.window_menu_btn.setStyleSheet(
+            f"QPushButton {{ padding: 0px; font-size: {m.font_px(13)}px; color: #C8AA6E; background: transparent; border: none; border-radius: {btn_r}px; }}"
+            "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
+        )
         self.close_btn.setFixedSize(close_sz, close_sz)
         self.close_btn.setStyleSheet(
             f"QPushButton {{ padding: 0px; font-size: {m.font_px(14)}px; color: #A09B8C; background: transparent; border: none; }}"
@@ -1197,6 +1214,35 @@ class AugmentComboOverlay(QWidget):
             int(geo.bottom() * dpr) + 6,
         )
 
+    def _open_window_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(HEXTECH_MENU_QSS)
+        a_toggle = QAction("收起成小条" if self._expanded else "展开联动面板", menu)
+        a_toggle.triggered.connect(self._user_toggle_expanded)
+        a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
+        a_reset_size.triggered.connect(self.reset_default_size)
+        a_reset = QAction("复位到屏幕左侧", menu)
+        a_reset.triggered.connect(self.reset_to_left_edge)
+        a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
+        a_rec.setCheckable(True)
+        a_rec.setChecked(self._allow_screen_recording)
+        a_rec.triggered.connect(self._handle_toggle_screen_recording)
+        a_hide = QAction("隐藏海克斯组合悬浮窗", menu)
+        a_hide.triggered.connect(self._close_by_user)
+        menu.addAction(a_toggle)
+        menu.addAction(a_reset_size)
+        menu.addAction(a_reset)
+        menu.addSeparator()
+        menu.addAction(a_rec)
+        menu.addSeparator()
+        menu.addAction(a_hide)
+        pos = (
+            self.window_menu_btn.mapToGlobal(QPoint(0, self.window_menu_btn.height()))
+            if self.window_menu_btn.isVisible()
+            else self.mapToGlobal(QPoint(0, 0))
+        )
+        menu.exec(pos)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             if self._resize_ctrl.is_resizing or (
@@ -1214,29 +1260,7 @@ class AugmentComboOverlay(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
-            menu = QMenu(self)
-            menu.setStyleSheet(HEXTECH_MENU_QSS)
-            a_toggle = QAction("收起成小条" if self._expanded else "展开联动面板", menu)
-            a_toggle.triggered.connect(self._user_toggle_expanded)
-            a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
-            a_reset_size.triggered.connect(self.reset_default_size)
-            a_reset = QAction("复位到屏幕左侧", menu)
-            a_reset.triggered.connect(self.reset_to_left_edge)
-            a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
-            a_rec.setCheckable(True)
-            a_rec.setChecked(self._allow_screen_recording)
-            a_rec.triggered.connect(self._handle_toggle_screen_recording)
-            a_hide = QAction("隐藏海克斯组合悬浮窗", menu)
-            a_hide.triggered.connect(self._close_by_user)
-            menu.addAction(a_toggle)
-            menu.addAction(a_reset_size)
-            menu.addAction(a_reset)
-            menu.addSeparator()
-            menu.addAction(a_rec)
-            menu.addSeparator()
-            menu.addAction(a_hide)
-            menu.exec(event.globalPosition().toPoint())
-            event.accept()
+            event.ignore()
             return
         super().mousePressEvent(event)
 
@@ -1314,15 +1338,25 @@ class AugmentComboOverlay(QWidget):
         super().mouseReleaseEvent(event)
 
     def _resolved_selected_count(self, plan: ComboPlan | None) -> int:
-        if self._selected_count is not None:
+        if self._selected_count is not None and (plan is None or plan is self._last_plan):
             return max(0, int(self._selected_count))
         if plan is None:
             return 0
+        plan_cnt = getattr(plan, "selected_count", None)
+        if plan_cnt is not None:
+            return max(0, int(plan_cnt))
+        if self._selected_count is not None:
+            return max(0, int(self._selected_count))
         return max(0, int(getattr(plan, "round_index", 1) or 1))
 
     def _is_plan_full(self, plan: ComboPlan | None) -> bool:
         if plan is None:
             return False
+        if self._selected_count is not None and plan is self._last_plan:
+            return self._selected_count >= 4
+        plan_cnt = getattr(plan, "selected_count", None)
+        if plan_cnt is not None:
+            return int(plan_cnt) >= 4
         if self._selected_count is not None:
             return self._selected_count >= 4
         return (not plan.recommended_targets) and int(getattr(plan, "round_index", 1) or 1) >= 4

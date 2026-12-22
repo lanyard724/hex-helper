@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import time
 from ctypes import wintypes
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QRect, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QScreen
@@ -40,6 +41,26 @@ _user32.IsIconic.argtypes = [wintypes.HWND]
 _user32.IsIconic.restype = wintypes.BOOL
 _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 _user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetWindow.restype = wintypes.HWND
+_user32.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+_user32.GetClassNameW.restype = ctypes.c_int
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, ctypes.c_wchar_p]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, ctypes.c_wchar_p]
+_kernel32.CreateEventW.restype = wintypes.HANDLE
+_kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, ctypes.c_wchar_p]
+_kernel32.OpenEventW.restype = wintypes.HANDLE
+_kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+_kernel32.SetEvent.restype = wintypes.BOOL
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
 
 _WIN32_HOTKEY_ERROR_DESCS: dict[int, str] = {
     1409: "already registered",
@@ -67,6 +88,10 @@ SW_SHOWNOACTIVATE = 4
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 HWND_TOPMOST = wintypes.HWND(-1)
+GW_HWNDPREV = 3
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -327,12 +352,17 @@ def show_no_activate(
             exclude_from_capture=exclude_from_capture,
         )
         return
-    apply_overlay_styles(widget, click_through=click_through, force=False)
-    widget.show()
     apply_overlay_styles(
         widget,
         click_through=click_through,
         force=True,
+        exclude_from_capture=exclude_from_capture,
+    )
+    widget.show()
+    apply_overlay_styles(
+        widget,
+        click_through=click_through,
+        force=False,
         exclude_from_capture=exclude_from_capture,
     )
 
@@ -347,8 +377,11 @@ def set_allow_keyboard_focus(widget: QWidget, allow: bool) -> bool:
         return False
     if not hwnd:
         return False
+    wh = widget.windowHandle()
     if allow:
         try:
+            if wh is not None:
+                wh.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, False)
             current = get_ex_style(hwnd)
             desired = (current & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
             _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, desired)
@@ -367,6 +400,8 @@ def set_allow_keyboard_focus(widget: QWidget, allow: bool) -> bool:
         except Exception as exc:
             logger.debug("set_allow_keyboard_focus(True) failed: %s", exc)
             return False
+    if wh is not None:
+        wh.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
     apply_overlay_styles(widget, click_through=False, force=True)
     return True
 
@@ -385,6 +420,347 @@ def restore_foreground_window(hwnd: int | None) -> bool:
     except Exception as exc:
         logger.debug("restore_foreground_window failed: %s", exc)
         return False
+
+
+def get_foreground_window_hwnd() -> int:
+    """Return current Win32 foreground HWND (0 on error)."""
+    try:
+        return int(_user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def describe_window_class(hwnd: int | None) -> str:
+    """Return Win32 window class name without touching private window titles (zero PII)."""
+    try:
+        target = int(hwnd or 0)
+        if target <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(128)
+        length = int(_user32.GetClassNameW(target, buf, len(buf)) or 0)
+        return str(buf.value or "").strip() if length > 0 else ""
+    except Exception:
+        return ""
+
+
+def is_hwnd_below_target(
+    overlay_hwnd: int,
+    target_hwnd: int,
+    *,
+    max_steps: int = 512,
+) -> bool:
+    """Return True when target_hwnd sits above overlay_hwnd in the Win32 Z-order.
+
+    Walks upward via GW_HWNDPREV from overlay_hwnd so normal topmost overlays terminate
+    in 1 to 5 steps without scanning background desktop windows.
+    """
+    try:
+        ov = int(overlay_hwnd or 0)
+        tgt = int(target_hwnd or 0)
+        if ov <= 0 or tgt <= 0 or ov == tgt:
+            return False
+        get_win = getattr(_user32, "GetWindow", None)
+        if not callable(get_win):
+            return False
+        cur = ov
+        seen: set[int] = {cur}
+        steps = 0
+        limit = max(1, int(max_steps))
+        while cur and steps < limit:
+            prev = int(get_win(cur, GW_HWNDPREV) or 0)
+            if not prev:
+                return False
+            if prev == tgt:
+                return True
+            if prev in seen:
+                return False
+            seen.add(prev)
+            cur = prev
+            steps += 1
+        return False
+    except Exception:
+        return False
+
+
+def _safe_widget_hwnd(widget: Any) -> int:
+    if widget is None:
+        return 0
+    try:
+        internal_fn = getattr(widget, "internalWinId", None)
+        if callable(internal_fn):
+            wid = internal_fn()
+            if wid:
+                val = int(wid)
+                if val > 0:
+                    return val
+        win_id_fn = getattr(widget, "winId", None)
+        if callable(win_id_fn):
+            wid = win_id_fn()
+            if wid:
+                val = int(wid)
+                return val if val > 0 else 0
+    except Exception:
+        return 0
+    return 0
+
+
+def ensure_overlay_above_target(
+    widget: Any,
+    target_hwnd: int,
+    *,
+    click_through: bool = False,
+    exclude_from_capture: bool | None = None,
+) -> bool:
+    """Re-assert HWND_TOPMOST ONLY when a visible overlay lost topmost bit or sank below target_hwnd.
+
+    Performs zero Win32 write calls when the overlay is already above target_hwnd.
+    """
+    if widget is None or QGuiApplication.platformName() == "offscreen":
+        return False
+    vis_fn = getattr(widget, "isVisible", None)
+    if not callable(vis_fn) or not vis_fn():
+        return False
+    try:
+        tgt = int(target_hwnd or 0)
+    except (TypeError, ValueError):
+        return False
+    if tgt <= 0:
+        return False
+    is_win_fn = getattr(_user32, "IsWindow", None)
+    if callable(is_win_fn):
+        try:
+            if not is_win_fn(tgt):
+                return False
+        except Exception:
+            return False
+
+    ov_hwnd = _safe_widget_hwnd(widget)
+    if ov_hwnd <= 0 or ov_hwnd == tgt:
+        return False
+    if callable(is_win_fn):
+        try:
+            if not is_win_fn(ov_hwnd):
+                return False
+        except Exception:
+            return False
+
+    try:
+        current = get_ex_style(ov_hwnd)
+        if (current & WS_EX_TOPMOST) == 0:
+            apply_overlay_styles(
+                widget,
+                click_through=click_through,
+                force=True,
+                exclude_from_capture=exclude_from_capture,
+            )
+            return True
+        if is_hwnd_below_target(ov_hwnd, tgt):
+            return bool(
+                _user32.SetWindowPos(
+                    ov_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            )
+    except Exception as exc:
+        logger.debug("ensure_overlay_above_target failed: %s", exc)
+    return False
+
+
+def ensure_overlays_above_target(
+    overlays: Sequence[tuple[str, Any, bool]],
+    target_hwnd: int,
+) -> list[str]:
+    """Check a batch of (name, widget, click_through) overlays and re-raise only buried ones.
+
+    Skips widgets currently accepting keyboard text input (_text_input_active=True) so
+    WS_EX_NOACTIVATE is never re-asserted mid-typing.
+    """
+    raised: list[str] = []
+    try:
+        tgt = int(target_hwnd or 0)
+    except (TypeError, ValueError):
+        return raised
+    if tgt <= 0:
+        return raised
+    for name, widget, click_through in overlays:
+        if widget is None or bool(getattr(widget, "_text_input_active", False)):
+            continue
+        exclude_cap = not bool(getattr(widget, "_allow_screen_recording", False))
+        if ensure_overlay_above_target(
+            widget,
+            tgt,
+            click_through=bool(click_through),
+            exclude_from_capture=exclude_cap,
+        ):
+            raised.append(str(name))
+    return raised
+
+
+class OverlayVisibilityTracker:
+    """Edge-triggered INFO logger for in-game overlay visibility transitions (zero per-second spam)."""
+
+    def __init__(self, log: logging.Logger | None = None, *, reraise_log_interval_s: float = 30.0) -> None:
+        self._log = log or logger
+        self._reraise_log_interval_s = max(1.0, float(reraise_log_interval_s))
+        self._last_game_missing: bool = False
+        self._last_game_fg: bool | None = None
+        self._last_reraise_log_mono: float = 0.0
+        self._suppressed_reraise_count: int = 0
+
+    def reset(self) -> None:
+        self._last_game_missing = False
+        self._last_game_fg = None
+        self._last_reraise_log_mono = 0.0
+        self._suppressed_reraise_count = 0
+
+    def note_reraise(
+        self,
+        raised: Sequence[str],
+        game_hwnd: int,
+        *,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Log Z-order recovery with cooldown so persistent exclusive-fullscreen/UIPI never spams logs."""
+        if not raised:
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self._last_reraise_log_mono > 0.0 and (now - self._last_reraise_log_mono) < self._reraise_log_interval_s:
+            self._suppressed_reraise_count += 1
+            return False
+        suppressed = self._suppressed_reraise_count
+        self._suppressed_reraise_count = 0
+        self._last_reraise_log_mono = now
+        if suppressed > 0:
+            self._log.info(
+                "Re-raised buried overlay(s) %s above game_hwnd=%s (suppressed=%d in cooldown)",
+                ",".join(raised),
+                int(game_hwnd),
+                suppressed,
+            )
+        else:
+            self._log.info("Re-raised buried overlay(s) %s above game_hwnd=%s", ",".join(raised), int(game_hwnd))
+        return True
+
+    def observe(
+        self,
+        *,
+        game_hwnd: int | None,
+        game_fg: bool,
+        overlays_hidden_by_user: bool = False,
+        drawer_hidden_by_user: bool = False,
+    ) -> None:
+        missing = game_hwnd is None or int(game_hwnd or 0) <= 0
+        if missing != self._last_game_missing:
+            self._last_game_missing = missing
+            if missing:
+                self._log.info("Overlay sync: game window handle unavailable (find_game_window=None)")
+            else:
+                self._log.info("Overlay sync: game window handle attached (game_hwnd=%s)", int(game_hwnd or 0))
+
+        fg_bool = bool(game_fg)
+        if self._last_game_fg is None:
+            self._last_game_fg = fg_bool
+            if not fg_bool:
+                fg_hwnd = get_foreground_window_hwnd()
+                fg_cls = describe_window_class(fg_hwnd) or "unknown"
+                self._log.info(
+                    "Overlay auto-hidden: game_unfocused (game_hwnd=%s, fg_hwnd=%s, fg_class=%s)",
+                    int(game_hwnd or 0),
+                    fg_hwnd,
+                    fg_cls,
+                )
+            return
+        if fg_bool != self._last_game_fg:
+            self._last_game_fg = fg_bool
+            if not fg_bool:
+                fg_hwnd = get_foreground_window_hwnd()
+                fg_cls = describe_window_class(fg_hwnd) or "unknown"
+                self._log.info(
+                    "Overlay auto-hidden: game_unfocused (game_hwnd=%s, fg_hwnd=%s, fg_class=%s)",
+                    int(game_hwnd or 0),
+                    fg_hwnd,
+                    fg_cls,
+                )
+            else:
+                self._log.info(
+                    "Overlay restored: game_focused (game_hwnd=%s, hidden_all=%s, hidden_drawer=%s)",
+                    int(game_hwnd or 0),
+                    bool(overlays_hidden_by_user),
+                    bool(drawer_hidden_by_user),
+                )
+
+
+def derive_wake_event_name(mutex_name: str) -> str:
+    """Derive a collision-free Win32 Named Event name from a single-instance mutex name."""
+    base = (mutex_name or "Local\\HexHelperSingleInstance").strip() or "Local\\HexHelperSingleInstance"
+    return f"{base}_Wake"
+
+
+def acquire_single_instance_mutex(mutex_name: str) -> int | None:
+    """Create a named Windows mutex; return handle on first instance or None if already exists."""
+    try:
+        ctypes.set_last_error(0)
+        handle = _kernel32.CreateMutexW(None, False, str(mutex_name))
+        if not handle:
+            return None
+        if int(ctypes.get_last_error() or 0) == ERROR_ALREADY_EXISTS:
+            _kernel32.CloseHandle(handle)
+            return None
+        return int(handle)
+    except Exception as exc:
+        logger.debug("acquire_single_instance_mutex failed: %s", exc)
+        return None
+
+
+def create_wake_event(event_name: str) -> int | None:
+    """Create an auto-reset Win32 Named Event used to wake an existing instance."""
+    try:
+        handle = _kernel32.CreateEventW(None, False, False, str(event_name))
+        return int(handle) if handle else None
+    except Exception as exc:
+        logger.debug("create_wake_event failed: %s", exc)
+        return None
+
+
+def signal_wake_event(event_name: str) -> bool:
+    """Signal an existing instance's wake event with least-privilege EVENT_MODIFY_STATE."""
+    handle = None
+    try:
+        handle = _kernel32.OpenEventW(EVENT_MODIFY_STATE, False, str(event_name))
+        if not handle:
+            return False
+        return bool(_kernel32.SetEvent(handle))
+    except Exception as exc:
+        logger.debug("signal_wake_event failed: %s", exc)
+        return False
+    finally:
+        if handle:
+            close_win32_handle(int(handle))
+
+
+def poll_wake_event(handle: int | None) -> bool:
+    """Non-blocking poll (0ms timeout) returning True once when the auto-reset wake event fired."""
+    if not handle:
+        return False
+    try:
+        return int(_kernel32.WaitForSingleObject(wintypes.HANDLE(int(handle)), 0)) == WAIT_OBJECT_0
+    except Exception:
+        return False
+
+
+def close_win32_handle(handle: int | None) -> None:
+    """Safely close a Win32 HANDLE (idempotent no-op for None/0)."""
+    if not handle:
+        return
+    try:
+        _kernel32.CloseHandle(wintypes.HANDLE(int(handle)))
+    except Exception:
+        pass
 
 
 class _MSG(ctypes.Structure):

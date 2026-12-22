@@ -55,6 +55,14 @@ COACH_MODES = ("auto", "gemini", "antigravity", "cloud", "off")
 COACH_TIERS = ("a", "b", "auto")
 DATA_BAND_MODES = ("all", "blended", "high")
 RECAP_TEMPLATES = (
+    "c01_artbook_spread",
+    "f01_museum_ticket",
+    "g01_aurora_sleeve",
+    "a01_editorial_stamp",
+    "c02_artbook_cover",
+    "f02_museum_ticket_v",
+    "g02_aurora_sleeve_v",
+    "a02_editorial_stamp_v",
     "l02_endfield_slash",
     "l03_kinetic_blade",
     "l04_cinema_spotlight",
@@ -81,6 +89,7 @@ class RecapVisibilityOptions:
     show_stats: bool = True
     show_combat_data: bool = True
     show_match_meta: bool = True
+    show_percentile_badge: bool = True
     player_name_override: str = ""
     render_scale: int = 2
 
@@ -103,6 +112,7 @@ class RecapVisibilityOptions:
             "show_stats": bool(self.show_stats),
             "show_combat_data": bool(self.show_combat_data),
             "show_match_meta": bool(self.show_match_meta),
+            "show_percentile_badge": bool(self.show_percentile_badge),
             "player_name_override": str(self.player_name_override or "").strip(),
             "render_scale": 3 if int(self.render_scale or 2) == 3 else 2,
         }
@@ -124,6 +134,7 @@ class RecapVisibilityOptions:
             show_stats=bool(raw.get("show_stats", True)),
             show_combat_data=bool(raw.get("show_combat_data", True)),
             show_match_meta=bool(raw.get("show_match_meta", True)),
+            show_percentile_badge=bool(raw.get("show_percentile_badge", True)),
             player_name_override=str(raw.get("player_name_override") or "").strip(),
             render_scale=3 if scale_raw == 3 else 2,
         )
@@ -137,6 +148,8 @@ GEMINI_MODELS = (
 )
 GEMINI_THINKING_LEVELS = ("xhigh", "high", "medium", "low", "minimal")
 _SUPPORTS_MINIMAL_THINKING: tuple[str, ...] = (
+    "gemini-helium",
+    "gemini-4-helium",
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
@@ -197,7 +210,7 @@ def resolve_thinking_level(
     if lvl not in _THINKING_RANK or lvl == "xhigh":
         lvl = "medium"
     norm_model = _normalize_model_name(model)
-    is_gemini4 = norm_model.startswith("gemini-4")
+    is_gemini4 = norm_model.startswith("gemini-4") or norm_model.startswith("gemini-helium")
     min_rank = 0 if model_supports_minimal_thinking(norm_model) else 1
     rank = max(min_rank, _THINKING_RANK[lvl])
 
@@ -241,7 +254,7 @@ def _default_coach_mode() -> str:
 
 
 def _default_coach_tier() -> str:
-    return "auto" if is_commercial_edition() else "a"
+    return "a"
 
 
 def _default_cloud_api_base() -> str:
@@ -258,6 +271,8 @@ class AppConfig:
     dataset_mode: str = "normal"
     dataset_band: str = ""
     data_band_mode: str = "all"  # "all" | "blended" | "high"
+    high_band_beta_enabled: bool = False
+    high_band_beta_acked: bool = False
     client_locale: str = "zh_cn"  # "zh_cn" | "zh_my" | "zh_tw"
     lockfile_path: str = ""
     lol_install_dir: str = ""
@@ -267,6 +282,7 @@ class AppConfig:
     bridge_enabled: bool = field(default_factory=_default_bridge_enabled)
     bridge_port: int = 18421
     auto_trigger_coach: bool = True
+    auto_trigger_picker_coach: bool = False
     coach_mode: str = field(default_factory=_default_coach_mode)  # "auto" | "gemini" | "antigravity" | "cloud" | "off"
     coach_tier: str = field(default_factory=_default_coach_tier)  # "a" | "b" | "auto"
     cloud_api_base: str = field(default_factory=_default_cloud_api_base)
@@ -309,6 +325,8 @@ class AppConfig:
     seal_snooze_until: int = 0
     newbie_banner_dismissed: bool = False
     opening_brief_seal_dismissed_count: int = 0
+    safe_no_hotkey_mode: bool = False
+    last_seen_version: str = ""
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
 
     def resolved_gemini_api_key(self) -> str:
@@ -342,6 +360,8 @@ class AppConfig:
             "dataset_mode",
             "dataset_band",
             "data_band_mode",
+            "high_band_beta_enabled",
+            "high_band_beta_acked",
             "client_locale",
             "lockfile_path",
             "lol_install_dir",
@@ -351,6 +371,7 @@ class AppConfig:
             "bridge_enabled",
             "bridge_port",
             "auto_trigger_coach",
+            "auto_trigger_picker_coach",
             "coach_mode",
             "coach_tier",
             "cloud_api_base",
@@ -386,6 +407,8 @@ class AppConfig:
             "seal_snooze_until",
             "newbie_banner_dismissed",
             "opening_brief_seal_dismissed_count",
+            "safe_no_hotkey_mode",
+            "last_seen_version",
         ):
             if key in raw:
                 setattr(cfg, key, raw[key])
@@ -395,6 +418,8 @@ class AppConfig:
         cfg.allow_screen_recording_overlays = bool(cfg.allow_screen_recording_overlays)
         band_mode = str(cfg.data_band_mode or "all").strip().lower()
         cfg.data_band_mode = band_mode if band_mode in DATA_BAND_MODES else "all"
+        cfg.high_band_beta_enabled = bool(getattr(cfg, "high_band_beta_enabled", False))
+        cfg.high_band_beta_acked = bool(getattr(cfg, "high_band_beta_acked", False))
         cfg.client_locale = normalize_client_locale(getattr(cfg, "client_locale", "zh_cn"))
         goal_mode = str(cfg.champ_select_goal_mode or "climb").strip().lower()
         cfg.champ_select_goal_mode = goal_mode if goal_mode in ("climb", "fun") else "climb"
@@ -411,6 +436,7 @@ class AppConfig:
         except (TypeError, ValueError):
             cfg.devlab_max_matches = 120
         cfg.auto_first_prismatic_mode = bool(cfg.auto_first_prismatic_mode)
+        cfg.auto_trigger_picker_coach = bool(cfg.auto_trigger_picker_coach)
         cfg.smart_picker_ai_gate = bool(cfg.smart_picker_ai_gate)
 
         def _clean_unique_strs(val: object, limit: int = 64) -> list[str]:
@@ -434,6 +460,8 @@ class AppConfig:
             cfg.opening_brief_seal_dismissed_count = max(0, int(cfg.opening_brief_seal_dismissed_count or 0))
         except (TypeError, ValueError):
             cfg.opening_brief_seal_dismissed_count = 0
+        cfg.safe_no_hotkey_mode = bool(cfg.safe_no_hotkey_mode)
+        cfg.last_seen_version = str(cfg.last_seen_version or "").strip()
 
         cfg.lol_install_dir = str(cfg.lol_install_dir or "").strip()
         cfg.first_run_completed = bool(cfg.first_run_completed)
@@ -451,8 +479,10 @@ class AppConfig:
             cfg.devlab_roi_snapshots = False
             cfg.devlab_debug_log = False
         else:
-            if str(cfg.coach_mode) not in COACH_MODES:
+            if str(cfg.coach_mode) not in ("auto", "gemini", "antigravity", "off"):
                 cfg.coach_mode = "auto"
+            if str(cfg.coach_mode) in ("auto", "antigravity"):
+                cfg.bridge_enabled = True
             cfg.gemini_api_key = str(cfg.gemini_api_key or "").strip()
 
         cfg.gemini_model = str(cfg.gemini_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"

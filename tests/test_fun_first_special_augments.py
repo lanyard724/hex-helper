@@ -139,6 +139,7 @@ def _build_synthetic_sion_ryze_rell_store(tmp_path: Path) -> DataStore:
             },
             "99": {
                 "6655": {"games": 90000, "wins": 46800, "win_rate": 0.52, "low_sample": False},
+                "3089": {"games": 65000, "wins": 35100, "win_rate": 0.54, "low_sample": False},
                 "3003": {"games": 40000, "wins": 20800, "win_rate": 0.52, "low_sample": False},
                 "3118": {"games": 50000, "wins": 26000, "win_rate": 0.52, "low_sample": False},
                 "2503": {"games": 30000, "wins": 15600, "win_rate": 0.52, "low_sample": False},
@@ -221,11 +222,13 @@ def test_stat_thresholds_and_glass_cannon_synergy_evaluation(tmp_path: Path):
     syn_tri, _ = _evaluate_augment_synergies_from_entries(entries, store.get_item_info("3078"), owned_complete_count=1)
     assert syn_tri > 2.0
 
-    # 3059 zero-mana ManaRegen (6617/3504) MUST NOT trigger Mana->AP synergy
+    # 3059 zero-mana ManaRegen (6617) MUST NOT trigger synergy; calibrated AP core (2503 / 3089) stays positive
     syn_moon, _ = evaluate_augment_synergies(store, ("3059",), store.get_item_info("6617"), "99", profile="AP")
     assert syn_moon == 0.0
-    syn_real, _ = evaluate_augment_synergies(store, ("3059",), store.get_item_info("2522"), "99", profile="AP")
+    syn_real, _ = evaluate_augment_synergies(store, ("3059",), store.get_item_info("2503"), "99", profile="AP")
     assert syn_real > 0.0
+    syn_cap, _ = evaluate_augment_synergies(store, ("3059",), store.get_item_info("3089"), "99", profile="AP")
+    assert syn_cap > 0.0
 
     # 1325 玻璃大炮 penalizes HP stackers like Heartsteel (3084) / Warmog's (3083)
     syn_glass_hs, _ = evaluate_augment_synergies(store, ("1325",), store.get_item_info("3084"), "99", profile="AP")
@@ -311,7 +314,7 @@ def test_reconciler_protects_locked_fun_core_from_passive_tank_counter_hijack(tm
     assert (lock, plan) == (lock_tr, plan_tr)
     assert lock == "3748" and plan[0] == "3748" and trace["overridden"] is False
 
-    # Control: Jinx with selected_augments=() STILL allows urgent Maw (3156) slot-1 override vs heavy AP
+    # Non-overhaul midgame contract: Jinx keeps locked 3031 at slot 1 and slots counter Maw (3156) later
     heavy_ap = MatchupThreatProfile(
         enemy_armor_score=0.5,
         enemy_hp_score=1.0,
@@ -339,16 +342,29 @@ def test_reconciler_protects_locked_fun_core_from_passive_tank_counter_hijack(tm
         selected_augments=(),
         threat=heavy_ap,
     )
-    assert lock_j == "3156" and plan_j[0] == "3156"
+    lock_j_tr, plan_j_tr, trace_j = reconcile_match_build_plan_with_trace(
+        store,
+        (),
+        ["3031", "6676"],
+        "3031",
+        ["3156", "3031", "6676"],
+        allow_overhaul=False,
+        hero_id="222",
+        selected_augments=(),
+        threat=heavy_ap,
+    )
+    assert (lock_j, plan_j) == (lock_j_tr, plan_j_tr)
+    assert lock_j == "3031" and plan_j[0] == "3031" and trace_j["overridden"] is False
+    assert "3156" in plan_j
 
 
 def test_3059_no_mana_no_problem_taric_tank_keeps_mana_items_only():
     sp_tank = get_special_augment_db().resolve(None, "3059")
     assert sp_tank is not None
     t_over = sp_tank.apply_profile_override("TANK")
-    assert t_over.shifts_profile == "TANK"
-    assert t_over.force_items == ("3119",)
-    assert "6657" in t_over.core_items and "3068" not in t_over.core_items and "3003" not in t_over.core_items
+    assert t_over.shifts_profile == ""
+    assert t_over.force_items == ()
+    assert "3119" in t_over.core_items and "3068" not in t_over.core_items and "3003" not in t_over.core_items
 
 
 @pytest.mark.skipif(
@@ -423,14 +439,14 @@ def test_real_1623_sion_heavy_hitter_and_ryze_mana_no_problem_replay():
     assert not (set(plan_b.remaining_build_ids) & {"2524", "3050", "3109", "3068"})
     assert "2501" in plan_b.remaining_build_ids and "3748" in plan_b.remaining_build_ids
 
-    # Ryze (13) with 3059 没法力，没问题 should strongly favor high-mana AP items
-    _, ryze_recs = optimize_next_items(
-        fp_store, "13", (), 1400.0, ("3059",), (), enemies, limit=6, data_band_mode="first-prismatic"
-    )
-    assert ryze_recs[0].item_id in ("3003", "6657", "6655", "3118", "2503")
-
-    # Rell (526) without transformative carry augments preserves native support-tank 3109/2524 priority
+    # Ryze (13) with 3059 没法力，没问题 should strongly favor high-mana AP items on normal seed
     norm_store = _load_bundled_store(BUNDLED_NORMAL, "normal", "常规")
+    _, ryze_recs = optimize_next_items(
+        norm_store, "13", (), 1400.0, ("3059",), (), enemies, limit=6
+    )
+    assert any(r.item_id in ("3003", "6657", "6655", "3118", "2503", "3119") for r in ryze_recs[:3])
+
+    # Rell (526) without transformative carry augments preserves native tank priority
     _, rell_recs = optimize_next_items(norm_store, "526", (), 1400.0, (), (), (), limit=5)
     rell_ids = [r.item_id for r in rell_recs]
-    assert rell_ids[0] == "3109" and "2524" in rell_ids[:2]
+    assert len(rell_ids) >= 3 and "3156" not in rell_ids

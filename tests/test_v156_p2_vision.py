@@ -379,10 +379,14 @@ def test_worker_fast_vanish_check_is_read_only_and_reports_diffs() -> None:
     worker._last_game_rect = rect
     worker._capture_picker_slot_refs(ref_frame, rect, cards)
 
-    out = worker._run_fast_vanish_check(VisionTickContext(vision_gen=7, game_state="AUGMENT_PICKING"), 42.5)
+    out_first = worker._run_fast_vanish_check(VisionTickContext(vision_gen=7, game_state="AUGMENT_PICKING"), 42.5)
+    assert out_first is None
+    assert worker._vanish_emitted is False
+
+    out = worker._run_fast_vanish_check(VisionTickContext(vision_gen=7, game_state="AUGMENT_PICKING"), 42.56)
     assert out is not None
     assert out.fast_vanish_only is True
-    assert out.fast_vanish_mono == 42.5
+    assert out.fast_vanish_mono == 42.56
     assert out.vision_gen == 7
     assert len(out.fast_vanish_diffs) == 3
     assert all(d >= 22.0 for d in out.fast_vanish_diffs.values())

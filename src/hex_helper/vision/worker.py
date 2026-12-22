@@ -189,6 +189,7 @@ class HexVisionWorker:
 
     NORMAL_TICK_INTERVAL_S = 0.35
     FAST_VANISH_INTERVAL_S = 0.06
+    FAST_VANISH_CONFIRM_FRAMES: int = 2
     PLAN_B_INTERVAL_S = 2.5
     IDLE_WAIT_INTERVAL_S = 0.25
     DEFECT_WARN_THROTTLE_S = 5.0
@@ -277,6 +278,7 @@ class HexVisionWorker:
         self._picker_ref_band_bbox: tuple[int, int, int, int] | None = None
         self._picker_ref_card_ids: tuple[str, ...] = ()
         self._vanish_emitted: bool = False
+        self._vanish_confirm_streak: int = 0
         self._last_fast_reroll_slot: int | None = None
         self._last_fast_reroll_mono: float = 0.0
         self._ocr_init_attempted: bool = ocr_engine is not None
@@ -455,12 +457,14 @@ class HexVisionWorker:
             self._picker_ref_band_bbox = (min_l, min_t, max_r, max_b)
             self._picker_ref_card_ids = tuple(str(c.augment.augment_id) for c in cards)
             self._vanish_emitted = False
+            self._vanish_confirm_streak = 0
 
     def _clear_picker_slot_refs(self) -> None:
         self._picker_slot_refs = {}
         self._picker_ref_band_bbox = None
         self._picker_ref_card_ids = ()
         self._vanish_emitted = False
+        self._vanish_confirm_streak = 0
 
     def _run_fast_vanish_check(self, ctx: VisionTickContext, now_mono: float) -> VisionFrameOutput | None:
         if not self._picker_slot_refs or self._picker_ref_band_bbox is None or self._vanish_emitted:
@@ -472,6 +476,7 @@ class HexVisionWorker:
         cap = capturer.grab(region=(bl, bt, br, bb))
         cap_ms = (time.perf_counter() - t_cap0) * 1000.0
         if cap is None or cap.is_black or cap.frame_bgr is None or cap.frame_bgr.size == 0:
+            self._vanish_confirm_streak = 0
             return None
         bh, bw = cap.frame_bgr.shape[:2]
         diffs: dict[int, float] = {}
@@ -486,6 +491,7 @@ class HexVisionWorker:
             cur = cv2.resize(cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY), (48, 16), interpolation=cv2.INTER_AREA)
             diffs[slot] = round(float(np.mean(np.abs(cur.astype(np.int16) - ref_thumb.astype(np.int16)))), 3)
         if len(diffs) < 2:
+            self._vanish_confirm_streak = 0
             return None
 
         changed = [s for s, d in diffs.items() if d >= 22.0]
@@ -498,6 +504,9 @@ class HexVisionWorker:
             "total_ms": round(total_ms, 3),
         }
         if len(changed) >= 2 or len(changed) == len(diffs):
+            self._vanish_confirm_streak += 1
+            if self._vanish_confirm_streak < self.FAST_VANISH_CONFIRM_FRAMES:
+                return None
             self._vanish_emitted = True
             return VisionFrameOutput(
                 vision_gen=ctx.vision_gen,
@@ -511,6 +520,7 @@ class HexVisionWorker:
                 fast_vanish_only=True,
             )
         if len(changed) == 1 and all(d < 16.0 for s, d in diffs.items() if s != changed[0]):
+            self._vanish_confirm_streak = 0
             rslot = changed[0]
             if rslot != self._last_fast_reroll_slot or (now_mono - self._last_fast_reroll_mono) > 0.45:
                 self._last_fast_reroll_slot = rslot
@@ -527,6 +537,7 @@ class HexVisionWorker:
                     fast_reroll_slot=rslot,
                     fast_vanish_only=True,
                 )
+        self._vanish_confirm_streak = 0
         return None
 
     # ------------------------------------------------------------------
@@ -699,6 +710,7 @@ class HexVisionWorker:
         if self._detector is not None:
             t_det0 = time.perf_counter()
             want_crops = bool(ctx.devlab_active and ctx.devlab_roi_snapshots)
+            is_default_roi = bool(getattr(ctx, "is_default_roi", False))
             try:
                 picker_result = self._detector.process_frame(
                     frame_bgr,
@@ -707,6 +719,7 @@ class HexVisionWorker:
                     force=force,
                     capture_ms=capture_ms,
                     capture_crops=want_crops,
+                    is_default_roi=is_default_roi,
                 )
             except TypeError:
                 picker_result = self._detector.process_frame(
@@ -727,6 +740,8 @@ class HexVisionWorker:
                 card_ids = tuple(str(c.augment.augment_id) for c in picker_result.cards)
                 if card_ids != self._picker_ref_card_ids or not self._picker_slot_refs:
                     self._capture_picker_slot_refs(frame_bgr, game_rect, picker_result.cards)
+                elif getattr(picker_result, "cards_seen_on_frame", True) and not getattr(picker_result, "rerolled", False):
+                    self._vanish_confirm_streak = 0
             elif not picker_result.picker_visible:
                 self._clear_picker_slot_refs()
 

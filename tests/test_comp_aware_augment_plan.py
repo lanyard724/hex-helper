@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,25 +17,26 @@ from hex_helper.scoring.augment_combo import (
 )
 from hex_helper.scoring.matchup_optimizer import MatchupThreatProfile
 
+BUNDLED_SEED_ROOT = Path(__file__).resolve().parents[1] / "build" / "bundled_seed"
+BUNDLED_1623_NORMAL = BUNDLED_SEED_ROOT / "datasets" / "16.23" / "normal"
 
-def _load_live_1623_store() -> DataStore:
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    cache_root = Path(local_app) / "HexHelper" / "cache" if local_app else Path("")
-    d23n = cache_root / "datasets" / "16.23" / "normal"
-    if not (d23n / "heroes.json").is_file():
-        pytest.skip("Local 16.23/normal dataset not available on disk")
-    static = StaticAssetsManager(cache_root)
+
+def _load_bundled_1623_store() -> DataStore:
+    assert (BUNDLED_1623_NORMAL / "heroes.json").is_file()
+    assert (BUNDLED_1623_NORMAL / "bands" / "high" / "heroes.json").is_file()
+    static = StaticAssetsManager(BUNDLED_SEED_ROOT, fetcher=lambda u: b"{}")
+    static.load_cached()
     store = DataStore(static)
     store.load_from_dir(
-        DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "", False),
-        d23n,
+        DatasetDescriptor("16.23", "normal", "常规", "patches/16.23/normal", "local", True),
+        BUNDLED_1623_NORMAL,
     )
     return store
 
 
 @pytest.fixture(scope="module")
 def live_store() -> DataStore:
-    return _load_live_1623_store()
+    return _load_bundled_1623_store()
 
 
 def _make_threat(**overrides) -> MatchupThreatProfile:
@@ -176,7 +176,8 @@ def test_four_of_four_selected_augments_clears_targets_and_coach_payload(
         threat=threat_3tank,
         enemy_profiles=("TANK", "TANK", "TANK", "AD", "AP"),
     )
-    assert plan_full.round_index == 4
+    assert plan_full.round_index == 5
+    assert plan_full.selected_count == 4
     assert plan_full.recommended_targets == ()
     coach_dict = plan_full.to_coach_dict()
     assert coach_dict["top_targets"] == []
@@ -258,13 +259,42 @@ def test_empirical_heavy_demotion_blocks_low_percentile_trap_from_top(tmp_path: 
         assert ids.index("1328") < ids.index("1047")
 
 
-def test_p1_1_tank_engine_hero_gate_consistency_in_match_profile(live_store: DataStore) -> None:
-    # Vladimir (8) holding 1353 (坦克引擎) fails Heartsteel gate -> must NOT shift to TANK
-    vlad_prof = infer_match_build_profile(live_store, "8", ["1353"], ())
-    assert vlad_prof.primary_profile != "TANK"
+def test_p1_1_gated_off_tank_augments_skip_tank_axis_and_combo_rules(live_store: DataStore) -> None:
+    assert live_store.has_high_band() is True
 
-    # Mundo (36) & Malphite (54) pass Heartsteel gate -> DO resolve to TANK
+    # Gated-off 1353 on AP champions (Lux 99, Brand 63, Sylas 517 all-band) must NOT inject TANK_HP,
+    # must NOT penalize AP_SPELL via tank combo anti_axes, and must NOT emit tank combo evidence.
+    for hid, band_mode in (("99", "all"), ("99", "high"), ("63", "all"), ("517", "all")):
+        for aid in ("1353",):
+            prof = infer_match_build_profile(live_store, hid, [aid], (), data_band_mode=band_mode)
+            assert prof.primary_profile == "AP"
+            assert "TANK_HP" not in prof.favored_axes
+            assert "AP_SPELL" not in prof.penalized_axes
+            assert not any("钢神" in e or "锁定 TANK" in e for e in prof.evidence)
+
+    # Mundo (36) & Tahm (223) pass Heartsteel gate -> keep TANK_HP axis & TANK profile
+    for hid in ("36", "223"):
+        for aid in ("1353", "1152"):
+            tank_prof = infer_match_build_profile(live_store, hid, [aid], ())
+            assert tank_prof.primary_profile == "TANK"
+            assert "TANK_HP" in tank_prof.favored_axes
+            assert tank_prof.profile_committed is True
+
+    # Leona (89) holding ungated 1152 -> keeps TANK_HP axis & committed TANK profile
+    leona_prof = infer_match_build_profile(live_store, "89", ["1152"], ())
+    assert leona_prof.primary_profile == "TANK"
+    assert "TANK_HP" in leona_prof.favored_axes
+    assert leona_prof.profile_committed is True
+
+
+def test_p1_1_tank_engine_hero_gate_consistency_in_match_profile(live_store: DataStore) -> None:
+    # Sylas (517) & Lux (99) holding 1353 (坦克引擎) fail Heartsteel gate -> must NOT shift to TANK
+    for neg_hid in ("99", "517"):
+        neg_prof = infer_match_build_profile(live_store, neg_hid, ["1353"], ())
+        assert neg_prof.primary_profile != "TANK"
+
+    # Mundo (36) & Tahm (223) pass Heartsteel gate -> DO resolve to TANK
     mundo_prof = infer_match_build_profile(live_store, "36", ["1353"], ())
-    malph_prof = infer_match_build_profile(live_store, "54", ["1353"], ())
+    tahm_prof = infer_match_build_profile(live_store, "223", ["1353"], ())
     assert mundo_prof.primary_profile == "TANK"
-    assert malph_prof.primary_profile == "TANK"
+    assert tahm_prof.primary_profile == "TANK"

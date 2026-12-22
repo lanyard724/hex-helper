@@ -7,7 +7,8 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from hex_helper.bridge.protocol import CoachRequestPayload
@@ -176,24 +177,25 @@ def test_build_next_buy_plan_surfaces_pivot_banner_only_on_true_archetype_shift(
     assert "法强" in plan_ap.pivot_banner_text
     assert "物理" in plan_ap.pivot_banner_text
 
-    # 2. AP Lux + 装甲冲击 (3049, shifts_profile=TANK) -> explicit AP -> TANK pivot banner
-    threat_tk, recs_tk = optimize_next_items(store, "99", (), 2500.0, ["3049"], [], enemies, limit=4)
+    # 2. AP Lux + 钢化你心 (1152, shifts_profile=TANK) -> explicit AP -> TANK pivot banner
+    threat_tk, recs_tk = optimize_next_items(store, "99", (), 2500.0, ["1152"], [], enemies, limit=4)
     plan_tk = build_next_buy_plan(
-        store, "99", (), 2500.0, recs_tk, threat=threat_tk, selected_augments=["3049"]
+        store, "99", (), 2500.0, recs_tk, threat=threat_tk, selected_augments=["1152"]
     )
     assert plan_tk is not None
     assert plan_tk.pivot_from_label == "法强"
     assert "坦克" in plan_tk.pivot_to_label
-    assert "装甲冲击" in plan_tk.pivot_banner_text
+    assert "钢化你心" in plan_tk.pivot_banner_text
     assert "坦克" in plan_tk.pivot_banner_text
 
-    # 3. AP Lux + 迷人蝴蝶 (3163, transformative off-profile force_items=6617) -> explicit pivot banner
-    threat_bf, recs_bf = optimize_next_items(store, "99", (), 2200.0, ["3163"], [], enemies, limit=4)
-    plan_bf = build_next_buy_plan(
-        store, "99", (), 2200.0, recs_bf, threat=threat_bf, selected_augments=["3163"]
-    )
-    assert plan_bf is not None
-    assert "迷人蝴蝶" in plan_bf.pivot_banner_text
+    # 3. AP Lux + 3049 / 3163 (v1.7 closed cross-profile hijack on AP mages) -> NO false pivot banner
+    for non_hijack_aug in ("3049", "3163"):
+        threat_nh, recs_nh = optimize_next_items(store, "99", (), 2200.0, [non_hijack_aug], [], enemies, limit=4)
+        plan_nh = build_next_buy_plan(
+            store, "99", (), 2200.0, recs_nh, threat=threat_nh, selected_augments=[non_hijack_aug]
+        )
+        assert plan_nh is not None
+        assert plan_nh.pivot_banner_text == ""
 
     # 4. AP Lux + 炼狱导管 (1045, shifts_profile=AP == default AP) -> NO false pivot banner
     threat_same, recs_same = optimize_next_items(store, "99", (), 2200.0, ["1045"], [], enemies, limit=4)
@@ -881,4 +883,119 @@ def test_lcu_proxy_serializes_injected_lcu_and_shutdown_cancels_game_start_timer
 
     ctrl.edge_drawer.close()
     app.processEvents()
+
+
+def test_embedded_fuzzy_dropdown_focusless_for_aug_and_transmute(tmp_path: Path, monkeypatch) -> None:
+    import hex_helper.ui.edge_drawer as drawer_mod
+    from hex_helper.data.provider import AugmentInfo
+    from hex_helper.vision.transmute import PendingTransmute
+
+    app = _qt_app()
+    store = _make_store_with_multi_augment_items(tmp_path)
+    store._augments["2111"] = AugmentInfo("2111", "邦！", "gold")
+    store._augments["2112"] = AugmentInfo("2112", "法力流系带", "silver")
+    store._augments["2113"] = AugmentInfo("2113", "法力源泉", "gold")
+
+    def _fake_allow_focus(w, allow: bool) -> bool:
+        wh = w.windowHandle()
+        if wh is not None:
+            wh.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not allow)
+        if allow:
+            w.activateWindow()
+        return True
+
+    monkeypatch.setattr(drawer_mod, "set_allow_keyboard_focus", _fake_allow_focus)
+    picked_augs: list[str] = []
+    focus_during_pick: list[bool] = []
+    resolved_tx: list[str] = []
+
+    def _on_pick(aid: str) -> None:
+        focus_during_pick.append(not drawer.aug_cand_list.hasFocus())
+        picked_augs.append(aid)
+
+    drawer = EdgeBuildDrawer(on_select_augment=_on_pick, on_resolve_transmute=resolved_tx.append)
+    try:
+        drawer.populate_catalogs(store, [])
+        drawer.set_expanded(True)
+        drawer.show()
+        app.processEvents()
+
+        # 1. Open augment picker -> list inside aug_lay is NoFocus, updates live without stealing focus
+        drawer._toggle_manual_aug_picker()
+        app.processEvents()
+        aug_le = drawer.aug_add_combo.lineEdit()
+        assert aug_le is not None
+        assert drawer.aug_cand_list.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert drawer.aug_cand_list.viewport().focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert drawer.aug_cand_list.isVisible() is True
+        assert drawer.aug_cand_list.count() <= 6
+
+        # Query "邦" -> matches 2111 邦！
+        aug_le.setFocus()
+        aug_le.setText("邦")
+        aug_le.textEdited.emit("邦")
+        app.processEvents()
+        assert aug_le.hasFocus() is True
+        assert drawer.aug_cand_list.hasFocus() is False
+        assert drawer.aug_cand_list.isVisible() is True
+        assert drawer.aug_cand_list.item(0).data(Qt.ItemDataRole.UserRole) == "2111"
+
+        # Query "法力" -> matches <= 6 items cleanly while focus stays in QLineEdit
+        aug_le.setText("法力")
+        aug_le.textEdited.emit("法力")
+        app.processEvents()
+        assert aug_le.hasFocus() is True
+        assert drawer.aug_cand_list.hasFocus() is False
+        assert 1 <= drawer.aug_cand_list.count() <= 6
+        cids = [drawer.aug_cand_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(drawer.aug_cand_list.count())]
+        assert "2112" in cids
+
+        # Mouse click candidate row commits without taking focus away first and hides picker
+        rect0 = drawer.aug_cand_list.visualItemRect(drawer.aug_cand_list.item(0))
+        QTest.mouseClick(drawer.aug_cand_list.viewport(), Qt.MouseButton.LeftButton, pos=rect0.center())
+        app.processEvents()
+        assert picked_augs == [cids[0]]
+        assert focus_during_pick[-1] is True
+        assert drawer.aug_cand_list.isVisible() is False
+        assert drawer.aug_manual_row.isHidden() is True
+
+        # Keyboard Up/Down navigation + Enter commits highlighted candidate
+        drawer._toggle_manual_aug_picker()
+        app.processEvents()
+        aug_le.setFocus()
+        aug_le.setText("法力")
+        aug_le.textEdited.emit("法力")
+        QTest.keyClick(aug_le, Qt.Key.Key_Down)
+        QTest.keyClick(aug_le, Qt.Key.Key_Down)
+        expected_cid = drawer.aug_cand_list.current_candidate_id()
+        assert expected_cid in ("2112", "2113")
+        assert aug_le.hasFocus() is True
+        QTest.keyClick(aug_le, Qt.Key.Key_Return)
+        app.processEvents()
+        assert picked_augs[-1] == expected_cid
+
+        # 2. Transmute bar embedded candidate list also supports live filtering + NoFocus click
+        pending = PendingTransmute("2001", "质变：黄金", 1, "gold", 10.0)
+        drawer.set_pending_transmute(pending, store)
+        app.processEvents()
+        tx_le = drawer.transmute_combo.lineEdit()
+        assert tx_le is not None
+        assert drawer.transmute_cand_list.focusPolicy() == Qt.FocusPolicy.NoFocus
+        drawer._enter_text_input_mode(tx_le)
+        tx_le.setText("邦")
+        tx_le.textEdited.emit("邦")
+        app.processEvents()
+        assert tx_le.hasFocus() is True
+        assert drawer.transmute_cand_list.hasFocus() is False
+        assert drawer.transmute_cand_list.isVisible() is True
+        assert drawer.transmute_cand_list.item(0).data(Qt.ItemDataRole.UserRole) == "2111"
+
+        tx_rect = drawer.transmute_cand_list.visualItemRect(drawer.transmute_cand_list.item(0))
+        QTest.mouseClick(drawer.transmute_cand_list.viewport(), Qt.MouseButton.LeftButton, pos=tx_rect.center())
+        app.processEvents()
+        assert resolved_tx == ["2111"]
+        assert drawer.transmute_cand_list.isVisible() is False
+    finally:
+        drawer.close()
+        app.processEvents()
 

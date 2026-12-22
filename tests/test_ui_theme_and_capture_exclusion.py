@@ -150,7 +150,9 @@ def test_win32_capture_exclusion_focus_and_foreground_restore(monkeypatch: pytes
     monkeypatch.setattr(w, "activateWindow", lambda: activate_calls.append(True))
     monkeypatch.setattr(w, "raise_", lambda: raise_calls.append(True))
 
+    w.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
     assert win32_window.set_allow_keyboard_focus(w, True) is True
+    assert not (w.windowHandle().flags() & Qt.WindowType.WindowDoesNotAcceptFocus)
     assert not (fake_u32.ex_styles[hwnd] & win32_window.WS_EX_NOACTIVATE)
     assert fake_u32.ex_styles[hwnd] & win32_window.WS_EX_TOOLWINDOW
     assert fake_u32.ex_styles[hwnd] & win32_window.WS_EX_TOPMOST
@@ -158,8 +160,9 @@ def test_win32_capture_exclusion_focus_and_foreground_restore(monkeypatch: pytes
     assert activate_calls == [True]
     assert raise_calls == [True]
 
-    # set_allow_keyboard_focus(False) restores WS_EX_NOACTIVATE
+    # set_allow_keyboard_focus(False) restores WS_EX_NOACTIVATE and WindowDoesNotAcceptFocus
     assert win32_window.set_allow_keyboard_focus(w, False) is True
+    assert bool(w.windowHandle().flags() & Qt.WindowType.WindowDoesNotAcceptFocus)
     assert fake_u32.ex_styles[hwnd] & win32_window.WS_EX_NOACTIVATE
 
     # restore_foreground_window safety guards

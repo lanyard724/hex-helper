@@ -133,6 +133,7 @@ def test_dual_modes_climb_vs_fun_uses_ceiling_tags_and_aram_balance() -> None:
         "9004": _mk_hero("9004", "队友法师丁", 0.50),
         "9005": _mk_hero("9005", "我的普通法师", 0.49),
         "86": _mk_hero("86", "盖伦", 0.51),
+        "12": _mk_hero("12", "阿利斯塔", 0.51),
         "360": _mk_hero("360", "莎弥拉", 0.51),
         "7": _mk_hero("7", "乐芙兰", 0.50),
         "115": _mk_hero("115", "吉格斯", 0.50),
@@ -144,6 +145,7 @@ def test_dual_modes_climb_vs_fun_uses_ceiling_tags_and_aram_balance() -> None:
         "9004": "AP",
         "9005": "AP",
         "86": "TANK",
+        "12": "TANK",
         "360": "AD",
         "7": "AP",
         "115": "AP",
@@ -153,14 +155,14 @@ def test_dual_modes_climb_vs_fun_uses_ceiling_tags_and_aram_balance() -> None:
     res_climb = analyze_champ_select_pool(
         my_hero_id="9005",
         team_hero_ids=("9001", "9002", "9003", "9004", "9005"),
-        bench_hero_ids=("86", "360", "7", "115"),
+        bench_hero_ids=("86", "12", "360", "7", "115"),
         store=store,  # type: ignore[arg-type]
         goal_mode="climb",
     )
     res_fun = analyze_champ_select_pool(
         my_hero_id="9005",
         team_hero_ids=("9001", "9002", "9003", "9004", "9005"),
-        bench_hero_ids=("86", "360", "7", "115"),
+        bench_hero_ids=("86", "12", "360", "7", "115"),
         store=store,  # type: ignore[arg-type]
         goal_mode=" FUN ",
     )
@@ -168,10 +170,13 @@ def test_dual_modes_climb_vs_fun_uses_ceiling_tags_and_aram_balance() -> None:
     assert res_climb.goal_mode == "climb"
     assert res_fun.goal_mode == "fun"
 
-    # Climb prioritizes filling missing frontline tank over a high-ceiling AD carry (Garen 86 is a non-engage Juggernaut)
+    # Climb prioritizes true engage tank ("12" 阿利斯塔); non-engage juggernaut Garen ("86") no longer emits fake frontline jump
     assert res_climb.best_swap is not None
-    assert res_climb.best_swap.hero_id == "86"
-    assert res_climb.best_swap.reason == "补重装前排"
+    assert res_climb.best_swap.hero_id == "12"
+    assert res_climb.best_swap.reason == "补前排开团"
+    garen_delta, garen_reason = res_climb.swap_deltas["86"]
+    assert garen_reason not in ("补重装前排", "补前排开团")
+    assert res_climb.best_swap.score_delta - garen_delta >= 10.0
     assert res_climb.best_five is not None and "冲分最优" in res_climb.best_five.tags
 
     # Fun prioritizes curated high-ceiling combo champion ("360" 莎弥拉)

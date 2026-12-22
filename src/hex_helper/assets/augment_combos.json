@@ -1,5 +1,5 @@
 {
-  "patch": "26.23",
+  "patch": "26.24",
   "updated_at": "2026-11-27",
   "combos": [
     {
@@ -1219,7 +1219,6 @@
       "TANK_HP"
     ],
     "1002": [
-      "TANK_HP",
       "HASTE_LOOP"
     ],
     "1004": [
@@ -1246,8 +1245,7 @@
       "AP_SPELL"
     ],
     "1018": [
-      "TANK_HP",
-      "SHIELD_HEAL"
+      "TANK_HP"
     ],
     "1019": [
       "MOBILITY_DASH",
@@ -1255,7 +1253,7 @@
     ],
     "1020": [
       "TANK_HP",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1022": [
       "AD_ATTACK",
@@ -1272,7 +1270,7 @@
     ],
     "1028": [
       "AP_SPELL",
-      "BURN_DOT"
+      "AD_ATTACK"
     ],
     "1029": [
       "AP_SPELL",
@@ -1300,8 +1298,7 @@
       "TANK_HP"
     ],
     "1044": [
-      "AP_SPELL",
-      "BURN_DOT"
+      "UTILITY_SUSTAIN"
     ],
     "1045": [
       "AP_SPELL",
@@ -1359,20 +1356,17 @@
       "MOBILITY_DASH"
     ],
     "1067": [
-      "TANK_HP",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1068": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "1071": [
       "AD_ATTACK",
       "AUTO_ONHIT"
     ],
     "1072": [
-      "AP_SPELL",
-      "SHIELD_HEAL"
+      "AP_SPELL"
     ],
     "1073": [
       "MOBILITY_DASH"
@@ -1428,8 +1422,7 @@
       "MOBILITY_DASH"
     ],
     "1103": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "1104": [
       "AP_SPELL",
@@ -1475,8 +1468,7 @@
       "TANK_HP"
     ],
     "1138": [
-      "AD_ATTACK",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "1141": [
       "SHIELD_HEAL"
@@ -1485,12 +1477,10 @@
       "TANK_HP"
     ],
     "1150": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "1151": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "1152": [
       "TANK_HP",
@@ -1509,7 +1499,7 @@
     ],
     "1180": [
       "AP_SPELL",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1181": [
       "TANK_HP",
@@ -1519,12 +1509,11 @@
       "MOBILITY_DASH"
     ],
     "1194": [
-      "ULT_CYCLE",
-      "AP_SPELL"
+      "ULT_CYCLE"
     ],
     "1195": [
       "AD_ATTACK",
-      "CRIT_ATTACK"
+      "MOBILITY_DASH"
     ],
     "1204": [
       "GAMBLE_HIGHROLL"
@@ -1566,7 +1555,7 @@
     ],
     "1308": [
       "AP_SPELL",
-      "BURN_DOT"
+      "MOBILITY_DASH"
     ],
     "1310": [
       "MOBILITY_DASH",
@@ -1576,7 +1565,7 @@
       "AP_SPELL"
     ],
     "1314": [
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1315": [
       "MOBILITY_DASH",
@@ -1630,7 +1619,7 @@
     ],
     "1332": [
       "AP_SPELL",
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "1333": [
       "MOBILITY_DASH"
@@ -1675,7 +1664,7 @@
       "HASTE_LOOP"
     ],
     "1375": [
-      "UTILITY_SUSTAIN"
+      "TANK_HP"
     ],
     "1379": [
       "SHIELD_HEAL"
@@ -1685,11 +1674,10 @@
     ],
     "1386": [
       "AD_ATTACK",
-      "HASTE_LOOP"
+      "MOBILITY_DASH"
     ],
     "1388": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "1389": [
       "AP_SPELL",
@@ -1720,15 +1708,14 @@
       "ULT_CYCLE"
     ],
     "1415": [
-      "BURN_DOT",
       "AP_SPELL"
     ],
     "1416": [
-      "AP_SPELL"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "1420": [
-      "SHIELD_HEAL",
-      "TANK_HP"
+      "SHIELD_HEAL"
     ],
     "1421": [
       "TANK_HP"
@@ -1754,6 +1741,7 @@
       "AUTO_ONHIT"
     ],
     "2016": [
+      "AUTO_ONHIT",
       "AP_SPELL",
       "AD_ATTACK"
     ],
@@ -1769,15 +1757,14 @@
       "AP_SPELL"
     ],
     "2043": [
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "2054": [
-      "AP_SPELL",
-      "BURN_DOT"
+      "AP_SPELL"
     ],
     "2055": [
-      "AD_ATTACK",
-      "AUTO_ONHIT"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "2062": [
       "AP_SPELL"
@@ -1786,14 +1773,13 @@
       "MOBILITY_DASH"
     ],
     "2065": [
-      "MOBILITY_DASH",
-      "AD_ATTACK"
+      "TANK_HP",
+      "UTILITY_SUSTAIN"
     ],
     "2072": [
       "AP_SPELL"
     ],
     "2073": [
-      "AD_ATTACK",
       "UTILITY_SUSTAIN"
     ],
     "2076": [
@@ -1804,10 +1790,11 @@
     ],
     "2078": [
       "AP_SPELL",
-      "BURN_DOT"
+      "AD_ATTACK"
     ],
     "2083": [
-      "AD_ATTACK"
+      "AD_ATTACK",
+      "AP_SPELL"
     ],
     "2087": [
       "AP_SPELL",
@@ -1819,30 +1806,30 @@
     ],
     "2091": [
       "AD_ATTACK",
-      "CRIT_ATTACK"
+      "UTILITY_SUSTAIN"
     ],
     "2096": [
-      "AD_ATTACK"
+      "AD_ATTACK",
+      "AUTO_ONHIT"
     ],
     "2098": [
       "MOBILITY_DASH",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "2099": [
-      "AP_SPELL",
-      "CRIT_SPELL"
+      "MOBILITY_DASH",
+      "HASTE_LOOP"
     ],
     "2100": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "2102": [
       "BURN_DOT",
       "TANK_HP"
     ],
     "2103": [
-      "AD_ATTACK",
-      "CRIT_ATTACK"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "2104": [
       "SHIELD_HEAL"
@@ -1853,11 +1840,10 @@
     ],
     "2111": [
       "AD_ATTACK",
-      "TANK_HP"
+      "AP_SPELL"
     ],
     "2115": [
-      "TANK_HP",
-      "AD_ATTACK"
+      "TANK_HP"
     ],
     "2116": [
       "AP_SPELL",
@@ -1868,36 +1854,39 @@
       "GAMBLE_HIGHROLL"
     ],
     "2123": [
-      "AP_SPELL",
       "HASTE_LOOP"
     ],
     "2125": [
       "MOBILITY_DASH"
     ],
     "2127": [
-      "GAMBLE_HIGHROLL",
-      "TANK_HP"
+      "GAMBLE_HIGHROLL"
     ],
     "2129": [
       "AP_SPELL"
     ],
     "2131": [
       "ULT_CYCLE",
-      "TANK_HP"
+      "UTILITY_SUSTAIN"
     ],
     "2132": [
-      "SHIELD_HEAL",
-      "AP_SPELL"
+      "AP_SPELL",
+      "UTILITY_SUSTAIN"
     ],
     "2133": [
       "SHIELD_HEAL"
+    ],
+    "2134": [
+      "HASTE_LOOP",
+      "MOBILITY_DASH"
     ],
     "2135": [
       "AD_ATTACK",
       "AUTO_ONHIT"
     ],
     "2136": [
-      "AD_ATTACK"
+      "AD_ATTACK",
+      "AP_SPELL"
     ],
     "2138": [
       "TANK_HP"
@@ -1942,35 +1931,31 @@
       "SHIELD_HEAL"
     ],
     "3036": [
-      "AUTO_ONHIT",
-      "AD_ATTACK"
+      "AP_SPELL"
     ],
     "3039": [
-      "SHIELD_HEAL"
+      "UTILITY_SUSTAIN"
     ],
     "3048": [
-      "AP_SPELL",
-      "BURN_DOT"
+      "AD_ATTACK",
+      "AUTO_ONHIT"
     ],
     "3049": [
-      "TANK_HP",
-      "SHIELD_HEAL"
+      "TANK_HP"
     ],
     "3051": [
       "UTILITY_SUSTAIN"
     ],
     "3052": [
-      "AP_SPELL",
-      "AD_ATTACK"
+      "AD_ATTACK",
+      "AUTO_ONHIT"
     ],
     "3053": [
-      "TANK_HP",
-      "AD_ATTACK"
+      "TANK_HP"
     ],
     "3055": [
       "ULT_CYCLE",
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "3058": [
       "AD_ATTACK",
@@ -1982,20 +1967,18 @@
       "HASTE_LOOP"
     ],
     "3060": [
-      "AD_ATTACK",
-      "CRIT_ATTACK"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "3063": [
-      "AD_ATTACK",
-      "CRIT_ATTACK"
+      "AD_ATTACK"
     ],
     "3071": [
-      "HASTE_LOOP",
       "AP_SPELL"
     ],
     "3075": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "3078": [
       "HASTE_LOOP",
@@ -2009,8 +1992,8 @@
       "GAMBLE_HIGHROLL"
     ],
     "3085": [
-      "AP_SPELL",
-      "HASTE_LOOP"
+      "AD_ATTACK",
+      "AUTO_ONHIT"
     ],
     "3086": [
       "AP_SPELL",
@@ -2025,11 +2008,11 @@
       "TANK_HP"
     ],
     "3116": [
-      "MOBILITY_DASH"
+      "AUTO_ONHIT",
+      "AP_SPELL"
     ],
     "3118": [
-      "ULT_CYCLE",
-      "AP_SPELL"
+      "ULT_CYCLE"
     ],
     "3121": [
       "UTILITY_SUSTAIN"
@@ -2048,7 +2031,8 @@
     ],
     "3132": [
       "GAMBLE_HIGHROLL",
-      "AD_ATTACK"
+      "AD_ATTACK",
+      "AP_SPELL"
     ],
     "3134": [
       "TANK_HP"
@@ -2061,7 +2045,8 @@
     ],
     "3159": [
       "GAMBLE_HIGHROLL",
-      "AP_SPELL"
+      "AP_SPELL",
+      "AD_ATTACK"
     ],
     "3163": [
       "SHIELD_HEAL",
@@ -2069,20 +2054,17 @@
       "GAMBLE_HIGHROLL"
     ],
     "3170": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "3171": [
-      "HASTE_LOOP",
-      "AP_SPELL"
+      "HASTE_LOOP"
     ],
     "3172": [
-      "HASTE_LOOP",
-      "SHIELD_HEAL"
+      "HASTE_LOOP"
     ],
     "3173": [
       "ULT_CYCLE",
-      "TANK_HP"
+      "HASTE_LOOP"
     ],
     "3262": [
       "TANK_HP"

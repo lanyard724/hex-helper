@@ -1,4 +1,4 @@
-"""Incremental SHA-256 verified synchronizer for czgreat/aramhex-data."""
+"""Incremental SHA-256 verified synchronizer for HexHelper self-hosted native datasets."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import threading
 from pathlib import Path
 from typing import Callable
@@ -16,7 +17,9 @@ from hex_helper.data.provider import DatasetDescriptor
 
 logger = logging.getLogger(__name__)
 
-ARAMHEX_RAW_BASE = "https://raw.githubusercontent.com/czgreat/aramhex-data/main"
+DEFAULT_DATASET_BASE_URL = ""
+_BLOCKED_UPSTREAM_TOKENS = ("czgreat", "aramhex-data")
+_LEGACY_META_MARKERS = ("cc by-nc", "aramhex", "czgreat")
 _DEFAULT_HEADERS = {
     "User-Agent": "HexHelper/1.1",
     "Accept-Encoding": "gzip, deflate",
@@ -36,6 +39,8 @@ REQUIRED_DATASET_FILES = (
 
 OPTIONAL_DATASET_FILES = (
     "hero_items_raw.json",
+    "equipment_recommendation_heroes.json",
+    "equipment_heroes.json",
 )
 
 HIGH_BAND_DATASET_FILES = (
@@ -49,6 +54,55 @@ HIGH_BAND_DATASET_FILES = (
 OPTIONAL_HIGH_BAND_FILES = (
     "bands/high/hero_items_raw.json",
 )
+
+
+def is_legacy_third_party_meta_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in _LEGACY_META_MARKERS)
+
+
+def is_legacy_third_party_dataset_dir(mode_dir: Path) -> bool:
+    """Return True if a cached/bundled dataset directory carries third-party NC metadata."""
+    meta_path = Path(mode_dir) / "meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        return is_legacy_third_party_meta_text(meta_path.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return False
+
+
+def purge_legacy_third_party_datasets(datasets_dir: Path) -> int:
+    """Remove any cached legacy third-party dataset directories and stale index/etag files."""
+    root = Path(datasets_dir)
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for patch_dir in list(root.iterdir()):
+        if not patch_dir.is_dir():
+            continue
+        for mode_dir in list(patch_dir.iterdir()):
+            if not mode_dir.is_dir():
+                continue
+            if is_legacy_third_party_dataset_dir(mode_dir):
+                shutil.rmtree(mode_dir, ignore_errors=True)
+                removed += 1
+        try:
+            if patch_dir.is_dir() and not any(patch_dir.iterdir()):
+                patch_dir.rmdir()
+        except OSError:
+            pass
+
+    if removed > 0:
+        for top_name in ("index.json", "index.json.etag", "latest.json", "latest.json.etag"):
+            p = root / top_name
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+        logger.info("Purged %d legacy third-party cached dataset directories from %s", removed, root)
+    return removed
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -171,21 +225,27 @@ def http_get_cached(
     raise last_err
 
 
-class AramHexSyncer:
-    """Syncs and SHA-256 verifies datasets from czgreat/aramhex-data (with connection pool & ETag 304)."""
+class DatasetSyncer:
+    """Syncs and SHA-256 verifies datasets from a configured HexHelper dataset endpoint (with connection pool & ETag 304)."""
 
     def __init__(
         self,
         cache_dir: Path,
         proxy_url: str = "http://127.0.0.1:7900",
-        base_url: str = ARAMHEX_RAW_BASE,
+        base_url: str = DEFAULT_DATASET_BASE_URL,
         fetcher: Callable[[str], bytes] | None = None,
     ) -> None:
+        cleaned_base = (base_url or "").strip().rstrip("/")
+        lower_base = cleaned_base.lower()
+        if any(tok in lower_base for tok in _BLOCKED_UPSTREAM_TOKENS):
+            raise ValueError(
+                f"Blocked non-commercial third-party dataset upstream: {cleaned_base}"
+            )
         self.cache_dir = Path(cache_dir)
         self.datasets_dir = self.cache_dir / "datasets"
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_url = proxy_url
-        self.base_url = base_url.rstrip("/")
+        self.base_url = cleaned_base
         self._custom_fetcher = fetcher
         self._pool_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
@@ -233,6 +293,10 @@ class AramHexSyncer:
             raise
 
     def _fetch_json(self, rel_path: str, cache_file: Path | None = None) -> dict:
+        if not self.base_url:
+            if cache_file is not None and cache_file.exists():
+                return json.loads(cache_file.read_text(encoding="utf-8"))
+            raise RuntimeError("No remote dataset server configured (offline native dataset mode)")
         url = f"{self.base_url}/{rel_path.lstrip('/')}"
         try:
             if self._custom_fetcher is None and cache_file is not None:
@@ -318,6 +382,7 @@ class AramHexSyncer:
         band: str = "",
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[DatasetDescriptor, Path]:
+        purge_legacy_third_party_datasets(self.datasets_dir)
         desc = self.resolve_descriptor(patch=patch, mode=mode)
         local_dir = self.datasets_dir / desc.patch / desc.mode
         local_dir.mkdir(parents=True, exist_ok=True)
@@ -327,6 +392,9 @@ class AramHexSyncer:
 
         meta_path = local_dir / "meta.json"
         meta = self._fetch_json(f"{desc.path}/meta.json", cache_file=meta_path)
+        if is_legacy_third_party_meta_text(json.dumps(meta, ensure_ascii=False)):
+            shutil.rmtree(local_dir, ignore_errors=True)
+            raise ValueError("Refusing to sync third-party non-commercial dataset")
         files_manifest: dict[str, dict] = meta.get("files") or {}
 
         rel_targets: list[str] = [f for f in REQUIRED_DATASET_FILES if f != "meta.json"]
@@ -405,15 +473,18 @@ class AramHexSyncer:
         return desc, local_dir
 
     def find_any_cached_dataset(self) -> tuple[DatasetDescriptor, Path] | None:
-        """Offline fallback: locate any complete cached dataset on disk."""
+        """Offline fallback: locate any complete cached self-owned dataset on disk."""
         if not self.datasets_dir.exists():
             return None
+        purge_legacy_third_party_datasets(self.datasets_dir)
         candidates: list[tuple[str, str, Path]] = []
         for patch_dir in sorted(self.datasets_dir.iterdir(), reverse=True):
             if not patch_dir.is_dir():
                 continue
             for mode_dir in sorted(patch_dir.iterdir()):
                 if not mode_dir.is_dir():
+                    continue
+                if is_legacy_third_party_dataset_dir(mode_dir):
                     continue
                 if (mode_dir / "heroes.json").exists() and (mode_dir / "hero_augments.json").exists():
                     candidates.append((patch_dir.name, mode_dir.name, mode_dir))

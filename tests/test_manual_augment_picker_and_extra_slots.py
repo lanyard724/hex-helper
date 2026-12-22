@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QInputMethodEvent, QMouseEvent
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt
+from PySide6.QtGui import QGuiApplication, QInputMethodEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu, QWidget
 import pytest
+
+from hex_helper.bridge.protocol import CoachAdviceItem, CoachAdvicePayload
 
 from hex_helper.data.provider import AugmentInfo, HeroStat, ItemStaticInfo
 from hex_helper.data.static_assets import StaticAssetsManager
@@ -149,11 +152,15 @@ def test_edge_drawer_dark_qmenu_and_screen_recording_toggle(monkeypatch: pytest.
     monkeypatch.setattr(drawer_mod, "QMenu", _FakeMenu)
 
     drawer = EdgeBuildDrawer(on_toggle_screen_recording=toggled_cb.append)
+    assert bool(drawer.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus) is True
+    assert "顶部 ⋯ 菜单" in drawer.pill.toolTip()
+    assert "右键" not in drawer.pill.toolTip()
     assert drawer._allow_screen_recording is False
     drawer.show_overlay()
     app.processEvents()
     assert show_calls[-1] == (False, True)
 
+    # Right-click must NOT pop any menu and must ignore the event
     evt = QMouseEvent(
         QEvent.Type.MouseButtonPress,
         QPointF(16, 16),
@@ -163,6 +170,14 @@ def test_edge_drawer_dark_qmenu_and_screen_recording_toggle(monkeypatch: pytest.
         Qt.KeyboardModifier.NoModifier,
     )
     drawer.mousePressEvent(evt)
+    assert evt.isAccepted() is False
+    assert len(captured_menus) == 0
+
+    # Left-clicking top-bar ⋯ window_menu_btn opens Hextech dark QMenu
+    drawer.set_expanded(True)
+    app.processEvents()
+    assert drawer.window_menu_btn.text() == "⋯"
+    QTest.mouseClick(drawer.window_menu_btn, Qt.MouseButton.LeftButton)
     assert len(captured_menus) == 1
     menu = captured_menus[0]
     assert menu.styleSheet() == HEXTECH_MENU_QSS
@@ -180,7 +195,7 @@ def test_edge_drawer_dark_qmenu_and_screen_recording_toggle(monkeypatch: pytest.
     assert drawer._allow_screen_recording is True
     assert excl_calls[-1] is False
 
-    drawer.set_expanded(True)
+    drawer.show_overlay()
     assert show_calls[-1] == (False, False)
 
     # External sync back to False updates exclusion without re-emitting user callback
@@ -271,11 +286,27 @@ def test_edge_drawer_on_demand_keyboard_focus_lifecycle(
     assert focus_calls[-1] is False
     assert len(restore_calls) == 3
 
-    # 6. Showing transmute_bar enters text input mode; dismissing restores game focus
+    # 6. Showing transmute_bar passively must NOT grab focus; only left-clicking lineEdit enters input mode
+    focus_calls_before_tx = len(focus_calls)
     pending = PendingTransmute("1238", "质变：棱彩阶", 1, "prismatic", 10.0)
     drawer.set_pending_transmute(pending, store)
+    assert drawer._text_input_active is False
+    assert len(focus_calls) == focus_calls_before_tx
+
+    tx_le = drawer.transmute_combo.lineEdit()
+    assert tx_le is not None
+    tx_click = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(8, 8),
+        QPointF(8, 8),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(tx_le, tx_click)
     assert drawer._text_input_active is True
     assert focus_calls[-1] is True
+
     drawer._handle_dismiss_transmute()
     assert drawer._text_input_active is False
     assert focus_calls[-1] is False
@@ -492,12 +523,13 @@ def test_augment_combo_overlay_dark_menu_recording_and_5_6_slot_unlock(
     monkeypatch.setattr(combo_mod, "QMenu", _FakeMenu)
 
     ov = AugmentComboOverlay(on_toggle_screen_recording=toggled_cb.append)
+    assert bool(ov.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus) is True
     assert ov._allow_screen_recording is False
     ov.show_overlay()
     app.processEvents()
     assert show_calls[-1] == (False, True)
 
-    # Dark QMenu + checkable screen recording toggle
+    # Right-click must NOT pop any menu and must ignore the event
     evt = QMouseEvent(
         QEvent.Type.MouseButtonPress,
         QPointF(16, 16),
@@ -507,6 +539,14 @@ def test_augment_combo_overlay_dark_menu_recording_and_5_6_slot_unlock(
         Qt.KeyboardModifier.NoModifier,
     )
     ov.mousePressEvent(evt)
+    assert evt.isAccepted() is False
+    assert len(captured_menus) == 0
+
+    # Left-clicking top-bar ⋯ window_menu_btn opens dark QMenu + checkable screen recording toggle
+    ov.set_expanded(True)
+    app.processEvents()
+    assert ov.window_menu_btn.text() == "⋯"
+    QTest.mouseClick(ov.window_menu_btn, Qt.MouseButton.LeftButton)
     assert len(captured_menus) == 1
     menu = captured_menus[0]
     assert menu.styleSheet() == HEXTECH_MENU_QSS
@@ -587,3 +627,249 @@ def test_augment_combo_overlay_dark_menu_recording_and_5_6_slot_unlock(
     ov.close()
     ov.deleteLater()
     app.processEvents()
+
+
+def test_committed_plan_blocks_stale_adv_build_path_and_keeps_tactical_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _qt_app()
+
+    class _FakeScreen:
+        def geometry(self) -> QRect:
+            return QRect(0, 0, 1920, 1080)
+
+        def devicePixelRatio(self) -> float:  # noqa: N802
+            return 1.0
+
+    fake_scr = _FakeScreen()
+    monkeypatch.setattr(EdgeBuildDrawer, "_active_screen", lambda self: fake_scr)
+    monkeypatch.setattr(QGuiApplication, "screenAt", staticmethod(lambda _pt: fake_scr))
+
+    store = _build_test_store(tmp_path)
+    store.static.items["3135"] = ItemStaticInfo("3135", "虚空之杖", 3000, category="complete_equipment")
+    store.static.items["4645"] = ItemStaticInfo("4645", "影焰", 3200, category="complete_equipment")
+    store.static.items["6657"] = ItemStaticInfo("6657", "时光之杖", 2600, category="complete_equipment")
+
+    drawer = EdgeBuildDrawer()
+    try:
+        assert bool(drawer.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus) is True
+        drawer.set_expanded(True)
+        drawer.show()
+
+        rec = DynamicItemRec("3157", "中娅沙漏", 3250, False, 1200, 10.0, 0.55, 1000, ("保命",), ())
+        plan = NextBuyPlan(
+            target=rec,
+            effective_cost=3250,
+            affordable_now=False,
+            gold_gap=1200,
+            buy_now_hint="先买探索者的护臂",
+            remaining_build_path=("中娅沙漏", "虚空之杖", "影焰"),
+            remaining_build_ids=("3157", "3135", "4645"),
+        )
+        drawer.set_committed_plan(["3157", "3135"], "3157", overhaul_reason="动态变阵锁定防突进路线")
+        drawer.set_coach_advice(
+            CoachAdvicePayload(
+                request_id="req-committed-tail",
+                next_items=[
+                    CoachAdviceItem("3157", "中娅沙漏", "下件必出", "防刺客"),
+                    CoachAdviceItem("6657", "时光之杖", "旧建议", "叠层"),
+                ],
+                build_path=["时光之杖", "中娅沙漏", "灭世者的死亡之帽"],
+                tactical_summary="保住闪现反手开团，先合中娅再补法穿",
+            ),
+            allow_auto_expand=False,
+        )
+        drawer.refresh_match_view(
+            store,
+            "222",
+            ["9001"],
+            ("3089",),
+            1200.0,
+            None,
+            [rec],
+            next_plan=plan,
+        )
+        app.processEvents()
+
+        roadmap_txt = drawer.roadmap_body_lbl.text()
+        assert "灭世者的死亡之帽" in roadmap_txt
+        assert "中娅沙漏" in roadmap_txt
+        assert "虚空之杖" in roadmap_txt
+        assert "影焰" in roadmap_txt
+        assert "时光之杖" not in roadmap_txt
+        assert "保住闪现反手开团，先合中娅再补法穿" in drawer.coach_content_lbl.text()
+    finally:
+        drawer.close()
+        drawer.deleteLater()
+        app.processEvents()
+
+
+def test_append_rem_filters_late_item_decay_suppress_and_penalty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _qt_app()
+
+    class _FakeScreen:
+        def geometry(self) -> QRect:
+            return QRect(0, 0, 1920, 1080)
+
+        def devicePixelRatio(self) -> float:  # noqa: N802
+            return 1.0
+
+    fake_scr = _FakeScreen()
+    monkeypatch.setattr(EdgeBuildDrawer, "_active_screen", lambda self: fake_scr)
+    monkeypatch.setattr(QGuiApplication, "screenAt", staticmethod(lambda _pt: fake_scr))
+
+    store = _build_test_store(tmp_path)
+    store.static.items["6657"] = ItemStaticInfo("6657", "时光之杖", 2600, category="complete_equipment")
+    store.static.items["3084"] = ItemStaticInfo("3084", "心之钢", 3000, category="complete_equipment")
+    store.static.items["3135"] = ItemStaticInfo("3135", "虚空之杖", 3000, category="complete_equipment")
+
+    observed_counts: list[tuple[str, int | None]] = []
+
+    def _fake_decay_with_obj(
+        _store,
+        item_id,
+        _my_items,
+        *,
+        game_time=0.0,
+        selected_augments=(),
+        owned_complete_count=None,
+    ):
+        sid = str(item_id)
+        observed_counts.append((sid, owned_complete_count))
+        if sid == "6657":
+            return SimpleNamespace(penalty=-1.0, suppress_plan=True)
+        if sid == "3084":
+            return SimpleNamespace(penalty=-4.5, suppress_plan=False)
+        if sid == "3135":
+            return SimpleNamespace(penalty=-2.0, suppress_plan=False)
+        return SimpleNamespace(penalty=0.0, suppress_plan=False)
+
+    monkeypatch.setattr(drawer_mod, "compute_late_item_decay", _fake_decay_with_obj)
+
+    drawer = EdgeBuildDrawer()
+    try:
+        drawer.set_expanded(True)
+        drawer.show()
+        rec = DynamicItemRec("3157", "中娅沙漏", 3250, False, 1000, 10.0, 0.55, 1000, ("核心",), ())
+        plan = NextBuyPlan(
+            target=rec,
+            effective_cost=3250,
+            affordable_now=False,
+            gold_gap=1000,
+            buy_now_hint="先买护臂",
+            remaining_build_path=("中娅沙漏", "时光之杖", "心之钢", "虚空之杖"),
+            remaining_build_ids=("3157", "6657", "3084", "3135"),
+        )
+        drawer.set_committed_plan(["3157", "6657", "3084", "3135"], "3157")
+        drawer.refresh_match_view(
+            store,
+            "222",
+            ["9001"],
+            ("3089",),
+            1200.0,
+            None,
+            [rec],
+            next_plan=plan,
+        )
+        app.processEvents()
+
+        roadmap_txt = drawer.roadmap_body_lbl.text()
+        assert "中娅沙漏" in roadmap_txt
+        assert "虚空之杖" in roadmap_txt
+        assert "时光之杖" not in roadmap_txt
+        assert "心之钢" not in roadmap_txt
+        assert ("3157", 1) in observed_counts
+        assert ("6657", 2) in observed_counts
+        assert ("3084", 2) in observed_counts
+        assert ("3135", 2) in observed_counts
+
+        # Backward-compat path: legacy signature without owned_complete_count returning 4-tuple
+        def _fake_legacy_decay(_store, item_id, _my_items, *, game_time=0.0, selected_augments=()):
+            sid = str(item_id)
+            if sid == "6657":
+                return (-2.0, False, True, "suppress")
+            if sid == "3084":
+                return (-5.0, True, False, "late")
+            return (0.0, False, False, "")
+
+        monkeypatch.setattr(drawer_mod, "compute_late_item_decay", _fake_legacy_decay)
+        drawer.refresh_match_view(
+            store,
+            "222",
+            ["9001"],
+            ("3089",),
+            1400.0,
+            None,
+            [rec],
+            next_plan=plan,
+        )
+        app.processEvents()
+        roadmap_txt2 = drawer.roadmap_body_lbl.text()
+        assert "中娅沙漏" in roadmap_txt2
+        assert "虚空之杖" in roadmap_txt2
+        assert "时光之杖" not in roadmap_txt2
+        assert "心之钢" not in roadmap_txt2
+    finally:
+        drawer.close()
+        drawer.deleteLater()
+        app.processEvents()
+
+
+def test_show_no_activate_pre_show_force_post_show_noop_and_menu_btn_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hex_helper.ui import win32_window
+
+    app = _qt_app()
+    events: list[tuple[str, object]] = []
+    w = QWidget()
+    w.resize(120, 60)
+
+    def _spy_apply(
+        widget,
+        click_through=False,
+        *,
+        force=True,
+        exclude_from_capture=None,
+    ):
+        events.append(("apply", (bool(click_through), bool(force), exclude_from_capture, widget.isVisible())))
+        return 0
+
+    orig_show = QWidget.show
+
+    def _spy_show(self):
+        events.append(("show", None))
+        return orig_show(self)
+
+    monkeypatch.setattr(win32_window, "apply_overlay_styles", _spy_apply)
+    monkeypatch.setattr(w, "show", lambda: _spy_show(w))
+
+    win32_window.show_no_activate(w, click_through=False, exclude_from_capture=True)
+    app.processEvents()
+    assert [e[0] for e in events] == ["apply", "show", "apply"]
+    assert events[0][1] == (False, True, True, False)
+    assert events[2][1] == (False, False, True, True)
+    w.close()
+    w.deleteLater()
+
+    drawer = EdgeBuildDrawer()
+    ov = AugmentComboOverlay()
+    try:
+        drawer._apply_ui_scale(1.5, force=True)
+        ov._apply_ui_scale(1.5, force=True)
+        assert drawer.window_menu_btn.width() == drawer.close_btn.width() > 20
+        assert "border-radius:" in drawer.window_menu_btn.styleSheet()
+        assert "#FF5A1F" not in drawer.window_menu_btn.styleSheet().upper()
+        assert ov.window_menu_btn.width() == ov.close_btn.width() > 18
+        assert "border-radius:" in ov.window_menu_btn.styleSheet()
+        assert "#FF5A1F" not in ov.window_menu_btn.styleSheet().upper()
+    finally:
+        drawer.close()
+        ov.close()
+        drawer.deleteLater()
+        ov.deleteLater()
+        app.processEvents()

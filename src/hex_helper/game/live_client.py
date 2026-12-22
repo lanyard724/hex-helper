@@ -113,23 +113,99 @@ def _sanitize_non_player_entity(raw_name: str) -> str:
     return ""
 
 
+def _normalize_identity_part(text: Any) -> str:
+    return " ".join(str(text or "").strip().split()).lower()
+
+
+def _normalize_riot_id(text: Any) -> str:
+    raw = _normalize_identity_part(text)
+    if "#" not in raw:
+        return raw
+    game_name, _, tag_line = raw.partition("#")
+    game_name = game_name.strip()
+    tag_line = tag_line.strip()
+    if game_name and tag_line:
+        return f"{game_name}#{tag_line}"
+    return game_name or tag_line
+
+
+def _extract_player_identity(raw_obj: dict[str, Any]) -> tuple[str, set[str], set[str]]:
+    """Extract (display_riot_id, normalized_full_ids, normalized_bare_names) from activePlayer or allPlayers."""
+    raw_riot_id = str(raw_obj.get("riotId") or "").strip()
+    raw_game_name = str(raw_obj.get("riotIdGameName") or "").strip()
+    raw_tag_line = str(raw_obj.get("riotIdTagLine") or "").strip().lstrip("#").strip()
+    raw_summoner = str(raw_obj.get("summonerName") or "").strip()
+
+    display_riot_id = ""
+    if raw_riot_id and "#" in raw_riot_id:
+        g_part, _, t_part = raw_riot_id.partition("#")
+        g_clean, t_clean = g_part.strip(), t_part.strip()
+        if g_clean and t_clean:
+            display_riot_id = f"{g_clean}#{t_clean}"
+    if not display_riot_id and raw_game_name and raw_tag_line:
+        display_riot_id = f"{raw_game_name}#{raw_tag_line}"
+    if not display_riot_id and raw_summoner and "#" in raw_summoner:
+        g_part, _, t_part = raw_summoner.partition("#")
+        g_clean, t_clean = g_part.strip(), t_part.strip()
+        if g_clean and t_clean:
+            display_riot_id = f"{g_clean}#{t_clean}"
+    if not display_riot_id:
+        display_riot_id = raw_riot_id or raw_game_name or raw_summoner
+
+    full_ids: set[str] = set()
+    bare_names: set[str] = set()
+
+    norm_riot = _normalize_riot_id(raw_riot_id)
+    if norm_riot:
+        if "#" in norm_riot:
+            full_ids.add(norm_riot)
+            bare_names.add(norm_riot.split("#", 1)[0])
+        else:
+            bare_names.add(norm_riot)
+
+    norm_game = _normalize_riot_id(raw_game_name)
+    norm_tag = _normalize_identity_part(raw_tag_line)
+    if norm_game:
+        bare_names.add(norm_game.split("#", 1)[0])
+    if norm_game and norm_tag and "#" not in norm_game and "#" not in norm_tag:
+        full_ids.add(f"{norm_game}#{norm_tag}")
+
+    norm_summ = _normalize_riot_id(raw_summoner)
+    if norm_summ:
+        if "#" in norm_summ:
+            full_ids.add(norm_summ)
+            bare_names.add(norm_summ.split("#", 1)[0])
+        else:
+            bare_names.add(norm_summ)
+
+    full_ids.discard("")
+    bare_names.discard("")
+    return display_riot_id, full_ids, bare_names
+
+
 def _resolve_event_actor(
     raw_name: Any,
     name_lookup: dict[str, tuple[str, bool, bool]],
+    colliding_bare_names: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, bool, bool]:
     """Resolve an event actor name strictly to (hero_key, is_me, is_ally) with zero PII passthrough."""
     text = str(raw_name or "").strip()
     if not text:
         return "", False, False
-    low = text.lower()
-    hit = name_lookup.get(low)
+    norm = _normalize_riot_id(text)
+    if not norm:
+        return _sanitize_non_player_entity(text), False, False
+    if "#" not in norm and norm in colliding_bare_names:
+        return "", False, False
+    hit = name_lookup.get(norm)
     if hit is not None:
         return hit
-    if "#" in low:
-        base = low.split("#", 1)[0].strip()
-        hit = name_lookup.get(base)
-        if hit is not None:
-            return hit
+    if "#" in norm:
+        base = norm.split("#", 1)[0].strip()
+        if base and base not in colliding_bare_names:
+            hit = name_lookup.get(base)
+            if hit is not None:
+                return hit
     return _sanitize_non_player_entity(text), False, False
 
 
@@ -137,6 +213,7 @@ def _extract_events_and_summary(
     payload: dict[str, Any],
     my_team: str,
     name_lookup: dict[str, tuple[str, bool, bool]],
+    colliding_bare_names: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[int, int, int, list[dict[str, Any]]]:
     """Extract (ally_turrets_lost, enemy_turrets_lost, game_end_result, sanitized_raw_events)."""
     events_block = payload.get("events")
@@ -174,15 +251,21 @@ def _extract_events_and_summary(
             elif res in ("lose", "loss", "defeat"):
                 game_end_result = 0
 
-        killer_hero, killer_is_me, killer_is_ally = _resolve_event_actor(ev.get("KillerName"), name_lookup)
-        victim_hero, victim_is_me, victim_is_ally = _resolve_event_actor(ev.get("VictimName"), name_lookup)
+        killer_hero, killer_is_me, killer_is_ally = _resolve_event_actor(
+            ev.get("KillerName"), name_lookup, colliding_bare_names=colliding_bare_names
+        )
+        victim_hero, victim_is_me, victim_is_ally = _resolve_event_actor(
+            ev.get("VictimName"), name_lookup, colliding_bare_names=colliding_bare_names
+        )
 
         assister_heroes: list[str] = []
         assister_is_me = False
         raw_assisters = ev.get("Assisters")
         if isinstance(raw_assisters, list):
             for a_raw in raw_assisters:
-                a_hero, a_is_me, _ = _resolve_event_actor(a_raw, name_lookup)
+                a_hero, a_is_me, _ = _resolve_event_actor(
+                    a_raw, name_lookup, colliding_bare_names=colliding_bare_names
+                )
                 if a_hero:
                     assister_heroes.append(a_hero)
                 if a_is_me:
@@ -206,7 +289,9 @@ def _extract_events_and_summary(
             rec["kill_streak"] = max(0, _safe_int(ev.get("KillStreak"), 0))
         elif ev_name == "Ace":
             rec["acing_team"] = str(ev.get("AcingTeam") or "").strip()
-            acer_hero, acer_is_me, acer_is_ally = _resolve_event_actor(ev.get("Acer"), name_lookup)
+            acer_hero, acer_is_me, acer_is_ally = _resolve_event_actor(
+                ev.get("Acer"), name_lookup, colliding_bare_names=colliding_bare_names
+            )
             rec["acer_hero"] = acer_hero
             rec["acer_is_me"] = acer_is_me
             rec["acer_is_ally"] = acer_is_ally
@@ -274,16 +359,11 @@ def parse_allgamedata(payload: dict[str, Any]) -> LiveMatchSnapshot | None:
     if not all_players_raw:
         return None
 
-    active_ids = {
-        str(active.get("riotId", "")).strip().lower(),
-        str(active.get("summonerName", "")).strip().lower(),
-        str(active.get("riotIdGameName", "")).strip().lower(),
-    }
-    active_ids.discard("")
+    _, active_full_ids, active_bare_names = _extract_player_identity(active)
 
     players: list[PlayerLiveInfo] = []
-    player_keys_per_player: list[set[str]] = []
-    my_player: PlayerLiveInfo | None = None
+    full_ids_per_player: list[set[str]] = []
+    bare_names_per_player: list[set[str]] = []
 
     for p in all_players_raw:
         if not isinstance(p, dict):
@@ -319,7 +399,7 @@ def parse_allgamedata(payload: dict[str, Any]) -> LiveMatchSnapshot | None:
         p_pt = p_runes.get("primaryRuneTree") if isinstance(p_runes.get("primaryRuneTree"), dict) else {}
         p_st = p_runes.get("secondaryRuneTree") if isinstance(p_runes.get("secondaryRuneTree"), dict) else {}
 
-        riot_id = str(p.get("riotId") or p.get("summonerName") or "")
+        riot_id, p_full_ids, p_bare_names = _extract_player_identity(p)
         respawn_timer = max(0.0, round(_safe_float(p.get("respawnTimer"), 0.0), 1))
         skin_id = max(0, _safe_int(p.get("skinID"), 0))
         skin_name = str(p.get("skinName") or "").strip()
@@ -346,23 +426,92 @@ def parse_allgamedata(payload: dict[str, Any]) -> LiveMatchSnapshot | None:
             skin_name=skin_name,
         )
         players.append(info)
-
-        p_keys = {
-            riot_id.strip().lower(),
-            str(p.get("summonerName", "")).strip().lower(),
-            str(p.get("riotIdGameName", "")).strip().lower(),
-        }
-        # Also include gameName portion before '#' in case Riot events omit the tag
-        for extra_id in list(p_keys):
-            if "#" in extra_id:
-                p_keys.add(extra_id.split("#", 1)[0].strip())
-        p_keys.discard("")
-        player_keys_per_player.append(p_keys)
-        if active_ids & p_keys:
-            my_player = info
+        full_ids_per_player.append(p_full_ids)
+        bare_names_per_player.append(p_bare_names)
 
     if not players:
         return None
+
+    # Track bare-name collision frequency across allPlayers (>= 2 distinct players sharing a bare name)
+    bare_name_counts: dict[str, int] = {}
+    for p_bare in bare_names_per_player:
+        for bn in p_bare:
+            bare_name_counts[bn] = bare_name_counts.get(bn, 0) + 1
+    colliding_bare_names = {bn for bn, cnt in bare_name_counts.items() if cnt >= 2}
+
+    # Parse keystone rune name and sanitized active rune IDs (reused for Tier 3 fingerprint)
+    full_runes = active.get("fullRunes") or {}
+    keystone_obj = full_runes.get("keystone") if isinstance(full_runes, dict) else None
+    my_keystone = (
+        str(keystone_obj.get("displayName") or "").strip()
+        if isinstance(keystone_obj, dict)
+        else ""
+    )
+    active_runes = _extract_active_runes_sanitized(full_runes)
+    active_level = _safe_int(active.get("level"), 0)
+    active_ks = _safe_int(active_runes.get("keystone_id"), 0)
+    active_pt = _safe_int(active_runes.get("primary_tree_id"), 0)
+    active_st = _safe_int(active_runes.get("secondary_tree_id"), 0)
+
+    def _fingerprint_score(p_info: PlayerLiveInfo) -> int:
+        score = 0
+        if active_ks > 0 and p_info.keystone_id == active_ks:
+            score += 3
+        if active_pt > 0 and p_info.primary_tree_id == active_pt:
+            score += 2
+        if active_st > 0 and p_info.secondary_tree_id == active_st:
+            score += 2
+        if active_level > 0 and p_info.level == active_level:
+            score += 1
+        return score
+
+    def _pick_by_fingerprint(candidates: list[PlayerLiveInfo]) -> PlayerLiveInfo | None:
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        scored = sorted(
+            ((_fingerprint_score(c), idx, c) for idx, c in enumerate(candidates)),
+            key=lambda item: (-item[0], item[1]),
+        )
+        if scored[0][0] > 0 and scored[0][0] > scored[1][0]:
+            return scored[0][2]
+        return None
+
+    my_player: PlayerLiveInfo | None = None
+    # Tier 1: Exact full gameName#tagLine match (always overrides partial/bare matches)
+    if active_full_ids:
+        tier1_matches = [
+            p_info
+            for p_info, p_full in zip(players, full_ids_per_player)
+            if active_full_ids & p_full
+        ]
+        if len(tier1_matches) == 1:
+            my_player = tier1_matches[0]
+        elif len(tier1_matches) > 1:
+            my_player = _pick_by_fingerprint(tier1_matches) or tier1_matches[0]
+
+    # Tier 2: Unique non-colliding bare name matching activePlayer
+    if my_player is None and active_bare_names:
+        tier2_matches = [
+            p_info
+            for p_info, p_bare in zip(players, bare_names_per_player)
+            if any(bn not in colliding_bare_names for bn in (active_bare_names & p_bare))
+        ]
+        if len(tier2_matches) == 1:
+            my_player = tier2_matches[0]
+        elif len(tier2_matches) > 1:
+            my_player = _pick_by_fingerprint(tier2_matches) or tier2_matches[0]
+
+    # Tier 3: Pure 2999 fingerprint disambiguation when bare names collide and tagLine is absent/unmatched
+    if my_player is None and active_bare_names:
+        tier3_candidates = [
+            p_info
+            for p_info, p_bare in zip(players, bare_names_per_player)
+            if active_bare_names & p_bare
+        ]
+        if tier3_candidates:
+            my_player = _pick_by_fingerprint(tier3_candidates) or tier3_candidates[0]
 
     if my_player is None and players:
         my_player = players[0]
@@ -371,14 +520,19 @@ def parse_allgamedata(payload: dict[str, Any]) -> LiveMatchSnapshot | None:
     allies = tuple(p for p in players if p.team == my_team)
     enemies = tuple(p for p in players if p.team != my_team)
 
-    # Build sanitized name -> (hero_key, is_me, is_ally) map for LiveClient events
+    # Build sanitized name -> (hero_key, is_me, is_ally) map for LiveClient events,
+    # excluding colliding bare names so ambiguous bare actors never misattribute.
     name_lookup: dict[str, tuple[str, bool, bool]] = {}
-    for p_info, p_keys in zip(players, player_keys_per_player):
+    for p_info, p_full, p_bare in zip(players, full_ids_per_player, bare_names_per_player):
         hero_key = _hero_key_from_player(p_info)
         is_me = p_info is my_player
         is_ally = p_info.team == my_team
-        for k in p_keys:
-            name_lookup[k] = (hero_key, is_me, is_ally)
+        entry = (hero_key, is_me, is_ally)
+        for fid in p_full:
+            name_lookup[fid] = entry
+        for bn in p_bare:
+            if bn not in colliding_bare_names:
+                name_lookup[bn] = entry
 
     raw_stats = active.get("championStats") or {}
     my_stats = (
@@ -409,20 +563,10 @@ def parse_allgamedata(payload: dict[str, Any]) -> LiveMatchSnapshot | None:
         else ""
     )
 
-    # Parse keystone rune name and sanitized active rune IDs
-    full_runes = active.get("fullRunes") or {}
-    keystone_obj = full_runes.get("keystone") if isinstance(full_runes, dict) else None
-    my_keystone = (
-        str(keystone_obj.get("displayName") or "").strip()
-        if isinstance(keystone_obj, dict)
-        else ""
-    )
-    active_runes = _extract_active_runes_sanitized(full_runes)
-
     my_team_kills = sum(p.kills for p in allies)
     enemy_team_kills = sum(p.kills for p in enemies)
     ally_turrets_lost, enemy_turrets_lost, game_end_result, raw_events = _extract_events_and_summary(
-        payload, my_team, name_lookup
+        payload, my_team, name_lookup, colliding_bare_names=colliding_bare_names
     )
 
     game_mode = str(game_data.get("gameMode") or "").strip() if isinstance(game_data, dict) else ""

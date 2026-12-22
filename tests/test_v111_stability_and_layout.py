@@ -16,7 +16,7 @@ import hex_helper.edition as edition_mod
 from hex_helper.bridge.protocol import CoachAdvicePayload, CoachRequestPayload
 from hex_helper.cloud.client import CloudCoachWorker, CloudGatewayClient
 from hex_helper.config import AppConfig
-from hex_helper.data.aramhex_sync import AramHexSyncer, http_get_cached
+from hex_helper.data.dataset_sync import DatasetSyncer, http_get_cached
 from hex_helper.data.provider import AugmentInfo, CoreBuild, DatasetDescriptor, HeroStat, ItemStaticInfo
 from hex_helper.data.static_assets import StaticAssetsManager
 from hex_helper.data.store import DataStore

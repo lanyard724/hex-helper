@@ -240,6 +240,14 @@ def extract_bundled_seed_cache(
     seed_dir_override: Path | None = None,
 ) -> bool:
     """Copy bundled seed cache files into ``data_dir/cache`` without overwriting non-empty cache files."""
+    from hex_helper.data.dataset_sync import (
+        is_legacy_third_party_dataset_dir,
+        purge_legacy_third_party_datasets,
+    )
+
+    cache_dir = Path(data_dir) / "cache"
+    purge_legacy_third_party_datasets(cache_dir / "datasets")
+
     seed_dir = (
         Path(seed_dir_override)
         if seed_dir_override is not None
@@ -248,13 +256,29 @@ def extract_bundled_seed_cache(
     if not seed_dir.is_dir():
         return False
 
-    cache_dir = Path(data_dir) / "cache"
+    blocked_seed_dirs: set[Path] = set()
+    seed_datasets_dir = seed_dir / "datasets"
+    if seed_datasets_dir.is_dir():
+        for patch_dir in seed_datasets_dir.iterdir():
+            if not patch_dir.is_dir():
+                continue
+            for mode_dir in patch_dir.iterdir():
+                if mode_dir.is_dir() and is_legacy_third_party_dataset_dir(mode_dir):
+                    blocked_seed_dirs.add(mode_dir.resolve())
+
     found_any = False
     for src in seed_dir.rglob("*"):
         if not src.is_file():
             continue
-        found_any = True
         rel = src.relative_to(seed_dir)
+        if blocked_seed_dirs and len(rel.parts) >= 2 and rel.parts[0] == "datasets":
+            if len(rel.parts) == 2 and rel.parts[1] in ("index.json", "latest.json"):
+                continue
+            if len(rel.parts) >= 3:
+                mode_root = (seed_dir / rel.parts[0] / rel.parts[1] / rel.parts[2]).resolve()
+                if mode_root in blocked_seed_dirs:
+                    continue
+        found_any = True
         dst = cache_dir / rel
         try:
             if dst.exists() and dst.stat().st_size > 0:
@@ -312,13 +336,13 @@ def run_windows_preflight(
     dataset_label = _find_cached_dataset_label(data_path / "cache")
     if dataset_label:
         seed_ok = True
-        src_note = "内置 26.23 种子已就绪" if seeded else "本地缓存已就绪"
+        src_note = "内置离线种子已就绪" if seeded else "本地缓存已就绪"
         seed_detail = f"{src_note} ({dataset_label})"
         seed_hint = ""
     else:
         seed_ok = False
         seed_detail = "暂未发现本地离线数据集"
-        seed_hint = "进入软件后将自动从云端同步 26.23 数据集"
+        seed_hint = "进入软件后将自动从云端同步最新数据集"
 
     lol_info = detect_primary_lol_install(preferred_path=cfg.lockfile_path, allow_disk_scan=True)
     if lol_info is not None:
@@ -356,7 +380,7 @@ def run_windows_preflight(
         ),
         PreflightItem(
             key="seed_data",
-            label="26.23 离线数据缓存",
+            label="离线数据缓存",
             ok=seed_ok,
             detail=seed_detail,
             fix_hint=seed_hint,
